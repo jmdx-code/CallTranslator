@@ -1,0 +1,2028 @@
+"""PySide6 Main Control Studio window (100% Chinese UI + 1-glance Soundcard Quick-Setup Bar)."""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer, Signal
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSplitter,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..audio.devices import DeviceInventory, endpoints_conflict, query_gpu_vram_mib
+from ..audio.playback import play_test_tone
+from ..core.compliance import audit_environment
+from ..core.config import AppConfig, load_config, save_config
+from ..core.types import (
+    AudioDeviceInfo,
+    Direction,
+    ModelTier,
+    PendingConfirmation,
+    PipelineState,
+    SessionMode,
+    SubtitleRecord,
+    TelemetrySnapshot,
+    UtteranceEvent,
+)
+from ..languages.registry import LANGUAGE_PROFILES, get_language_profile
+from ..pipeline.session import TranslationSession
+from ..text.glossary import GlossaryStore, get_glossary_path_for_pair
+from .diagnostics_dialog import AudioDiagnosticsDialog
+from .glossary_dialog import GlossaryEditorDialog
+from .model_manager_dialog import ModelManagerDialog
+from .setup_wizard import SetupWizardDialog
+from .subtitle_overlay import SubtitleOverlay
+from .theme import get_app_icon, make_bilingual_font
+
+
+def _lang_short_zh(code: str) -> str:
+    norm = (code or "").strip().lower()
+    if norm == "zh":
+        return "中文"
+    if norm == "my":
+        return "缅语"
+    try:
+        return get_language_profile(norm).name_zh
+    except KeyError:
+        return norm or "未知语言"
+
+
+def _lang_combo_label(code: str) -> str:
+    prof = get_language_profile(code)
+    base = f"{prof.name_zh} ({prof.code})"
+    if prof.status != "production":
+        return f"{base} [待验证]"
+    return base
+
+# Win32 global hotkey Ctrl+Alt+L for toggling overlay click-through from any app
+_HOTKEY_ID_CLICK_THROUGH = 0xC701
+_WM_HOTKEY = 0x0312
+_MOD_ALT = 0x0001
+_MOD_CONTROL = 0x0002
+_MOD_NOREPEAT = 0x4000
+_VK_L = 0x4C
+
+
+class _WinGlobalHotkeyFilter(QAbstractNativeEventFilter):
+    """Catches Windows WM_HOTKEY for global Ctrl+Alt+L overlay click-through toggle."""
+
+    def __init__(self, hotkey_id: int, callback) -> None:
+        super().__init__()
+        self._hotkey_id = int(hotkey_id)
+        self._callback = callback
+
+    def nativeEventFilter(self, event_type, message):  # noqa: N802
+        if sys.platform == "win32" and event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                class _MSG(ctypes.Structure):
+                    _fields_ = [
+                        ("hwnd", ctypes.c_void_p),
+                        ("message", ctypes.c_uint),
+                        ("wParam", ctypes.c_size_t),
+                        ("lParam", ctypes.c_ssize_t),
+                        ("time", ctypes.c_uint),
+                        ("pt_x", ctypes.c_long),
+                        ("pt_y", ctypes.c_long),
+                    ]
+
+                msg = _MSG.from_address(int(message))
+                if msg.message == _WM_HOTKEY and msg.wParam == self._hotkey_id:
+                    self._callback()
+                    return True, 0
+            except Exception:
+                pass
+        return False, 0
+
+
+class SessionSignalBridge(QObject):
+    """Bridges TranslationSession background-thread callbacks onto the Qt GUI thread."""
+
+    state_changed = Signal(object, str)
+    subtitle_received = Signal(object)
+    utterance_received = Signal(object)
+    pending_added = Signal(object)
+    confirmation_resolved = Signal(str, str)
+    telemetry_received = Signal(object)
+    diagnostic_received = Signal(str, str)
+    error_received = Signal(str, object)
+
+    # Async UI-action completions
+    action_finished = Signal(str)
+    action_failed = Signal(str, str)
+    confirm_failed = Signal(str, str)
+    idle_vram_updated = Signal(int, int, int)
+    quick_tone_done = Signal(bool, str)
+    update_check_done = Signal(bool, object, str)
+    update_stage_done = Signal(bool, object, str)
+
+
+class _PendingConfirmCard(QFrame):
+    """Interactive critical-scene confirmation card for a queued Direction A utterance."""
+
+    approve_requested = Signal(str, str, str)
+    edit_respeak_requested = Signal(str, str, str)
+    cancel_requested = Signal(str)
+
+    def __init__(
+        self,
+        pending: PendingConfirmation,
+        *,
+        local_name: str = "中文",
+        remote_name: str = "缅语",
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.utterance_id = pending.utterance_id
+        self._original_zh = pending.zh_source
+        self._original_my = pending.my_translated
+        src_name = _lang_short_zh(pending.src_lang) if pending.src_lang else local_name
+        tgt_name = _lang_short_zh(pending.tgt_lang) if pending.tgt_lang else remote_name
+        self.setObjectName("card_pending")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        lbl_tag = QLabel(f"⏳ 等待确认播报  •  {pending.utterance_id}", self)
+        lbl_tag.setStyleSheet("color: #FBBF24; font-weight: 700; font-size: 11px;")
+        hdr.addWidget(lbl_tag)
+        hdr.addStretch(1)
+        lay.addLayout(hdr)
+        if pending.glossary_hits:
+            lbl_hits = QLabel(f"📌 命中术语：{'  |  '.join(pending.glossary_hits)}", self)
+            lbl_hits.setWordWrap(True)
+            lbl_hits.setFont(make_bilingual_font(9))
+            lbl_hits.setStyleSheet("color: #93C5FD;")
+            lay.addWidget(lbl_hits)
+
+        lbl_zh_hint = QLabel(f"我说的话（{src_name}，可直接改字，改完点重播会重新翻译）：", self)
+        lbl_zh_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lay.addWidget(lbl_zh_hint)
+
+        self.edit_zh = QPlainTextEdit(self)
+        self.edit_zh.setObjectName("edit_confirm_zh")
+        self.edit_zh.setFont(make_bilingual_font(10))
+        self.edit_zh.setPlainText(pending.zh_source)
+        self.edit_zh.setFixedHeight(48)
+        lay.addWidget(self.edit_zh)
+
+        lbl_back = QLabel(f"回译核对（确认意思对不对）：{pending.back_translation or '—'}", self)
+        lbl_back.setWordWrap(True)
+        lbl_back.setFont(make_bilingual_font(9))
+        lbl_back.setStyleSheet("color: #FDE68A;")
+        lay.addWidget(lbl_back)
+
+        lbl_edit_hint = QLabel(f"准备发给对方的{tgt_name}（也可直接编辑）：", self)
+        lbl_edit_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lay.addWidget(lbl_edit_hint)
+
+        self.edit_my = QPlainTextEdit(self)
+        self.edit_my.setObjectName("edit_confirm_my")
+        self.edit_my.setFont(make_bilingual_font(11))
+        self.edit_my.setPlainText(pending.my_translated)
+        self.edit_my.setFixedHeight(64)
+        lay.addWidget(self.edit_my)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+
+        self.btn_approve = QPushButton("✅ 确认并播报", self)
+        self.btn_approve.setObjectName("btn_approve")
+        self.btn_approve.clicked.connect(lambda: self._emit_approve(edited=False))
+        btn_row.addWidget(self.btn_approve)
+
+        self.btn_edit_respeak = QPushButton("✏️ 修改并重播", self)
+        self.btn_edit_respeak.setObjectName("btn_edit_respeak")
+        self.btn_edit_respeak.clicked.connect(lambda: self._emit_approve(edited=True))
+        btn_row.addWidget(self.btn_edit_respeak)
+
+        self.btn_cancel = QPushButton("❌ 取消不发", self)
+        self.btn_cancel.setObjectName("btn_cancel_confirm")
+        self.btn_cancel.clicked.connect(self._on_cancel)
+        btn_row.addWidget(self.btn_cancel)
+        lay.addLayout(btn_row)
+
+    def set_busy(self, busy: bool) -> None:
+        self._set_buttons_enabled(not busy)
+
+    def _set_buttons_enabled(self, enabled: bool) -> None:
+        self.btn_approve.setEnabled(enabled)
+        self.btn_edit_respeak.setEnabled(enabled)
+        self.btn_cancel.setEnabled(enabled)
+
+    def _emit_approve(self, *, edited: bool) -> None:
+        self.set_busy(True)
+        zh_txt = self.edit_zh.toPlainText().strip()
+        my_txt = self.edit_my.toPlainText().strip()
+        edited_zh = zh_txt if zh_txt != self._original_zh else ""
+        if edited:
+            edited_my = "" if edited_zh else my_txt
+            self.edit_respeak_requested.emit(self.utterance_id, edited_my, edited_zh)
+        else:
+            edited_my = "" if (edited_zh or my_txt == self._original_my) else my_txt
+            self.approve_requested.emit(self.utterance_id, edited_my, edited_zh)
+
+    def _on_cancel(self) -> None:
+        self.set_busy(True)
+        self.cancel_requested.emit(self.utterance_id)
+
+
+class MainWindow(QMainWindow):
+    """Primary CallTranslator Studio Window (Chinese UI)."""
+
+    _MAX_FEED_CARDS = 200
+
+    _TIER_ITEMS: tuple[tuple[ModelTier, str], ...] = (
+        (ModelTier.FLAGSHIP, "旗舰档"),
+        (ModelTier.LOW_VRAM, "省显存档"),
+        (ModelTier.CPU_FALLBACK, "极省CPU"),
+    )
+
+    _MODE_ITEMS: tuple[tuple[SessionMode, str], ...] = (
+        (SessionMode.BIDIRECTIONAL, "双向通话"),
+        (SessionMode.LISTEN_ONLY, "仅译对方·省显存"),
+    )
+
+    def __init__(
+        self,
+        session: TranslationSession | None = None,
+        *,
+        config: AppConfig | None = None,
+        glossary: GlossaryStore | None = None,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("main_window")
+        ico = get_app_icon()
+        if not ico.isNull():
+            self.setWindowIcon(ico)
+        self.resize(1240, 860)
+        self.setMinimumSize(1000, 720)
+
+        if session is not None:
+            self._session = session
+            self._config = session.config
+            self._glossary = session.glossary
+        else:
+            self._config = config or load_config()
+            explicit_glossary = glossary
+            if explicit_glossary is None and self._config.glossary_path:
+                explicit_glossary = GlossaryStore.load_json(Path(self._config.glossary_path))
+            self._session = TranslationSession(config=self._config, glossary=explicit_glossary)
+            self._glossary = self._session.glossary
+
+        # R4 privacy invariant: always start every session strictly memory-only
+        self._session.set_record_subtitles(False)
+
+        self._bridge = SessionSignalBridge(self)
+        self._wire_session_callbacks()
+
+        self._busy_action = False
+        self._updating_app = False
+        self._closing = False
+        self._pending_cards: dict[str, _PendingConfirmCard] = {}
+        self._utterance_card_meta: dict[str, QLabel] = {}
+        self._diag_dialog: AudioDiagnosticsDialog | None = None
+        self._glossary_dialog: GlossaryEditorDialog | None = None
+        self._model_manager_dialog: ModelManagerDialog | None = None
+
+        self._overlay = SubtitleOverlay(
+            opacity=self._config.overlay_opacity,
+            font_size=self._config.overlay_font_size,
+            show_source=self._config.overlay_show_source,
+            listen_only=(self._config.session_mode == SessionMode.LISTEN_ONLY),
+            local_name=_lang_short_zh(self._session.local_lang),
+            remote_name=_lang_short_zh(self._session.remote_lang),
+        )
+        self._overlay.opacity_changed.connect(self._on_overlay_opacity_changed)
+        self._overlay.overlay_hidden.connect(self._on_overlay_hidden_by_user)
+        self._overlay.pause_caller_toggled.connect(self._on_overlay_pause_caller_toggled)
+        self._overlay.show_source_changed.connect(self._on_overlay_show_source_changed)
+        self._overlay.font_size_changed.connect(self._on_overlay_font_size_changed)
+        self._overlay.click_through_changed.connect(self._on_overlay_click_through_changed)
+        self._overlay.start_stop_requested.connect(self._toggle_start_stop)
+
+        self._tray_icon: QSystemTrayIcon | None = None
+        self._hotkey_filter: _WinGlobalHotkeyFilter | None = None
+        self._hotkey_registered = False
+
+        self._build_ui()
+        self._sync_ui_from_config()
+        self._sync_language_labels()
+        self._populate_quick_audio_bar()
+        self._apply_session_mode_ui()
+        self._refresh_compliance_badge()
+        self._refresh_monitor_conflict_ui()
+        self._setup_tray_and_hotkey()
+
+        self._idle_vram_timer = QTimer(self)
+        self._idle_vram_timer.setInterval(2500)
+        self._idle_vram_timer.timeout.connect(self._poll_idle_vram_async)
+        self._idle_vram_timer.start()
+        QTimer.singleShot(120, self._poll_idle_vram_async)
+
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setSingleShot(True)
+        self._scroll_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._scroll_timer.setInterval(25)
+        self._scroll_timer.timeout.connect(self._scroll_feed_to_bottom)
+
+        if self._config.overlay_enabled:
+            self._overlay.show()
+
+    def _wire_session_callbacks(self) -> None:
+        self._session.on_state_change = lambda st, msg: self._bridge.state_changed.emit(st, msg)
+        self._session.on_subtitle = lambda rec: self._bridge.subtitle_received.emit(rec)
+        self._session.on_utterance = lambda ev: self._bridge.utterance_received.emit(ev)
+        self._session.on_pending_confirmation = lambda p: self._bridge.pending_added.emit(p)
+        self._session.on_confirmation_resolved = lambda uid, res: self._bridge.confirmation_resolved.emit(uid, res)
+        self._session.on_telemetry = lambda snap: self._bridge.telemetry_received.emit(snap)
+        self._session.on_diagnostic = lambda tag, msg: self._bridge.diagnostic_received.emit(tag, msg)
+        self._session.on_error = lambda msg, exc: self._bridge.error_received.emit(msg, exc)
+
+        qconn = Qt.ConnectionType.QueuedConnection
+        self._bridge.state_changed.connect(self._on_state_changed, qconn)
+        self._bridge.subtitle_received.connect(self._on_subtitle_received, qconn)
+        self._bridge.utterance_received.connect(self._on_utterance_received, qconn)
+        self._bridge.pending_added.connect(self._on_pending_added, qconn)
+        self._bridge.confirmation_resolved.connect(self._on_confirmation_resolved, qconn)
+        self._bridge.telemetry_received.connect(self._on_telemetry_received, qconn)
+        self._bridge.diagnostic_received.connect(self._on_diagnostic_received, qconn)
+        self._bridge.error_received.connect(self._on_error_received, qconn)
+        self._bridge.action_finished.connect(self._on_async_action_finished, qconn)
+        self._bridge.action_failed.connect(self._on_async_action_failed, qconn)
+        self._bridge.confirm_failed.connect(self._on_confirm_failed, qconn)
+        self._bridge.idle_vram_updated.connect(self._on_idle_vram_updated, qconn)
+        self._bridge.quick_tone_done.connect(self._on_quick_tone_done, qconn)
+        self._bridge.update_check_done.connect(self._on_update_check_done, qconn)
+        self._bridge.update_stage_done.connect(self._on_update_stage_done, qconn)
+
+    def _build_ui(self) -> None:
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(9)
+
+        # 1. Top Header & Status Bar
+        header = QFrame(central)
+        header.setObjectName("header_bar")
+        hdr_lay = QHBoxLayout(header)
+        hdr_lay.setContentsMargins(12, 10, 12, 10)
+        hdr_lay.setSpacing(10)
+
+        self.btn_start_stop = QPushButton("▶ 开始通话翻译", header)
+        self.btn_start_stop.setObjectName("btn_start_stop")
+        self.btn_start_stop.setProperty("running", "false")
+        self.btn_start_stop.setMinimumHeight(36)
+        self.btn_start_stop.clicked.connect(self._toggle_start_stop)
+        hdr_lay.addWidget(self.btn_start_stop)
+
+        self.badge_state = QLabel("待机中", header)
+        self.badge_state.setObjectName("badge_pipeline_state")
+        self.badge_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.badge_state.setMinimumWidth(68)
+        hdr_lay.addWidget(self.badge_state)
+
+        self.combo_mode = QComboBox(header)
+        self.combo_mode.setObjectName("combo_mode")
+        self.combo_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.combo_mode.setToolTip(
+            "使用场景切换：\n"
+            "• 双向通话：同时翻译自己和对方（约 3.85 GiB 显存）\n"
+            "• 仅译对方·省显存：按需仅加载缅语识别+翻译模型（约 1.35 GiB 显存，无需麦克风和虚拟声卡）"
+        )
+        for mode, label in self._MODE_ITEMS:
+            self.combo_mode.addItem(label, mode.value)
+        self.combo_mode.currentIndexChanged.connect(self._on_mode_combo_changed)
+        hdr_lay.addWidget(self.combo_mode)
+
+        self.combo_tier = QComboBox(header)
+        self.combo_tier.setObjectName("combo_tier")
+        self.combo_tier.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.combo_tier.setToolTip("模型档位：旗舰档（高准度推荐）/ 省显存档 / 极省CPU发音")
+        for tier, label in self._TIER_ITEMS:
+            self.combo_tier.addItem(label, tier.value)
+        self.combo_tier.currentIndexChanged.connect(self._on_tier_combo_changed)
+        hdr_lay.addWidget(self.combo_tier)
+
+        self.bar_vram = QProgressBar(header)
+        self.bar_vram.setObjectName("bar_vram")
+        self.bar_vram.setRange(0, 6144)
+        self.bar_vram.setValue(0)
+        self.bar_vram.setFormat("显存检测中...")
+        self.bar_vram.setMinimumWidth(220)
+        self.bar_vram.setToolTip("GPU 显存实时监控（6G 预算内安全运行）")
+        self.bar_vram.setProperty("over_budget", "false")
+        hdr_lay.addWidget(self.bar_vram, 1)
+
+        self.lbl_dir_a_latency = QLabel("我说→对方: -- ms", header)
+        self.lbl_dir_a_latency.setObjectName("lbl_dir_a_latency")
+        self.lbl_dir_a_latency.setStyleSheet(
+            "background: #132820; border: 1px solid #1F5E48; border-radius: 7px; "
+            "padding: 4px 8px; color: #6EE7B7; font-size: 11px; font-weight: 600;"
+        )
+        hdr_lay.addWidget(self.lbl_dir_a_latency)
+
+        self.lbl_dir_b_latency = QLabel("对方→我看: -- ms", header)
+        self.lbl_dir_b_latency.setObjectName("lbl_dir_b_latency")
+        self.lbl_dir_b_latency.setStyleSheet(
+            "background: #142236; border: 1px solid #264D78; border-radius: 7px; "
+            "padding: 4px 8px; color: #93C5FD; font-size: 11px; font-weight: 600;"
+        )
+        hdr_lay.addWidget(self.lbl_dir_b_latency)
+
+        self.badge_compliance = QLabel("纯本地离线 · 零联网", header)
+        self.badge_compliance.setObjectName("badge_compliance")
+        hdr_lay.addWidget(self.badge_compliance)
+
+        root.addWidget(header)
+
+        # 1b. Dynamic Language Pair + Model Manager + Hot-Update Bar
+        lang_bar = QFrame(central)
+        lang_bar.setObjectName("controls_bar")
+        lang_lay = QHBoxLayout(lang_bar)
+        lang_lay.setContentsMargins(12, 7, 12, 7)
+        lang_lay.setSpacing(8)
+
+        lbl_loc = QLabel("🗣️ 我方语言:", lang_bar)
+        lbl_loc.setStyleSheet("color: #6EE7B7; font-weight: 700; font-size: 12px;")
+        lang_lay.addWidget(lbl_loc)
+
+        self.combo_local_lang = QComboBox(lang_bar)
+        self.combo_local_lang.setObjectName("combo_local_lang")
+        self.combo_local_lang.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.combo_local_lang.setToolTip("选择您对着麦克风说的语言（我方母语）")
+        for prof in LANGUAGE_PROFILES.values():
+            self.combo_local_lang.addItem(_lang_combo_label(prof.code), prof.code)
+        self.combo_local_lang.currentIndexChanged.connect(self._on_local_lang_changed)
+        lang_lay.addWidget(self.combo_local_lang)
+
+        self.btn_swap_langs = QPushButton("⇄", lang_bar)
+        self.btn_swap_langs.setObjectName("btn_swap_langs")
+        self.btn_swap_langs.setFixedWidth(32)
+        self.btn_swap_langs.setToolTip("快速互换我方语言与对方语言")
+        self.btn_swap_langs.clicked.connect(self._on_swap_langs_clicked)
+        lang_lay.addWidget(self.btn_swap_langs)
+
+        lbl_rem = QLabel("🌐 对方语言:", lang_bar)
+        lbl_rem.setStyleSheet("color: #93C5FD; font-weight: 700; font-size: 12px;")
+        lang_lay.addWidget(lbl_rem)
+
+        self.combo_remote_lang = QComboBox(lang_bar)
+        self.combo_remote_lang.setObjectName("combo_remote_lang")
+        self.combo_remote_lang.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.combo_remote_lang.setToolTip("选择通话对方说的语言（标有 [待验证] 表示第一批待实测扩展语种）")
+        for prof in LANGUAGE_PROFILES.values():
+            self.combo_remote_lang.addItem(_lang_combo_label(prof.code), prof.code)
+        self.combo_remote_lang.currentIndexChanged.connect(self._on_remote_lang_changed)
+        lang_lay.addWidget(self.combo_remote_lang)
+
+        self.lbl_lang_pair_badge = QLabel("", lang_bar)
+        self.lbl_lang_pair_badge.setObjectName("lbl_lang_pair_badge")
+        self.lbl_lang_pair_badge.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
+        lang_lay.addWidget(self.lbl_lang_pair_badge)
+
+        lang_lay.addStretch(1)
+
+        self.btn_model_manager = QPushButton("📦 模型中心", lang_bar)
+        self.btn_model_manager.setObjectName("btn_model_manager")
+        self.btn_model_manager.setToolTip("打开模型管理中心：按当前语言对最小化下载、离线导入与清理未用模型")
+        self.btn_model_manager.clicked.connect(self._open_model_manager)
+        lang_lay.addWidget(self.btn_model_manager)
+
+        self.btn_check_update = QPushButton("🔄 检查更新", lang_bar)
+        self.btn_check_update.setObjectName("btn_check_update")
+        self.btn_check_update.setToolTip("从配置的更新源检查、下载校验并准备应用热更新")
+        self.btn_check_update.clicked.connect(self._on_check_update_clicked)
+        lang_lay.addWidget(self.btn_check_update)
+
+        root.addWidget(lang_bar)
+
+        # 2. 1-Glance Beginner Soundcard Quick-Setup Bar (3 slots + 1-click auto + call app hint)
+        quick_audio = QFrame(central)
+        quick_audio.setObjectName("audio_quick_bar")
+        qa_outer = QVBoxLayout(quick_audio)
+        qa_outer.setContentsMargins(12, 8, 12, 8)
+        qa_outer.setSpacing(6)
+
+        qa_row = QHBoxLayout()
+        qa_row.setSpacing(8)
+
+        lbl_qmic = QLabel("① 🎤 我说话的麦:", quick_audio)
+        lbl_qmic.setStyleSheet("color: #6EE7B7; font-weight: 700; font-size: 12px;")
+        qa_row.addWidget(lbl_qmic)
+
+        self.combo_quick_mic = QComboBox(quick_audio)
+        self.combo_quick_mic.setObjectName("combo_quick_mic")
+        self.combo_quick_mic.setMinimumWidth(160)
+        self.combo_quick_mic.setToolTip("选择您说话的物理麦克风（耳机麦或电脑麦）")
+        self.combo_quick_mic.currentIndexChanged.connect(lambda _i: self._on_quick_audio_changed())
+        qa_row.addWidget(self.combo_quick_mic, 1)
+
+        lbl_qlb = QLabel("② 🎧 听对方的耳机:", quick_audio)
+        lbl_qlb.setStyleSheet("color: #93C5FD; font-weight: 700; font-size: 12px;")
+        qa_row.addWidget(lbl_qlb)
+
+        self.combo_quick_loopback = QComboBox(quick_audio)
+        self.combo_quick_loopback.setObjectName("combo_quick_loopback")
+        self.combo_quick_loopback.setMinimumWidth(160)
+        self.combo_quick_loopback.setToolTip("选择您戴着听对方声音的耳机，软件会自动从这里抓对方语音来翻译")
+        self.combo_quick_loopback.currentIndexChanged.connect(lambda _i: self._on_quick_audio_changed())
+        qa_row.addWidget(self.combo_quick_loopback, 1)
+
+        lbl_qvc = QLabel("③ 🔊 给对方听的虚拟麦:", quick_audio)
+        lbl_qvc.setStyleSheet("color: #FDE68A; font-weight: 700; font-size: 12px;")
+        qa_row.addWidget(lbl_qvc)
+
+        self.combo_quick_virtual_cable = QComboBox(quick_audio)
+        self.combo_quick_virtual_cable.setObjectName("combo_quick_virtual_cable")
+        self.combo_quick_virtual_cable.setMinimumWidth(170)
+        self.combo_quick_virtual_cable.setToolTip("软件会把翻译好的语音播到这里；请在微信/Teams/Zoom里把麦克风选成这个虚拟声卡")
+        self.combo_quick_virtual_cable.currentIndexChanged.connect(lambda _i: self._on_quick_audio_changed())
+        qa_row.addWidget(self.combo_quick_virtual_cable, 1)
+
+        self.btn_quick_auto_audio = QPushButton("✨ 一键自动配好", quick_audio)
+        self.btn_quick_auto_audio.setObjectName("btn_quick_auto_audio")
+        self.btn_quick_auto_audio.setToolTip("不懂选哪个？点这里自动选好最合适的麦克风、耳机和虚拟声卡")
+        self.btn_quick_auto_audio.clicked.connect(self._on_quick_auto_audio)
+        qa_row.addWidget(self.btn_quick_auto_audio)
+
+        self.btn_quick_test_tone = QPushButton("🔔 测虚拟麦", quick_audio)
+        self.btn_quick_test_tone.setObjectName("btn_quick_test_tone")
+        self.btn_quick_test_tone.setToolTip("向虚拟声卡发一声“滴”，测试通话软件里的麦克风条会不会跳动")
+        self.btn_quick_test_tone.clicked.connect(self._on_quick_test_tone)
+        qa_row.addWidget(self.btn_quick_test_tone)
+
+        qa_outer.addLayout(qa_row)
+
+        self.lbl_quick_call_hint = QLabel("", quick_audio)
+        self.lbl_quick_call_hint.setObjectName("lbl_quick_call_hint")
+        self.lbl_quick_call_hint.setWordWrap(True)
+        self.lbl_quick_call_hint.setStyleSheet("color: #BAE6FD; font-size: 11px;")
+        qa_outer.addWidget(self.lbl_quick_call_hint)
+
+        root.addWidget(quick_audio)
+
+        # 3. Quick Audio Controls Bar
+        controls = QFrame(central)
+        controls.setObjectName("controls_bar")
+        ctl_lay = QHBoxLayout(controls)
+        ctl_lay.setContentsMargins(10, 7, 10, 7)
+        ctl_lay.setSpacing(6)
+
+        self.btn_mute_mic = QPushButton("🎤 静音麦", controls)
+        self.btn_mute_mic.setObjectName("btn_mute_mic")
+        self.btn_mute_mic.setCheckable(True)
+        self.btn_mute_mic.setToolTip("暂停转录和翻译自己说的话")
+        self.btn_mute_mic.toggled.connect(self._on_mute_mic_toggled)
+        ctl_lay.addWidget(self.btn_mute_mic)
+
+        self.btn_mute_loopback = QPushButton("🎧 暂停译对方", controls)
+        self.btn_mute_loopback.setObjectName("btn_mute_loopback")
+        self.btn_mute_loopback.setCheckable(True)
+        self.btn_mute_loopback.setToolTip("暂停转录和翻译听到的对方声音（仍可在耳机中正常听到原声）")
+        self.btn_mute_loopback.toggled.connect(self._on_mute_loopback_toggled)
+        ctl_lay.addWidget(self.btn_mute_loopback)
+
+        self.btn_mute_tts = QPushButton("🔊 暂停发音", controls)
+        self.btn_mute_tts.setObjectName("btn_mute_tts")
+        self.btn_mute_tts.setCheckable(True)
+        self.btn_mute_tts.setToolTip("暂停把翻译后的缅语发音播报给对方")
+        self.btn_mute_tts.toggled.connect(self._on_mute_tts_toggled)
+        ctl_lay.addWidget(self.btn_mute_tts)
+
+        self.btn_barge_in = QPushButton("✋ 打断播报", controls)
+        self.btn_barge_in.setObjectName("btn_barge_in")
+        self.btn_barge_in.setToolTip("对方插话或说错想立刻停掉正在读的缅语时点这里")
+        self.btn_barge_in.clicked.connect(self._on_barge_in_clicked)
+        ctl_lay.addWidget(self.btn_barge_in)
+
+        self.chk_local_monitor = QCheckBox("🎧 监听", controls)
+        self.chk_local_monitor.setObjectName("chk_local_monitor")
+        self.chk_local_monitor.setToolTip("勾选后可在独立副耳机/音箱听到发给对方的翻译语音（平时建议关闭防回声）")
+        self.chk_local_monitor.toggled.connect(self._on_local_monitor_toggled)
+        ctl_lay.addWidget(self.chk_local_monitor)
+
+        self.slider_monitor_gain = QSlider(Qt.Orientation.Horizontal, controls)
+        self.slider_monitor_gain.setObjectName("slider_monitor_gain")
+        self.slider_monitor_gain.setRange(0, 100)
+        self.slider_monitor_gain.setFixedWidth(64)
+        self.slider_monitor_gain.valueChanged.connect(self._on_monitor_gain_changed)
+        ctl_lay.addWidget(self.slider_monitor_gain)
+
+        self.lbl_monitor_warn = QLabel("", controls)
+        self.lbl_monitor_warn.setObjectName("lbl_monitor_warn")
+        self.lbl_monitor_warn.setStyleSheet("color: #F87171; font-size: 11px; font-weight: 600;")
+        ctl_lay.addWidget(self.lbl_monitor_warn)
+
+        ctl_lay.addStretch(1)
+
+        self.chk_floating_overlay = QCheckBox("🪟 悬浮字幕", controls)
+        self.chk_floating_overlay.setObjectName("chk_floating_overlay")
+        self.chk_floating_overlay.toggled.connect(self._on_overlay_toggled)
+        ctl_lay.addWidget(self.chk_floating_overlay)
+
+        self.btn_overlay_unlock = QPushButton("🔓 解除穿透", controls)
+        self.btn_overlay_unlock.setObjectName("btn_overlay_unlock")
+        self.btn_overlay_unlock.setToolTip("关闭悬浮字幕的鼠标穿透锁定，恢复拖动与按钮操作")
+        self.btn_overlay_unlock.setVisible(False)
+        self.btn_overlay_unlock.clicked.connect(self._on_unlock_overlay_clicked)
+        ctl_lay.addWidget(self.btn_overlay_unlock)
+
+        self.btn_setup_guide = QPushButton("📘 新手向导", controls)
+        self.btn_setup_guide.setObjectName("btn_setup_guide")
+        self.btn_setup_guide.setToolTip("新手 4 步配置向导")
+        self.btn_setup_guide.clicked.connect(self._open_setup_wizard)
+        ctl_lay.addWidget(self.btn_setup_guide)
+
+        self.btn_diagnostics = QPushButton("🎚️ 声卡检测", controls)
+        self.btn_diagnostics.setObjectName("btn_diagnostics")
+        self.btn_diagnostics.setToolTip("声卡高级检测与实时音量表")
+        self.btn_diagnostics.clicked.connect(self._open_diagnostics)
+        ctl_lay.addWidget(self.btn_diagnostics)
+
+        self.btn_glossary = QPushButton("📖 专有名词表", controls)
+        self.btn_glossary.setObjectName("btn_glossary")
+        self.btn_glossary.clicked.connect(self._open_glossary)
+        ctl_lay.addWidget(self.btn_glossary)
+
+        root.addWidget(controls)
+
+        # 4. Center Splitter: Bilingual Feed (left) + Critical-Scene Confirmation Panel (right)
+        splitter = QSplitter(Qt.Orientation.Horizontal, central)
+        splitter.setObjectName("main_splitter")
+
+        # Left: Bilingual Subtitle Feed
+        feed_container = QWidget(splitter)
+        feed_box = QVBoxLayout(feed_container)
+        feed_box.setContentsMargins(0, 0, 0, 0)
+        feed_box.setSpacing(6)
+
+        feed_hdr = QHBoxLayout()
+        lbl_feed = QLabel("💬 实时双语对话记录", feed_container)
+        lbl_feed.setStyleSheet("font-size: 13px; font-weight: 700; color: #E2E8F0;")
+        feed_hdr.addWidget(lbl_feed)
+        feed_hdr.addStretch(1)
+        self.lbl_echo_status = QLabel("防回声已拦截: 0 条", feed_container)
+        self.lbl_echo_status.setObjectName("lbl_echo_status")
+        self.lbl_echo_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        feed_hdr.addWidget(self.lbl_echo_status)
+        feed_box.addLayout(feed_hdr)
+
+        self.feed_scroll = QScrollArea(feed_container)
+        self.feed_scroll.setObjectName("feed_scroll")
+        self.feed_scroll.setWidgetResizable(True)
+        self._feed_inner = QWidget(self.feed_scroll)
+        self._feed_inner.setObjectName("scroll_canvas")
+        self._feed_layout = QVBoxLayout(self._feed_inner)
+        self._feed_layout.setContentsMargins(10, 10, 10, 10)
+        self._feed_layout.setSpacing(8)
+        self._feed_layout.addStretch(1)
+        self.feed_scroll.setWidget(self._feed_inner)
+        feed_box.addWidget(self.feed_scroll, 1)
+
+        splitter.addWidget(feed_container)
+
+        # Right: Critical-Scene Confirmation Panel
+        confirm_panel = QFrame(splitter)
+        confirm_panel.setObjectName("confirm_panel")
+        confirm_panel.setMinimumWidth(350)
+        conf_lay = QVBoxLayout(confirm_panel)
+        conf_lay.setContentsMargins(10, 10, 10, 10)
+        conf_lay.setSpacing(8)
+
+        self.chk_confirm_before_speak = QCheckBox(
+            "✅ 关键句子先确认再发音（防翻错）",
+            confirm_panel,
+        )
+        self.chk_confirm_before_speak.setObjectName("chk_confirm_before_speak")
+        self.chk_confirm_before_speak.setStyleSheet("font-weight: 700; color: #FDE68A;")
+        self.chk_confirm_before_speak.toggled.connect(self._on_confirm_toggle)
+        conf_lay.addWidget(self.chk_confirm_before_speak)
+
+        self.lbl_confirm_hint = QLabel(
+            "平时不勾即可自动实时播报；谈金额、地址、时间等重要信息时勾选此项，软件会先在下方显示「回译核对」，您看懂确认没翻错再点“确认并播报”。",
+            confirm_panel,
+        )
+        self.lbl_confirm_hint.setWordWrap(True)
+        self.lbl_confirm_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        conf_lay.addWidget(self.lbl_confirm_hint)
+
+        self.confirm_scroll = QScrollArea(confirm_panel)
+        self.confirm_scroll.setObjectName("confirm_scroll")
+        self.confirm_scroll.setWidgetResizable(True)
+        self._confirm_inner = QWidget(self.confirm_scroll)
+        self._confirm_inner.setObjectName("scroll_canvas")
+        self._confirm_layout = QVBoxLayout(self._confirm_inner)
+        self._confirm_layout.setContentsMargins(6, 6, 6, 6)
+        self._confirm_layout.setSpacing(8)
+        self._confirm_layout.addStretch(1)
+        self.confirm_scroll.setWidget(self._confirm_inner)
+        conf_lay.addWidget(self.confirm_scroll, 1)
+
+        splitter.addWidget(confirm_panel)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        root.addWidget(splitter, 1)
+
+        # 5. Privacy & Subtitle Recording Bar
+        privacy = QFrame(central)
+        privacy.setObjectName("privacy_bar")
+        prv_lay = QHBoxLayout(privacy)
+        prv_lay.setContentsMargins(12, 8, 12, 8)
+        prv_lay.setSpacing(10)
+
+        self.lbl_privacy_status = QLabel("🔒 仅当前显示（不自动保存记录）", privacy)
+        self.lbl_privacy_status.setObjectName("lbl_privacy_status")
+        prv_lay.addWidget(self.lbl_privacy_status)
+
+        self.chk_record_subtitles = QCheckBox("记录本次字幕", privacy)
+        self.chk_record_subtitles.setObjectName("chk_record_subtitles")
+        self.chk_record_subtitles.toggled.connect(self._on_record_subtitles_toggled)
+        prv_lay.addWidget(self.chk_record_subtitles)
+
+        prv_lay.addStretch(1)
+
+        self.lbl_status_msg = QLabel("准备就绪，点击左上角绿色按钮即可开始", privacy)
+        self.lbl_status_msg.setObjectName("lbl_status_msg")
+        self.lbl_status_msg.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        prv_lay.addWidget(self.lbl_status_msg)
+
+        self.btn_export_subtitles = QPushButton("💾 导出字幕", privacy)
+        self.btn_export_subtitles.setObjectName("btn_export_subtitles")
+        self.btn_export_subtitles.clicked.connect(self._export_subtitles)
+        prv_lay.addWidget(self.btn_export_subtitles)
+
+        self.btn_clear_session = QPushButton("🗑️ 清空屏幕", privacy)
+        self.btn_clear_session.setObjectName("btn_clear_session")
+        self.btn_clear_session.clicked.connect(self._clear_session_feed)
+        prv_lay.addWidget(self.btn_clear_session)
+
+        root.addWidget(privacy)
+
+        self._apply_state_badge_style(self._session.state)
+
+    # ------------------------------------------------------------------
+    # Quick Soundcard Bar Helpers
+    # ------------------------------------------------------------------
+
+    def _populate_quick_audio_bar(self) -> None:
+        inv: DeviceInventory = self._session.inventory
+        cfg = self._session.config
+        rec = inv.recommended_defaults()
+
+        def _fill(combo: QComboBox, devs: list[AudioDeviceInfo], saved_name: str, fallback: AudioDeviceInfo | None) -> None:
+            combo.blockSignals(True)
+            combo.clear()
+            for dev in devs:
+                tags: list[str] = []
+                if dev.is_default:
+                    tags.append("默认")
+                if dev.is_virtual_cable:
+                    tags.append("虚拟声卡")
+                suffix = f" [{'｜'.join(tags)}]" if tags else ""
+                clean_name = dev.name.replace(" [Loopback]", "")
+                combo.addItem(f"{clean_name}{suffix}", dev.name)
+            target = saved_name or (fallback.name if fallback else "")
+            if target:
+                idx = combo.findData(target)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+
+        _fill(self.combo_quick_mic, inv.inputs, cfg.mic_device_name, rec.get("mic"))
+        _fill(self.combo_quick_loopback, inv.loopbacks, cfg.loopback_device_name, rec.get("loopback"))
+        _fill(self.combo_quick_virtual_cable, inv.outputs, cfg.virtual_cable_name, rec.get("virtual_cable"))
+        self._update_quick_call_hint()
+
+    def _update_quick_call_hint(self) -> None:
+        inv = self._session.inventory
+        lb_name = str(self.combo_quick_loopback.currentData() or "").replace(" [Loopback]", "")
+        hp = lb_name or "您的耳机"
+        rem_short = _lang_short_zh(self._session.remote_lang)
+        if self._session.config.session_mode == SessionMode.LISTEN_ONLY:
+            self.lbl_quick_call_hint.setText(
+                f"💡 仅翻译对方（省显存）模式：只需选好「② 听对方的耳机（{hp}）」，无需麦克风和虚拟声卡，按需仅加载{rem_short}识别+翻译模型！"
+            )
+            return
+        virt_in = [d for d in inv.inputs if d.is_virtual_cable]
+        vc_out_name = str(self.combo_quick_virtual_cable.currentData() or "")
+        if virt_in:
+            call_mic = virt_in[0].name
+        elif "voicemod" in vc_out_name.lower():
+            call_mic = "麦克风 (Voicemod Virtual Audio Device)"
+        elif "cable" in vc_out_name.lower():
+            call_mic = "CABLE Output (VB-Audio Virtual Cable)"
+        else:
+            call_mic = "请先安装 VB-Cable 或 Voicemod 虚拟声卡"
+        self.lbl_quick_call_hint.setText(
+            f"💡 通话软件（微信 / Teams / Zoom）只需改 2 处：① 麦克风选「{call_mic}」（播报{rem_short}）  ② 扬声器选「{hp}」，戴上耳机即可直接开聊！"
+        )
+
+    def _on_quick_audio_changed(self) -> None:
+        mic_name = str(self.combo_quick_mic.currentData() or "")
+        lb_name = str(self.combo_quick_loopback.currentData() or "")
+        vc_name = str(self.combo_quick_virtual_cable.currentData() or "")
+        ok, msg = self._session.select_devices(
+            mic_name=mic_name,
+            loopback_name=lb_name,
+            virtual_cable_name=vc_name,
+            monitor_name=self._session.config.monitor_device_name,
+        )
+        self._update_quick_call_hint()
+        self._refresh_monitor_conflict_ui()
+        self.lbl_status_msg.setText("✅ 声卡已更新并生效" if ok else f"声卡提示：{msg}")
+
+    def _on_quick_auto_audio(self) -> None:
+        inv = self._session.inventory
+        rec = inv.recommended_defaults()
+        mic = rec.get("mic")
+        lb = rec.get("loopback")
+        vc = rec.get("virtual_cable")
+        mon = rec.get("monitor")
+        ok, msg = self._session.select_devices(
+            mic_name=mic.name if mic else "",
+            loopback_name=lb.name if lb else "",
+            virtual_cable_name=vc.name if vc else "",
+            monitor_name=mon.name if mon else "",
+        )
+        self._populate_quick_audio_bar()
+        self._refresh_monitor_conflict_ui()
+        self.lbl_status_msg.setText("✨ 已一键自动配好最佳麦克风、耳机与虚拟声卡！" if ok else f"自动匹配提示：{msg}")
+
+    def _on_quick_test_tone(self) -> None:
+        vc_name = str(self.combo_quick_virtual_cable.currentData() or "")
+        dev = self._session.inventory.find_output(vc_name, prefer_virtual_cable=True)
+        if dev is None:
+            self.lbl_status_msg.setText("⚠️ 尚未检测到虚拟声卡，请先安装 VB-Cable 或 Voicemod。")
+            return
+        self.btn_quick_test_tone.setEnabled(False)
+        self.lbl_status_msg.setText(f"🔔 正在向「{dev.name}」发送测试“滴”声...")
+
+        def _worker() -> None:
+            try:
+                play_test_tone(dev, freq=440.0, duration_s=0.6, amplitude=0.22)
+                self._bridge.quick_tone_done.emit(True, f"✅ 测试“滴”声已发送至「{dev.name}」，可查看通话软件麦克风条是否跳动！")
+            except Exception as exc:
+                self._bridge.quick_tone_done.emit(False, f"❌ 虚拟麦发声测试失败：{exc}")
+
+        threading.Thread(target=_worker, name="QuickToneWorker", daemon=True).start()
+
+    def _on_quick_tone_done(self, _ok: bool, msg: str) -> None:
+        self.btn_quick_test_tone.setEnabled(True)
+        self.lbl_status_msg.setText(msg)
+
+    # ------------------------------------------------------------------
+    # Config Sync & Compliance Badge
+    # ------------------------------------------------------------------
+
+    def _sync_ui_from_config(self) -> None:
+        cfg = self._session.config
+        mode_idx = self.combo_mode.findData(cfg.session_mode.value)
+        if mode_idx >= 0:
+            self.combo_mode.blockSignals(True)
+            self.combo_mode.setCurrentIndex(mode_idx)
+            self.combo_mode.blockSignals(False)
+
+        idx = self.combo_tier.findData(cfg.model_tier.value)
+        if idx >= 0:
+            self.combo_tier.blockSignals(True)
+            self.combo_tier.setCurrentIndex(idx)
+            self.combo_tier.blockSignals(False)
+
+        loc_idx = self.combo_local_lang.findData(self._session.local_lang)
+        if loc_idx >= 0:
+            self.combo_local_lang.blockSignals(True)
+            self.combo_local_lang.setCurrentIndex(loc_idx)
+            self.combo_local_lang.blockSignals(False)
+
+        rem_idx = self.combo_remote_lang.findData(self._session.remote_lang)
+        if rem_idx >= 0:
+            self.combo_remote_lang.blockSignals(True)
+            self.combo_remote_lang.setCurrentIndex(rem_idx)
+            self.combo_remote_lang.blockSignals(False)
+
+        self.btn_mute_mic.blockSignals(True)
+        self.btn_mute_mic.setChecked(cfg.mic_muted)
+        self.btn_mute_mic.setText("🔇 已静音麦" if cfg.mic_muted else "🎤 静音麦")
+        self.btn_mute_mic.blockSignals(False)
+
+        self.btn_mute_loopback.blockSignals(True)
+        self.btn_mute_loopback.setChecked(cfg.loopback_muted)
+        self.btn_mute_loopback.setText("🔇 已暂停对方" if cfg.loopback_muted else "🎧 暂停译对方")
+        self.btn_mute_loopback.blockSignals(False)
+        self._overlay.set_caller_paused(cfg.loopback_muted)
+
+        self.btn_mute_tts.blockSignals(True)
+        self.btn_mute_tts.setChecked(cfg.tts_muted)
+        self.btn_mute_tts.setText("🔇 已暂停发音" if cfg.tts_muted else "🔊 暂停发音")
+        self.btn_mute_tts.blockSignals(False)
+
+        self.chk_local_monitor.blockSignals(True)
+        self.chk_local_monitor.setChecked(cfg.local_monitor_enabled)
+        self.chk_local_monitor.blockSignals(False)
+
+        self.slider_monitor_gain.blockSignals(True)
+        self.slider_monitor_gain.setValue(int(round(cfg.local_monitor_gain * 100)))
+        self.slider_monitor_gain.blockSignals(False)
+
+        self.chk_floating_overlay.blockSignals(True)
+        self.chk_floating_overlay.setChecked(cfg.overlay_enabled)
+        self.chk_floating_overlay.blockSignals(False)
+
+        self.chk_confirm_before_speak.blockSignals(True)
+        self.chk_confirm_before_speak.setChecked(cfg.confirm_before_speak)
+        self.chk_confirm_before_speak.blockSignals(False)
+
+        self.chk_record_subtitles.blockSignals(True)
+        self.chk_record_subtitles.setChecked(cfg.record_subtitles)
+        self.chk_record_subtitles.blockSignals(False)
+        self._update_privacy_badge(None)
+
+    def _refresh_compliance_badge(self) -> None:
+        res = audit_environment(check_stubs=True)
+        if res.ok and res.offline_env_ready:
+            self.badge_compliance.setText("纯本地 · 离线")
+            self.badge_compliance.setToolTip("纯本地离线 · 零联网 · 零云端 API")
+            self.badge_compliance.setStyleSheet(
+                "background: #064E3B; border: 1px solid #10B981; border-radius: 8px; "
+                "padding: 4px 8px; color: #D1FAE5; font-size: 11px; font-weight: 700;"
+            )
+        elif res.ok:
+            self.badge_compliance.setText("纯本地模式 · 就绪")
+            self.badge_compliance.setStyleSheet(
+                "background: #1E3A8A; border: 1px solid #3B82F6; border-radius: 8px; "
+                "padding: 4px 9px; color: #DBEAFE; font-size: 11px; font-weight: 700;"
+            )
+        else:
+            self.badge_compliance.setText("⚠️ 环境异常警告")
+            self.badge_compliance.setStyleSheet(
+                "background: #7F1D1D; border: 1px solid #EF4444; border-radius: 8px; "
+                "padding: 4px 9px; color: #FEE2E2; font-size: 11px; font-weight: 700;"
+            )
+
+    def _refresh_monitor_conflict_ui(self) -> None:
+        if self._session.config.session_mode == SessionMode.LISTEN_ONLY:
+            self.chk_local_monitor.setEnabled(False)
+            self.slider_monitor_gain.setEnabled(False)
+            self.lbl_monitor_warn.setText("")
+            return
+        inv = self._session.inventory
+        rec = inv.recommended_defaults()
+        lb_name = self._session.config.loopback_device_name or (rec["loopback"].name if rec["loopback"] else "")
+        mon_name = self._session.config.monitor_device_name or (rec["monitor"].name if rec["monitor"] else "")
+        if endpoints_conflict(mon_name, lb_name):
+            if self.chk_local_monitor.isChecked():
+                self.chk_local_monitor.blockSignals(True)
+                self.chk_local_monitor.setChecked(False)
+                self.chk_local_monitor.blockSignals(False)
+                self._session.set_local_monitor(False)
+            self.chk_local_monitor.setEnabled(False)
+            self.slider_monitor_gain.setEnabled(False)
+            self.lbl_monitor_warn.setText("防回声：监听与耳机冲突已自动关闭")
+        else:
+            self.chk_local_monitor.setEnabled(True)
+            self.slider_monitor_gain.setEnabled(True)
+            self.lbl_monitor_warn.setText("")
+
+    # ------------------------------------------------------------------
+    # Async Session Controls
+    # ------------------------------------------------------------------
+
+    def _start_stop_label(self, running: bool) -> str:
+        if self._session.config.session_mode == SessionMode.LISTEN_ONLY:
+            return "⏹ 停止听译" if running else "▶ 开始听译对方"
+        return "⏹ 停止翻译" if running else "▶ 开始通话翻译"
+
+    def _apply_session_mode_ui(self) -> None:
+        is_listen_only = self._session.config.session_mode == SessionMode.LISTEN_ONLY
+        dir_a_enabled = not is_listen_only
+
+        self.btn_mute_mic.setEnabled(dir_a_enabled)
+        self.btn_mute_tts.setEnabled(dir_a_enabled)
+        self.btn_barge_in.setEnabled(dir_a_enabled)
+        self.chk_confirm_before_speak.setEnabled(dir_a_enabled)
+        self.combo_quick_mic.setEnabled(dir_a_enabled)
+        self.combo_quick_virtual_cable.setEnabled(dir_a_enabled)
+        self.btn_quick_test_tone.setEnabled(dir_a_enabled)
+
+        if is_listen_only:
+            self.lbl_dir_a_latency.setText("我说→对方: 已关闭")
+            self.lbl_dir_a_latency.setStyleSheet(
+                "background: #161E28; border: 1px solid #2A3544; border-radius: 7px; "
+                "padding: 4px 8px; color: #64748B; font-size: 11px; font-weight: 600;"
+            )
+        else:
+            if "关闭" in self.lbl_dir_a_latency.text():
+                self.lbl_dir_a_latency.setText("我说→对方: -- ms")
+            self.lbl_dir_a_latency.setStyleSheet(
+                "background: #132820; border: 1px solid #1F5E48; border-radius: 7px; "
+                "padding: 4px 8px; color: #6EE7B7; font-size: 11px; font-weight: 600;"
+            )
+
+        if not self._busy_action:
+            running = self._session.is_running
+            self.btn_start_stop.setText(self._start_stop_label(running))
+            self.btn_start_stop.setProperty("running", "true" if running else "false")
+            self.btn_start_stop.style().unpolish(self.btn_start_stop)
+            self.btn_start_stop.style().polish(self.btn_start_stop)
+            self._overlay.set_running_state(running, busy=False)
+
+        self._overlay.set_listen_only(is_listen_only)
+        self._update_quick_call_hint()
+        self._refresh_monitor_conflict_ui()
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy_action = busy
+        self.btn_start_stop.setEnabled(not busy)
+        self.combo_tier.setEnabled(not busy)
+        self.combo_mode.setEnabled(not busy)
+        self.combo_local_lang.setEnabled(not busy)
+        self.combo_remote_lang.setEnabled(not busy)
+        self.btn_swap_langs.setEnabled(not busy)
+        self._overlay.set_running_state(self._session.is_running, busy=busy)
+
+    def _toggle_start_stop(self) -> None:
+        if self._busy_action:
+            return
+        self._set_busy(True)
+        if self._session.is_running:
+            self.btn_start_stop.setText("⏳ 正在停止...")
+            self._run_worker("stop", self._session.stop)
+        else:
+            self.btn_start_stop.setText(
+                "⏳ 按需加载听译模型..."
+                if self._session.config.session_mode == SessionMode.LISTEN_ONLY
+                else "⏳ 正在加载模型..."
+            )
+            self._run_worker("start", lambda: self._session.start(with_audio_io=True))
+
+    def _on_mode_combo_changed(self, _index: int) -> None:
+        if self._busy_action:
+            return
+        mode_val = str(self.combo_mode.currentData() or SessionMode.BIDIRECTIONAL.value)
+        target = SessionMode(mode_val)
+        if target == self._session.config.session_mode and (
+            self._session._loaded_mode is None or self._session._loaded_mode == target
+        ):
+            self._apply_session_mode_ui()
+            return
+
+        rem_short = _lang_short_zh(self._session.remote_lang)
+        # Fast path when completely idle and no models loaded yet
+        if not self._session.is_running and self._session._loaded_mode is None:
+            self._session.config.session_mode = target
+            self._apply_session_mode_ui()
+            msg = (
+                f"已切换为「仅翻译对方 · 省显存」模式（点击开始后仅加载{rem_short}识别+翻译模型）"
+                if target == SessionMode.LISTEN_ONLY
+                else "已切换为「双向通话」模式（点击开始后加载完整双向模型）"
+            )
+            self.lbl_status_msg.setText(msg)
+            return
+
+        self._set_busy(True)
+        self.lbl_status_msg.setText(f"正在切换使用场景：{self.combo_mode.currentText()}...")
+        self._run_worker(f"switch_mode:{target.value}", lambda: self._session.switch_mode(target))
+
+    def _on_tier_combo_changed(self, _index: int) -> None:
+        if self._busy_action:
+            return
+        tier_val = str(self.combo_tier.currentData() or ModelTier.FLAGSHIP.value)
+        target = ModelTier(tier_val)
+        if target == self._session.config.model_tier and self._session._loaded_tier == target:
+            return
+        self._set_busy(True)
+        self.lbl_status_msg.setText(f"正在切换模型档位：{self.combo_tier.currentText()}...")
+        self._run_worker(f"switch_tier:{target.value}", lambda: self._session.switch_tier(target))
+
+    def _on_local_lang_changed(self, _index: int) -> None:
+        if self._busy_action:
+            return
+        new_loc = str(self.combo_local_lang.currentData() or "zh").strip().lower()
+        new_rem = str(self.combo_remote_lang.currentData() or "my").strip().lower()
+        if new_loc == new_rem:
+            prev_loc = self._session.local_lang
+            new_rem = prev_loc if prev_loc != new_loc else next(
+                (c for c in LANGUAGE_PROFILES if c != new_loc), "my"
+            )
+            rem_idx = self.combo_remote_lang.findData(new_rem)
+            if rem_idx >= 0:
+                self.combo_remote_lang.blockSignals(True)
+                self.combo_remote_lang.setCurrentIndex(rem_idx)
+                self.combo_remote_lang.blockSignals(False)
+        self._apply_language_pair_change(new_loc, new_rem)
+
+    def _on_remote_lang_changed(self, _index: int) -> None:
+        if self._busy_action:
+            return
+        new_loc = str(self.combo_local_lang.currentData() or "zh").strip().lower()
+        new_rem = str(self.combo_remote_lang.currentData() or "my").strip().lower()
+        if new_rem == new_loc:
+            prev_rem = self._session.remote_lang
+            new_loc = prev_rem if prev_rem != new_rem else next(
+                (c for c in LANGUAGE_PROFILES if c != new_rem), "zh"
+            )
+            loc_idx = self.combo_local_lang.findData(new_loc)
+            if loc_idx >= 0:
+                self.combo_local_lang.blockSignals(True)
+                self.combo_local_lang.setCurrentIndex(loc_idx)
+                self.combo_local_lang.blockSignals(False)
+        self._apply_language_pair_change(new_loc, new_rem)
+
+    def _on_swap_langs_clicked(self) -> None:
+        if self._busy_action:
+            return
+        cur_loc = str(self.combo_local_lang.currentData() or self._session.local_lang).strip().lower()
+        cur_rem = str(self.combo_remote_lang.currentData() or self._session.remote_lang).strip().lower()
+        if cur_loc == cur_rem:
+            return
+        new_loc, new_rem = cur_rem, cur_loc
+        self.combo_local_lang.blockSignals(True)
+        self.combo_remote_lang.blockSignals(True)
+        loc_idx = self.combo_local_lang.findData(new_loc)
+        rem_idx = self.combo_remote_lang.findData(new_rem)
+        if loc_idx >= 0:
+            self.combo_local_lang.setCurrentIndex(loc_idx)
+        if rem_idx >= 0:
+            self.combo_remote_lang.setCurrentIndex(rem_idx)
+        self.combo_local_lang.blockSignals(False)
+        self.combo_remote_lang.blockSignals(False)
+        self._apply_language_pair_change(new_loc, new_rem)
+
+    def _apply_language_pair_change(self, new_loc: str, new_rem: str) -> None:
+        if (
+            new_loc == self._session.local_lang
+            and new_rem == self._session.remote_lang
+            and self._session._loaded_local_lang in (None, new_loc)
+            and self._session._loaded_remote_lang in (None, new_rem)
+        ):
+            self._sync_language_labels()
+            return
+
+        loc_short = _lang_short_zh(new_loc)
+        rem_short = _lang_short_zh(new_rem)
+
+        # Fast path when completely idle and no models loaded yet
+        if not self._session.is_running and self._session._loaded_mode is None:
+            self._session.switch_languages(new_loc, new_rem)
+            self._after_language_pair_switched()
+            self.lbl_status_msg.setText(f"✅ 已切换语言对为：{loc_short} ↔ {rem_short}")
+            return
+
+        self._set_busy(True)
+        self.lbl_status_msg.setText(f"⏳ 正在切换语言对为 {loc_short} ↔ {rem_short} 并按需加载模型...")
+        self._run_worker(
+            f"switch_lang:{new_loc}->{new_rem}",
+            lambda: self._session.switch_languages(new_loc, new_rem),
+        )
+
+    def _sync_language_labels(self) -> None:
+        loc_code = self._session.local_lang
+        rem_code = self._session.remote_lang
+        loc_short = _lang_short_zh(loc_code)
+        rem_short = _lang_short_zh(rem_code)
+        loc_prof = get_language_profile(loc_code)
+        rem_prof = get_language_profile(rem_code)
+
+        self.setWindowTitle(f"通话翻译助手 ({loc_short} ↔ {rem_short}) — 纯本地离线实时翻译")
+        self.btn_mute_tts.setToolTip(f"暂停把翻译后的{rem_short}发音播报给对方")
+        self.btn_barge_in.setToolTip(f"对方插话或说错想立刻停掉正在读的{rem_short}时点这里")
+        self.chk_local_monitor.setToolTip(f"勾选后可在独立副耳机/音箱听到发给对方的{rem_short}（平时建议关闭防回声）")
+        self.combo_quick_mic.setToolTip(f"选择您对着说{loc_short}的物理麦克风（耳机麦或电脑麦）")
+        self.combo_quick_loopback.setToolTip(f"选择您戴着听对方声音的耳机，软件会自动从这里抓对方说的{rem_short}来翻译")
+        self.combo_quick_virtual_cable.setToolTip(f"软件会把翻译好的{rem_short}播到这里；请在微信/Teams/Zoom里把麦克风选成这个虚拟声卡")
+        self.combo_mode.setToolTip(
+            "使用场景切换：\n"
+            f"• 双向通话：同时翻译{loc_short} ↔ {rem_short}\n"
+            f"• 仅译对方·省显存：按需仅加载{rem_short}识别+翻译模型（无需麦克风和虚拟声卡）"
+        )
+
+        if loc_prof.status == "production" and rem_prof.status == "production":
+            self.lbl_lang_pair_badge.setText("✅ 已生产验证")
+            self.lbl_lang_pair_badge.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 700;")
+        else:
+            self.lbl_lang_pair_badge.setText("⚠️ 含待验证扩展语种")
+            self.lbl_lang_pair_badge.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 700;")
+
+        if self._tray_icon is not None:
+            self._tray_icon.setToolTip(
+                f"通话翻译助手 ({loc_short}↔{rem_short}) · 纯本地离线 · Ctrl+Alt+L 切换悬浮穿透"
+            )
+
+        self._overlay.set_language_pair(loc_short, rem_short)
+        self._update_quick_call_hint()
+
+    def _after_language_pair_switched(self) -> None:
+        self._glossary = self._session.glossary
+        self._sync_ui_from_config()
+        self._sync_language_labels()
+        loc_code = self._session.local_lang
+        rem_code = self._session.remote_lang
+        if self._glossary_dialog is not None and self._glossary_dialog.isVisible():
+            self._glossary_dialog.set_language_pair(
+                loc_code,
+                rem_code,
+                glossary=self._session.glossary,
+                glossary_path=get_glossary_path_for_pair(loc_code, rem_code),
+            )
+        if self._model_manager_dialog is not None and self._model_manager_dialog.isVisible():
+            self._model_manager_dialog.set_language_pair(
+                loc_code,
+                rem_code,
+                listen_only=(self._session.config.session_mode == SessionMode.LISTEN_ONLY),
+            )
+
+    def _run_worker(self, label: str, fn) -> None:
+        def _worker() -> None:
+            try:
+                fn()
+                self._bridge.action_finished.emit(label)
+            except Exception as exc:
+                self._bridge.action_failed.emit(label, str(exc))
+
+        threading.Thread(target=_worker, name=f"UIWorker-{label}", daemon=True).start()
+
+    def _on_async_action_finished(self, label: str) -> None:
+        self._set_busy(False)
+        if label.startswith("switch_lang:"):
+            self._after_language_pair_switched()
+            loc_short = _lang_short_zh(self._session.local_lang)
+            rem_short = _lang_short_zh(self._session.remote_lang)
+            self.lbl_status_msg.setText(f"✅ 已切换语言对为：{loc_short} ↔ {rem_short}")
+        self._apply_session_mode_ui()
+        if label.startswith("switch_tier") or label.startswith("switch_mode") or label.startswith("switch_lang"):
+            self._poll_idle_vram_async()
+
+    def _on_async_action_failed(self, label: str, err: str) -> None:
+        self._set_busy(False)
+        if label.startswith("switch_tier:"):
+            idx = self.combo_tier.findData(self._session.config.model_tier.value)
+            if idx >= 0:
+                self.combo_tier.blockSignals(True)
+                self.combo_tier.setCurrentIndex(idx)
+                self.combo_tier.blockSignals(False)
+        elif label.startswith("switch_mode:"):
+            mode_idx = self.combo_mode.findData(self._session.config.session_mode.value)
+            if mode_idx >= 0:
+                self.combo_mode.blockSignals(True)
+                self.combo_mode.setCurrentIndex(mode_idx)
+                self.combo_mode.blockSignals(False)
+        elif label.startswith("switch_lang:"):
+            self._sync_ui_from_config()
+            self._sync_language_labels()
+        self._apply_session_mode_ui()
+        self.lbl_status_msg.setText(f"操作失败 ({label})：{err}")
+        if not self._closing:
+            QMessageBox.warning(self, "操作失败", f"执行 {label} 失败：\n{err}")
+
+    def _on_mute_mic_toggled(self, checked: bool) -> None:
+        self._session.set_mic_muted(checked)
+        self.btn_mute_mic.setText("🔇 已静音麦" if checked else "🎤 静音麦")
+
+    def _on_mute_loopback_toggled(self, checked: bool) -> None:
+        self._session.set_loopback_muted(checked)
+        self.btn_mute_loopback.setText("🔇 已暂停对方" if checked else "🎧 暂停译对方")
+        self._overlay.set_caller_paused(checked)
+        self.lbl_status_msg.setText("⏸ 已暂停翻译对方声音（仍可正常听原声）" if checked else "▶ 已恢复翻译对方声音")
+
+    def _on_overlay_pause_caller_toggled(self, paused: bool) -> None:
+        if self.btn_mute_loopback.isChecked() != paused:
+            self.btn_mute_loopback.setChecked(paused)
+        else:
+            self._session.set_loopback_muted(paused)
+
+    def _on_overlay_show_source_changed(self, show_source: bool) -> None:
+        self._session.config.overlay_show_source = bool(show_source)
+
+    def _on_overlay_font_size_changed(self, font_size: int) -> None:
+        self._session.config.overlay_font_size = int(font_size)
+
+    def _on_overlay_click_through_changed(self, locked: bool) -> None:
+        self.btn_overlay_unlock.setVisible(bool(locked))
+        if locked:
+            self.lbl_status_msg.setText("🔒 悬浮字幕已开启鼠标穿透，点击主窗口「🔓 解除穿透」即可恢复拖动")
+        else:
+            self.lbl_status_msg.setText("🔓 已解除悬浮字幕鼠标穿透")
+
+    def _on_unlock_overlay_clicked(self) -> None:
+        self._overlay.set_click_through(False)
+
+    def _on_mute_tts_toggled(self, checked: bool) -> None:
+        self._session.set_tts_muted(checked)
+        self.btn_mute_tts.setText("🔇 已暂停发音" if checked else "🔊 暂停发音")
+
+    def _on_barge_in_clicked(self) -> None:
+        epoch = self._session.barge_in()
+        rem_short = _lang_short_zh(self._session.remote_lang)
+        self.lbl_status_msg.setText(f"✋ 已立刻打断当前{rem_short}播报（批次 {epoch}）")
+
+    def _on_local_monitor_toggled(self, checked: bool) -> None:
+        ok, msg = self._session.set_local_monitor(checked, gain=self.slider_monitor_gain.value() / 100.0)
+        if not ok:
+            self.chk_local_monitor.blockSignals(True)
+            self.chk_local_monitor.setChecked(False)
+            self.chk_local_monitor.blockSignals(False)
+            self.lbl_monitor_warn.setText(msg)
+        else:
+            self.lbl_monitor_warn.setText("")
+
+    def _on_monitor_gain_changed(self, value: int) -> None:
+        self._session.set_monitor_gain(value / 100.0)
+
+    def _on_overlay_toggled(self, checked: bool) -> None:
+        self._session.config.overlay_enabled = bool(checked)
+        if checked:
+            self._overlay.show()
+            self._overlay.raise_()
+        else:
+            if self._overlay.is_click_through:
+                self._overlay.set_click_through(False)
+            self._overlay.hide()
+
+    def _on_overlay_opacity_changed(self, alpha: float) -> None:
+        self._session.config.overlay_opacity = alpha
+
+    def _on_overlay_hidden_by_user(self) -> None:
+        self._session.config.overlay_enabled = False
+        self.chk_floating_overlay.blockSignals(True)
+        self.chk_floating_overlay.setChecked(False)
+        self.chk_floating_overlay.blockSignals(False)
+
+    def _on_confirm_toggle(self, checked: bool) -> None:
+        self._session.set_confirm_before_speak(checked)
+
+    def _on_record_subtitles_toggled(self, checked: bool) -> None:
+        log_path = self._session.set_record_subtitles(checked)
+        self._update_privacy_badge(log_path)
+
+    def _update_privacy_badge(self, log_path: Path | None) -> None:
+        if self._session.config.record_subtitles and log_path is not None:
+            self.lbl_privacy_status.setText(f"🟠 正在记录字幕 → {log_path.name}")
+            self.lbl_privacy_status.setStyleSheet(
+                "background: #422006; border: 1px solid #F59E0B; border-radius: 7px; "
+                "padding: 4px 9px; color: #FEF3C7; font-weight: 700; font-size: 11px;"
+            )
+        else:
+            self.lbl_privacy_status.setText("🔒 仅当前显示（不自动保存记录）")
+            self.lbl_privacy_status.setStyleSheet(
+                "background: #064E3B; border: 1px solid #10B981; border-radius: 7px; "
+                "padding: 4px 9px; color: #D1FAE5; font-weight: 700; font-size: 11px;"
+            )
+
+    # ------------------------------------------------------------------
+    # Queued Signal Slots (GUI Thread Only)
+    # ------------------------------------------------------------------
+
+    def _apply_state_badge_style(self, state: PipelineState) -> None:
+        styles = {
+            PipelineState.IDLE: ("待机中", "#1E293B", "#475569", "#E2E8F0"),
+            PipelineState.LOADING: ("加载中", "#1E3A8A", "#3B82F6", "#DBEAFE"),
+            PipelineState.RUNNING: ("翻译中", "#065F46", "#10B981", "#D1FAE5"),
+            PipelineState.RECOVERING: ("恢复中", "#78350F", "#F59E0B", "#FEF3C7"),
+            PipelineState.ERROR: ("异常", "#7F1D1D", "#EF4444", "#FEE2E2"),
+        }
+        text, bg, border, fg = styles.get(state, ("待机中", "#1E293B", "#475569", "#E2E8F0"))
+        self.badge_state.setText(text)
+        self.badge_state.setStyleSheet(
+            f"background: {bg}; border: 1px solid {border}; border-radius: 8px; "
+            f"padding: 5px 10px; color: {fg}; font-weight: 700;"
+        )
+
+    def _on_state_changed(self, state: PipelineState, message: str) -> None:
+        self._apply_state_badge_style(state)
+        self.lbl_status_msg.setText(message or self.badge_state.text())
+        running = state == PipelineState.RUNNING
+        if not self._busy_action:
+            self.btn_start_stop.setText(self._start_stop_label(running))
+            self.btn_start_stop.setProperty("running", "true" if running else "false")
+            self.btn_start_stop.style().unpolish(self.btn_start_stop)
+            self.btn_start_stop.style().polish(self.btn_start_stop)
+            self._overlay.set_running_state(running, busy=False)
+
+    def _on_subtitle_received(self, rec: SubtitleRecord) -> None:
+        self._add_subtitle_card(rec)
+        self._overlay.update_subtitle(rec)
+
+    def _on_utterance_received(self, ev: UtteranceEvent) -> None:
+        if ev.is_echo_dropped:
+            self._add_notice_card(f"🛡️ 防回声已自动过滤本机回音：\"{ev.src_text}\"")
+            return
+
+        if ev.direction == Direction.DIR_A_ZH_TO_MY:
+            self.lbl_dir_a_latency.setText(f"我说→对方: {ev.e2e_ms:.0f} ms")
+        else:
+            self.lbl_dir_b_latency.setText(f"对方→我看: {ev.e2e_ms:.0f} ms")
+
+        meta_lbl = self._utterance_card_meta.get(ev.utterance_id)
+        if meta_lbl is not None:
+            parts = [
+                f"断句 {ev.vad_ms:.0f}ms",
+                f"识别 {ev.asr_ms:.0f}ms",
+                f"翻译 {ev.mt_ms:.0f}ms",
+            ]
+            if ev.tts_ms > 0:
+                parts.append(f"发音 {ev.tts_ms:.0f}ms")
+            parts.append(f"总耗时 {ev.e2e_ms:.0f}ms")
+            if ev.glossary_hits:
+                parts.append(f"命中术语：{', '.join(ev.glossary_hits)}")
+            meta_lbl.setText("  |  ".join(parts))
+
+    def _add_subtitle_card(self, rec: SubtitleRecord) -> None:
+        is_caller = rec.direction == Direction.DIR_B_MY_TO_ZH
+        card = QFrame(self._feed_inner)
+        card.setObjectName("card_caller" if is_caller else "card_you")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 9, 12, 9)
+        lay.setSpacing(4)
+
+        top = QHBoxLayout()
+        src_code = rec.src_lang or (self._session.remote_lang if is_caller else self._session.local_lang)
+        tgt_code = rec.tgt_lang or (self._session.local_lang if is_caller else self._session.remote_lang)
+        src_name = _lang_short_zh(src_code)
+        tgt_name = _lang_short_zh(tgt_code)
+        tag_text = f"👤 对方 [{src_name} → {tgt_name}]" if is_caller else f"🎙️ 我 [{src_name} → {tgt_name}]"
+        lbl_speaker = QLabel(tag_text, card)
+        lbl_speaker.setStyleSheet(
+            f"color: {'#60A5FA' if is_caller else '#34D399'}; font-weight: 700; font-size: 11px;"
+        )
+        top.addWidget(lbl_speaker)
+        top.addStretch(1)
+
+        ts_str = datetime.fromtimestamp(rec.timestamp).strftime("%H:%M:%S")
+        lbl_time = QLabel(ts_str, card)
+        lbl_time.setStyleSheet("color: #64748B; font-size: 11px;")
+        top.addWidget(lbl_time)
+        lay.addLayout(top)
+
+        lbl_src = QLabel(rec.source_text, card)
+        lbl_src.setWordWrap(True)
+        lbl_src.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lbl_src.setFont(make_bilingual_font(11))
+        lbl_src.setStyleSheet("color: #CBD5E1;")
+        lay.addWidget(lbl_src)
+
+        lbl_tgt = QLabel(rec.translated_text, card)
+        lbl_tgt.setWordWrap(True)
+        lbl_tgt.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lbl_tgt.setFont(make_bilingual_font(12, bold=True))
+        lbl_tgt.setStyleSheet("color: #FFFFFF;")
+        lay.addWidget(lbl_tgt)
+
+        if not is_caller:
+            back = rec.back_translation.strip() if rec.back_translation else "—"
+            lbl_back = QLabel(f"回译核对：{back}", card)
+            lbl_back.setObjectName("pill_back_translation")
+            lbl_back.setWordWrap(True)
+            lbl_back.setFont(make_bilingual_font(10))
+            lbl_back.setStyleSheet(
+                "background: rgba(245, 158, 11, 28); border: 1px solid rgba(245, 158, 11, 90); "
+                "border-radius: 6px; padding: 3px 8px; color: #FDE68A;"
+            )
+            lay.addWidget(lbl_back)
+
+        lbl_meta = QLabel(f"总耗时 {rec.e2e_ms:.0f}ms" if rec.e2e_ms > 0 else "", card)
+        lbl_meta.setStyleSheet("color: #94A3B8; font-size: 10px;")
+        lay.addWidget(lbl_meta)
+        card.setProperty("utterance_id", rec.utterance_id)
+        self._utterance_card_meta[rec.utterance_id] = lbl_meta
+
+        idx = max(0, self._feed_layout.count() - 1)
+        self._feed_layout.insertWidget(idx, card)
+        self._trim_feed_overflow()
+        self._scroll_timer.start()
+
+    def _add_notice_card(self, text: str) -> None:
+        card = QFrame(self._feed_inner)
+        card.setObjectName("card_notice")
+        lay = QHBoxLayout(card)
+        lay.setContentsMargins(10, 5, 10, 5)
+        ts = time.strftime("%H:%M:%S")
+        lbl = QLabel(f"[{ts}] {text}", card)
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet("color: #94A3B8; font-size: 11px; font-style: italic;")
+        lay.addWidget(lbl)
+        idx = max(0, self._feed_layout.count() - 1)
+        self._feed_layout.insertWidget(idx, card)
+        self._trim_feed_overflow()
+        self._scroll_timer.start()
+
+    def _trim_feed_overflow(self) -> None:
+        while self._feed_layout.count() > self._MAX_FEED_CARDS + 1:
+            item = self._feed_layout.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                uid = w.property("utterance_id")
+                if uid:
+                    self._utterance_card_meta.pop(str(uid), None)
+                w.setParent(None)
+                w.deleteLater()
+
+    def _scroll_feed_to_bottom(self) -> None:
+        sb = self.feed_scroll.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
+
+    def _on_pending_added(self, pending: PendingConfirmation) -> None:
+        if pending.utterance_id in self._pending_cards:
+            return
+        card = _PendingConfirmCard(
+            pending,
+            local_name=_lang_short_zh(self._session.local_lang),
+            remote_name=_lang_short_zh(self._session.remote_lang),
+            parent=self._confirm_inner,
+        )
+        card.approve_requested.connect(self._handle_approve_confirmation)
+        card.edit_respeak_requested.connect(self._handle_edit_respeak_confirmation)
+        card.cancel_requested.connect(self._handle_cancel_confirmation)
+        self._pending_cards[pending.utterance_id] = card
+        idx = max(0, self._confirm_layout.count() - 1)
+        self._confirm_layout.insertWidget(idx, card)
+
+    def _handle_approve_confirmation(self, utterance_id: str, edited_my: str, edited_zh: str) -> None:
+        def _worker() -> None:
+            try:
+                self._session.approve_confirmation(
+                    utterance_id,
+                    edited_my_text=edited_my if edited_my else None,
+                    edited_zh_text=edited_zh if edited_zh else None,
+                )
+            except Exception as exc:
+                self._bridge.confirm_failed.emit(utterance_id, str(exc))
+                self._bridge.error_received.emit(f"确认播报失败：{exc}", exc)
+
+        threading.Thread(target=_worker, name="ConfirmApproveWorker", daemon=True).start()
+
+    def _handle_edit_respeak_confirmation(self, utterance_id: str, edited_my: str, edited_zh: str) -> None:
+        def _worker() -> None:
+            try:
+                self._session.approve_confirmation(
+                    utterance_id,
+                    edited_my_text=edited_my if edited_my else None,
+                    edited_zh_text=edited_zh if edited_zh else None,
+                )
+            except Exception as exc:
+                self._bridge.confirm_failed.emit(utterance_id, str(exc))
+                self._bridge.error_received.emit(f"修改并重播失败：{exc}", exc)
+
+        threading.Thread(target=_worker, name="ConfirmRespeakWorker", daemon=True).start()
+
+    def _handle_cancel_confirmation(self, utterance_id: str) -> None:
+        if not self._session.cancel_confirmation(utterance_id):
+            self._on_confirmation_resolved(utterance_id, "已取消")
+
+    def _on_confirm_failed(self, utterance_id: str, err: str) -> None:
+        card = self._pending_cards.get(utterance_id)
+        if card is not None:
+            card.set_busy(False)
+        self.lbl_status_msg.setText(f"播报确认失败 ({utterance_id})：{err}")
+        if not self._closing:
+            QMessageBox.warning(self, "播报失败", f"句子「{utterance_id}」播报失败：\n{err}")
+
+    def _on_confirmation_resolved(self, utterance_id: str, resolution: str) -> None:
+        card = self._pending_cards.pop(utterance_id, None)
+        if card is not None:
+            card.setParent(None)
+            card.deleteLater()
+        res_zh = {"approved": "已播报", "cancelled": "已取消", "dismissed": "已关闭"}.get(resolution, resolution)
+        self.lbl_status_msg.setText(f"确认项 {utterance_id}：{res_zh}")
+
+    def _on_telemetry_received(self, snap: TelemetrySnapshot) -> None:
+        self._update_vram_bar(snap.gpu_total_mib, snap.gpu_used_mib, snap.gpu_process_mib, snap.gpu_budget_mib)
+        if snap.dir_a_e2e_ms > 0:
+            self.lbl_dir_a_latency.setText(f"我说→对方: {snap.dir_a_e2e_ms:.0f} ms")
+        if snap.dir_b_e2e_ms > 0:
+            self.lbl_dir_b_latency.setText(f"对方→我看: {snap.dir_b_e2e_ms:.0f} ms")
+        self.lbl_echo_status.setText(f"防回声已拦截: {snap.echo_dropped_count} 条")
+
+    def _poll_idle_vram_async(self) -> None:
+        if self._closing or self._session.is_running:
+            return
+
+        def _worker() -> None:
+            total_mib, used_mib, proc_mib = query_gpu_vram_mib()
+            self._bridge.idle_vram_updated.emit(total_mib, used_mib, proc_mib)
+
+        threading.Thread(target=_worker, name="IdleVramProbe", daemon=True).start()
+
+    def _on_idle_vram_updated(self, total_mib: int, used_mib: int, proc_mib: int) -> None:
+        self._update_vram_bar(total_mib, used_mib, proc_mib, 4915)
+
+    def _update_vram_bar(self, total_mib: int, used_mib: int, proc_mib: int, budget_mib: int) -> None:
+        if total_mib <= 0 or used_mib < 0:
+            self.bar_vram.setRange(0, 100)
+            self.bar_vram.setValue(0)
+            self.bar_vram.setFormat("显存: CPU 模式 (6G 预算)")
+            return
+
+        self.bar_vram.setRange(0, max(total_mib, budget_mib))
+        self.bar_vram.setValue(min(used_mib, max(total_mib, budget_mib)))
+        proc_str = f" | 本软件 {proc_mib} MiB" if proc_mib >= 0 else ""
+        over = proc_mib > budget_mib
+        self.bar_vram.setProperty("over_budget", "true" if over else "false")
+        self.bar_vram.style().unpolish(self.bar_vram)
+        self.bar_vram.style().polish(self.bar_vram)
+        self.bar_vram.setFormat(f"显存 {used_mib} / {total_mib} MiB{proc_str}")
+
+    def _on_diagnostic_received(self, tag: str, message: str) -> None:
+        self.lbl_status_msg.setText(f"[{tag}] {message}")
+        if self._diag_dialog is not None and self._diag_dialog.isVisible():
+            self._diag_dialog.append_diagnostic(tag, message)
+        if tag in ("warning", "audio_fault", "recovered", "devices_changed"):
+            self._populate_quick_audio_bar()
+            self._refresh_monitor_conflict_ui()
+
+    def _on_error_received(self, message: str, _exc: object) -> None:
+        self.lbl_status_msg.setText(f"错误：{message}")
+
+    # ------------------------------------------------------------------
+    # Subtitle Export / Clear & Child Dialogs
+    # ------------------------------------------------------------------
+
+    def _export_subtitles(self) -> None:
+        path_str, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "导出本次对话字幕",
+            str(Path.home() / "通话字幕记录.txt"),
+            "纯文本记录 (*.txt);;SRT 字幕文件 (*.srt);;JSON 数据 (*.json)",
+        )
+        if not path_str:
+            return
+        p = Path(path_str)
+        ext = p.suffix.lower().lstrip(".")
+        if ext not in ("txt", "srt", "json"):
+            if "srt" in selected_filter.lower():
+                ext = "srt"
+            elif "json" in selected_filter.lower():
+                ext = "json"
+            else:
+                ext = "txt"
+            p = p.with_suffix(f".{ext}")
+        out = self._session.export_subtitles(p, fmt=ext)
+        self.lbl_status_msg.setText(f"✅ 字幕已导出到：{out.name}")
+
+    def _clear_session_feed(self) -> None:
+        self._session.clear_subtitles()
+        self._overlay.clear_subtitles()
+        self._utterance_card_meta.clear()
+        while self._feed_layout.count() > 1:
+            item = self._feed_layout.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self.lbl_status_msg.setText("已清空当前屏幕记录")
+
+    def _sync_inventory_after_setup(self, inv) -> None:
+        if inv is not None:
+            self._session._inventory = inv
+            self._session._bind_devices_from_inventory(inv)
+        self._populate_quick_audio_bar()
+        self._refresh_monitor_conflict_ui()
+
+    def _open_setup_wizard(self) -> None:
+        dlg = SetupWizardDialog(
+            inventory=self._session.inventory,
+            config=self._session.config,
+            local_lang=self._session.local_lang,
+            remote_lang=self._session.remote_lang,
+            listen_only=(self._session.config.session_mode == SessionMode.LISTEN_ONLY),
+            can_reinit_audio=not self._session.is_running,
+            parent=self,
+        )
+        dlg.devices_refreshed.connect(self._sync_inventory_after_setup)
+        dlg.exec()
+        self._sync_inventory_after_setup(dlg._inventory)
+        self._refresh_compliance_badge()
+
+    def _open_diagnostics(self) -> None:
+        dlg = AudioDiagnosticsDialog(self._session, auto_start_probes=True, parent=self)
+        self._diag_dialog = dlg
+        dlg.devices_applied.connect(self._on_diag_devices_applied)
+        try:
+            dlg.exec()
+        finally:
+            self._diag_dialog = None
+            self._populate_quick_audio_bar()
+            self._refresh_monitor_conflict_ui()
+
+    def _on_diag_devices_applied(self) -> None:
+        self._populate_quick_audio_bar()
+        self._refresh_monitor_conflict_ui()
+
+    def _open_glossary(self) -> None:
+        loc_code = self._session.local_lang
+        rem_code = self._session.remote_lang
+        pair_path = get_glossary_path_for_pair(loc_code, rem_code)
+        g_path = (
+            Path(self._session.config.glossary_path)
+            if self._session.config.glossary_path and {loc_code, rem_code} == {"zh", "my"}
+            else pair_path
+        )
+        dlg = GlossaryEditorDialog(
+            self._session.glossary,
+            glossary_path=g_path,
+            local_lang=loc_code,
+            remote_lang=rem_code,
+            parent=self,
+        )
+        self._glossary_dialog = dlg
+        dlg.glossary_applied.connect(
+            lambda: self.lbl_status_msg.setText(
+                f"✅ 专有名词表已更新（共 {len(self._session.glossary.list_entries())} 条规则）"
+            )
+        )
+        try:
+            dlg.exec()
+        finally:
+            self._glossary_dialog = None
+
+    def _open_model_manager(self) -> None:
+        dlg = ModelManagerDialog(
+            config=self._session.config,
+            local_lang=self._session.local_lang,
+            remote_lang=self._session.remote_lang,
+            listen_only=(self._session.config.session_mode == SessionMode.LISTEN_ONLY),
+            parent=self,
+        )
+        self._model_manager_dialog = dlg
+        dlg.config_updated.connect(self._on_model_manager_config_updated)
+        dlg.models_updated.connect(
+            lambda: self.lbl_status_msg.setText("✅ 模型管理中心状态已更新")
+        )
+        try:
+            dlg.exec()
+        finally:
+            self._model_manager_dialog = None
+
+    def _on_model_manager_config_updated(self, cfg_obj: object) -> None:
+        if isinstance(cfg_obj, AppConfig):
+            self._session.config.update_repo = cfg_obj.update_repo
+            self._session.config.hf_model_repo = cfg_obj.hf_model_repo
+
+    def _on_check_update_clicked(self) -> None:
+        if self._updating_app:
+            return
+        from ..core import updater as updater_mod
+
+        self._updating_app = True
+        self.btn_check_update.setEnabled(False)
+        src_hint = self._session.config.update_manifest_url or self._session.config.update_repo
+        self.lbl_status_msg.setText(f"⏳ 正在从 {src_hint} 检查更新...")
+
+        def _worker() -> None:
+            try:
+                res = updater_mod.check_for_updates(self._session.config)
+                self._bridge.update_check_done.emit(True, res, str(getattr(res, "reason", "") or ""))
+            except Exception as exc:
+                self._bridge.update_check_done.emit(False, None, str(exc))
+
+        threading.Thread(target=_worker, name="MainWindowUpdateCheck", daemon=True).start()
+
+    def _on_update_check_done(self, ok: bool, res: object, msg: str) -> None:
+        if not ok or res is None:
+            self._updating_app = False
+            self.btn_check_update.setEnabled(True)
+            self.lbl_status_msg.setText(f"❌ 检查更新失败：{msg}")
+            if not self._closing:
+                QMessageBox.warning(self, "检查更新失败", f"无法获取更新信息：\n{msg}")
+            return
+
+        update_avail = bool(getattr(res, "update_available", False))
+        cur_ver = str(getattr(res, "current_version", "") or "")
+        latest_ver = str(getattr(res, "latest_version", "") or "")
+        compatible = bool(getattr(res, "compatible", True))
+        requires_full = bool(getattr(res, "requires_full_download", False))
+        manifest = getattr(res, "manifest", None)
+
+        if not update_avail or manifest is None:
+            self._updating_app = False
+            self.btn_check_update.setEnabled(True)
+            note = msg or f"当前已是最新版本 v{cur_ver}"
+            self.lbl_status_msg.setText(f"✅ {note}")
+            if not self._closing:
+                QMessageBox.information(self, "检查更新", note)
+            return
+
+        if not compatible or requires_full:
+            self._updating_app = False
+            self.btn_check_update.setEnabled(True)
+            self.lbl_status_msg.setText(f"⚠️ 发现 v{latest_ver}（需完整包升级）")
+            if not self._closing:
+                QMessageBox.warning(self, "需要完整便携包升级", msg or f"请下载 v{latest_ver} 完整便携包。")
+            return
+
+        notes = str(getattr(manifest, "release_notes", "") or "性能优化与功能升级").strip()
+        answer = QMessageBox.question(
+            self,
+            "发现新版本",
+            f"发现新版本 v{latest_ver}（当前版本 v{cur_ver}）。\n\n"
+            f"更新内容：\n{notes}\n\n"
+            "是否立即下载补丁包、执行 SHA-256 校验并准备热更新？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self._updating_app = False
+            self.btn_check_update.setEnabled(True)
+            self.lbl_status_msg.setText(f"ℹ️ 已跳过安装 v{latest_ver} 更新")
+            return
+
+        self._start_download_and_stage_update(manifest)
+
+    def _start_download_and_stage_update(self, manifest: object) -> None:
+        from ..core import updater as updater_mod
+
+        ver = str(getattr(manifest, "version", "") or "")
+        self.lbl_status_msg.setText(f"⬇️ 正在下载并校验更新包 v{ver}...")
+
+        def _worker() -> None:
+            try:
+                pkg_path = updater_mod.download_update_package(manifest)
+                updater_mod.verify_file_sha256(
+                    pkg_path,
+                    getattr(manifest, "sha256", ""),
+                    getattr(manifest, "size", 0),
+                )
+                updater_mod.stage_update(pkg_path, manifest)
+                self._bridge.update_stage_done.emit(
+                    True,
+                    manifest,
+                    f"新版本 v{ver} 已下载、通过 SHA-256 校验并准备就绪，重启软件即可完成无损更新。",
+                )
+            except Exception as exc:
+                self._bridge.update_stage_done.emit(False, manifest, str(exc))
+
+        threading.Thread(target=_worker, name="MainWindowUpdateStage", daemon=True).start()
+
+    def _on_update_stage_done(self, ok: bool, manifest: object, msg: str) -> None:
+        self._updating_app = False
+        self.btn_check_update.setEnabled(True)
+        ver = str(getattr(manifest, "version", "") or "")
+        if not ok:
+            self.lbl_status_msg.setText(f"❌ 更新准备失败：{msg}")
+            if not self._closing:
+                QMessageBox.warning(self, "更新失败", f"下载或校验更新包 v{ver} 失败：\n{msg}")
+            return
+
+        self.lbl_status_msg.setText(f"✅ 更新 v{ver} 已准备就绪，重启即可生效")
+        if not self._closing:
+            QMessageBox.information(
+                self,
+                "更新已准备就绪",
+                f"{msg}\n\n提示：请通过便携包根目录的 Launch_CallTranslator.bat 重启以自动完成切换。",
+            )
+
+    # ------------------------------------------------------------------
+    # System Tray & Global Hotkey (Ctrl+Alt+L Click-Through Toggle)
+    # ------------------------------------------------------------------
+
+    def _setup_tray_and_hotkey(self) -> None:
+        ico = get_app_icon()
+        if QSystemTrayIcon.isSystemTrayAvailable() and not ico.isNull():
+            tray = QSystemTrayIcon(ico, self)
+            loc_short = _lang_short_zh(self._session.local_lang)
+            rem_short = _lang_short_zh(self._session.remote_lang)
+            tray.setToolTip(
+                f"通话翻译助手 ({loc_short}↔{rem_short}) · 纯本地离线 · Ctrl+Alt+L 切换悬浮穿透"
+            )
+            menu = QMenu(self)
+            act_show = menu.addAction("🪟 显示主窗口")
+            act_show.triggered.connect(self._bring_to_front)
+            act_toggle = menu.addAction("▶ 开始 / 停止翻译")
+            act_toggle.triggered.connect(self._toggle_start_stop)
+            act_ov = menu.addAction("💬 显示 / 隐藏悬浮字幕")
+            act_ov.triggered.connect(lambda: self.chk_floating_overlay.setChecked(not self.chk_floating_overlay.isChecked()))
+            act_unlock = menu.addAction("🔓 解除悬浮穿透 (Ctrl+Alt+L)")
+            act_unlock.triggered.connect(self._on_unlock_overlay_clicked)
+            menu.addSeparator()
+            act_quit = menu.addAction("❌ 退出程序")
+            act_quit.triggered.connect(self.close)
+            tray.setContextMenu(menu)
+            tray.activated.connect(
+                lambda reason: self._bring_to_front()
+                if reason == QSystemTrayIcon.ActivationReason.DoubleClick
+                else None
+            )
+            tray.show()
+            self._tray_icon = tray
+
+        # Register Windows global hotkey Ctrl+Alt+L
+        if sys.platform == "win32":
+            try:
+                hwnd = int(self.winId())
+                ok = bool(
+                    ctypes.windll.user32.RegisterHotKey(
+                        hwnd,
+                        _HOTKEY_ID_CLICK_THROUGH,
+                        _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT,
+                        _VK_L,
+                    )
+                )
+                if ok:
+                    self._hotkey_registered = True
+                    app = QApplication.instance()
+                    if app is not None:
+                        self._hotkey_filter = _WinGlobalHotkeyFilter(
+                            _HOTKEY_ID_CLICK_THROUGH,
+                            self._on_global_click_through_hotkey,
+                        )
+                        app.installNativeEventFilter(self._hotkey_filter)
+            except Exception:
+                pass
+
+    def _bring_to_front(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_global_click_through_hotkey(self) -> None:
+        if not self._overlay.isVisible():
+            self.chk_floating_overlay.setChecked(True)
+            return
+        self._overlay.set_click_through(not self._overlay.is_click_through)
+
+    # ------------------------------------------------------------------
+    # Clean Shutdown
+    # ------------------------------------------------------------------
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._closing = True
+        self._idle_vram_timer.stop()
+        self._scroll_timer.stop()
+        if self._hotkey_registered and sys.platform == "win32":
+            try:
+                ctypes.windll.user32.UnregisterHotKey(int(self.winId()), _HOTKEY_ID_CLICK_THROUGH)
+            except Exception:
+                pass
+            self._hotkey_registered = False
+        if self._hotkey_filter is not None:
+            app = QApplication.instance()
+            if app is not None:
+                try:
+                    app.removeNativeEventFilter(self._hotkey_filter)
+                except Exception:
+                    pass
+            self._hotkey_filter = None
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.hide()
+                self._tray_icon.deleteLater()
+            except Exception:
+                pass
+            self._tray_icon = None
+        # R4 privacy invariant: never persist record_subtitles=True across launches
+        self._session.set_record_subtitles(False)
+        try:
+            save_config(self._session.config)
+        except Exception:
+            pass
+        try:
+            self._overlay.close()
+        except Exception:
+            pass
+        if self._diag_dialog is not None:
+            try:
+                self._diag_dialog.close()
+            except Exception:
+                pass
+        if self._glossary_dialog is not None:
+            try:
+                self._glossary_dialog.close()
+            except Exception:
+                pass
+        if self._model_manager_dialog is not None:
+            try:
+                self._model_manager_dialog.close()
+            except Exception:
+                pass
+        try:
+            self._session.close()
+        except Exception:
+            pass
+        super().closeEvent(event)

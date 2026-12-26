@@ -1,0 +1,957 @@
+"""Offline-first local model artifact resolver, downloader, offline importer, and cleanup."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+from .compliance import configure_offline_env
+from .config import get_app_root, load_config
+from .portable import get_cache_dir, get_models_dir, is_strict_portable_mode
+from .types import ModelArtifactStatus, ModelTier
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSpec:
+    key: str
+    repo_id: str
+    description: str
+    required_files: tuple[str, ...]
+    required_tiers: tuple[str, ...]
+    aliases: tuple[str, ...] = ()
+    size_hint_mb: int = 0
+    is_custom_repo: bool = False
+    hf_subpath: str = ""
+    zh_name: str = ""
+
+
+MODEL_SPECS: tuple[ModelSpec, ...] = (
+    ModelSpec(
+        key="freococo_myanmar_asr",
+        repo_id="freococo/myanmar_asr",
+        description="Myanmar Conformer CTC ASR",
+        required_files=("model.safetensors", "vocab.json", "cmvn.json", "model.py"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("myanmar_asr",),
+        size_hint_mb=95,
+        zh_name="缅语语音识别 (Conformer CTC)",
+    ),
+    ModelSpec(
+        key="faster_whisper_large_v3_turbo",
+        repo_id="mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+        description="Chinese ASR (Flagship large-v3-turbo)",
+        required_files=("config.json", "model.bin", "tokenizer.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value,),
+        aliases=("whisper_turbo", "large-v3-turbo"),
+        size_hint_mb=1600,
+        zh_name="中文语音识别 (Whisper 备用旗舰版)",
+    ),
+    ModelSpec(
+        key="faster_whisper_small",
+        repo_id="Systran/faster-whisper-small",
+        description="Chinese ASR (Low-VRAM / CPU small)",
+        required_files=("config.json", "model.bin", "tokenizer.json"),
+        required_tiers=(ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("whisper_small", "small"),
+        size_hint_mb=480,
+        zh_name="中文语音识别 (省显存轻量版)",
+    ),
+    ModelSpec(
+        key="nllb_200_1_3b_ct2_int8",
+        repo_id="OpenNMT/nllb-200-distilled-1.3B-ct2-int8",
+        description="NLLB-200 1.3B CTranslate2 INT8 Translator",
+        required_files=("config.json", "model.bin", "shared_vocabulary.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("nllb_ct2",),
+        size_hint_mb=1350,
+        zh_name="中↔缅翻译备用模型 (NLLB)",
+    ),
+    ModelSpec(
+        key="nllb_200_tokenizer",
+        repo_id="facebook/nllb-200-distilled-600M",
+        description="NLLB-200 SentencePiece Tokenizer",
+        required_files=("sentencepiece.bpe.model", "tokenizer.json", "tokenizer_config.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("nllb_tokenizer",),
+        size_hint_mb=5,
+        zh_name="NLLB 翻译分词器",
+    ),
+    ModelSpec(
+        key="f5_myanmar_tts",
+        repo_id="freococo/F5-Myanmar-TTS",
+        description="F5-Myanmar-TTS v2 (CUDA)",
+        required_files=("model.safetensors", "vocab.txt", "ref_sample.wav"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value),
+        aliases=("f5_tts",),
+        size_hint_mb=1280,
+        zh_name="缅语自然人声发音 (F5-TTS 旗舰版)",
+    ),
+    ModelSpec(
+        key="vocos_mel_24khz",
+        repo_id="charactr/vocos-mel-24khz",
+        description="Vocos 24kHz Vocoder",
+        required_files=("config.yaml", "pytorch_model.bin"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value),
+        aliases=("vocos",),
+        size_hint_mb=55,
+        zh_name="24kHz 高清人声解码器 (Vocos)",
+    ),
+    ModelSpec(
+        key="qwen3_asr_0_6b_gguf",
+        repo_id="ggml-org/Qwen3-ASR-0.6B-GGUF",
+        description="Chinese ASR (Flagship Qwen3-ASR-0.6B Q8_0 GGUF)",
+        required_files=("Qwen3-ASR-0.6B-Q8_0.gguf", "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"),
+        required_tiers=(ModelTier.FLAGSHIP.value,),
+        aliases=("qwen3_asr",),
+        size_hint_mb=980,
+        zh_name="多语种语音识别主模型 (Qwen3-ASR 0.6B)",
+    ),
+    ModelSpec(
+        key="hy_mt2_1_8b_gguf",
+        repo_id="tencent/Hy-MT2-1.8B-GGUF",
+        description="Direct ZH<->MY Translator (Hy-MT2-1.8B Q4_K_M GGUF)",
+        required_files=("Hy-MT2-1.8B-Q4_K_M.gguf",),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("hy_mt2",),
+        size_hint_mb=1080,
+        zh_name="多语种直译主模型 (Hy-MT2 1.8B)",
+    ),
+    ModelSpec(
+        key="mms_tts_mya",
+        repo_id="facebook/mms-tts-mya",
+        description="MMS-TTS Myanmar (CPU Fallback)",
+        required_files=("config.json", "model.safetensors", "vocab.json"),
+        required_tiers=(ModelTier.CPU_FALLBACK.value,),
+        aliases=("mms_tts",),
+        size_hint_mb=140,
+        zh_name="缅语 CPU 备用发音模型 (MMS-TTS)",
+    ),
+)
+
+LEGACY_MODEL_KEYS: tuple[str, ...] = tuple(spec.key for spec in MODEL_SPECS)
+
+_EXTRA_SPEC_LIST: tuple[ModelSpec, ...] = (
+    ModelSpec(
+        key="myanmar_asr_onnx",
+        repo_id="dagiaelgag/CallTranslator-Models",
+        description="Myanmar Conformer CTC ASR (Pure ONNX)",
+        required_files=("myanmar_asr_ctc.onnx", "vocab.json", "cmvn.json", "mel_fb.npy"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("myanmar_conformer_onnx",),
+        size_hint_mb=78,
+        is_custom_repo=True,
+        hf_subpath="asr/myanmar_conformer_onnx",
+        zh_name="缅语语音识别 (ONNX 轻量化版)",
+    ),
+    ModelSpec(
+        key="piper_en_us_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="English US CPU TTS (Piper ONNX)",
+        required_files=("en_US-lessac-medium.onnx", "en_US-lessac-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_en",),
+        size_hint_mb=65,
+        hf_subpath="en/en_US/lessac/medium",
+        zh_name="英语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_vi_vn_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Vietnamese CPU TTS (Piper ONNX)",
+        required_files=("vi_VN-vais1000-medium.onnx", "vi_VN-vais1000-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_vi",),
+        size_hint_mb=65,
+        hf_subpath="vi/vi_VN/vais1000/medium",
+        zh_name="越南语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_id_id_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Indonesian CPU TTS (Piper ONNX)",
+        required_files=("id_ID-news_tts-medium.onnx", "id_ID-news_tts-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_id",),
+        size_hint_mb=65,
+        hf_subpath="id/id_ID/news_tts/medium",
+        zh_name="印尼语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_ru_ru_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Russian CPU TTS (Piper ONNX)",
+        required_files=("ru_RU-irina-medium.onnx", "ru_RU-irina-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_ru",),
+        size_hint_mb=65,
+        hf_subpath="ru/ru_RU/irina/medium",
+        zh_name="俄语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="kokoro_82m_onnx",
+        repo_id="dagiaelgag/CallTranslator-Models",
+        description="Kokoro-82M Multilingual CPU TTS (ONNX)",
+        required_files=("kokoro-v1.0.onnx", "voices-v1.0.bin"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("kokoro_onnx",),
+        size_hint_mb=340,
+        is_custom_repo=True,
+        hf_subpath="tts/kokoro_82m_onnx",
+        zh_name="中/日自然人声 (Kokoro-82M ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="mms_tts_tha",
+        repo_id="facebook/mms-tts-tha",
+        description="MMS-TTS Thai (CPU VITS)",
+        required_files=("config.json", "model.safetensors", "vocab.json", "tokenizer_config.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("mms_th",),
+        size_hint_mb=140,
+        zh_name="泰语发音模型 (MMS-TTS 0显存)",
+    ),
+    ModelSpec(
+        key="mms_tts_kor",
+        repo_id="facebook/mms-tts-kor",
+        description="MMS-TTS Korean (CPU VITS)",
+        required_files=("config.json", "model.safetensors", "vocab.json", "tokenizer_config.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("mms_ko",),
+        size_hint_mb=140,
+        zh_name="韩语发音模型 (MMS-TTS 0显存)",
+    ),
+    ModelSpec(
+        key="mms_tts_eng",
+        repo_id="facebook/mms-tts-eng",
+        description="MMS-TTS English Fallback (CPU VITS)",
+        required_files=("config.json", "model.safetensors", "vocab.json", "tokenizer_config.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("mms_en",),
+        size_hint_mb=140,
+        zh_name="英语备用发音模型 (MMS-TTS)",
+    ),
+    ModelSpec(
+        key="mms_tts_vie",
+        repo_id="facebook/mms-tts-vie",
+        description="MMS-TTS Vietnamese Fallback (CPU VITS)",
+        required_files=("config.json", "model.safetensors", "vocab.json", "tokenizer_config.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("mms_vi",),
+        size_hint_mb=140,
+        zh_name="越南语备用发音模型 (MMS-TTS)",
+    ),
+    ModelSpec(
+        key="mms_tts_ind",
+        repo_id="facebook/mms-tts-ind",
+        description="MMS-TTS Indonesian Fallback (CPU VITS)",
+        required_files=("config.json", "model.safetensors", "vocab.json", "tokenizer_config.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("mms_id",),
+        size_hint_mb=140,
+        zh_name="印尼语备用发音模型 (MMS-TTS)",
+    ),
+    ModelSpec(
+        key="mms_tts_rus",
+        repo_id="facebook/mms-tts-rus",
+        description="MMS-TTS Russian Fallback (CPU VITS)",
+        required_files=("config.json", "model.safetensors", "vocab.json", "tokenizer_config.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("mms_ru",),
+        size_hint_mb=140,
+        zh_name="俄语备用发音模型 (MMS-TTS)",
+    ),
+)
+
+EXTRA_MODEL_SPECS: dict[str, ModelSpec] = {spec.key: spec for spec in _EXTRA_SPEC_LIST}
+MODEL_SPECS_MAP: dict[str, ModelSpec] = {spec.key: spec for spec in MODEL_SPECS}
+ALL_MODEL_SPECS: dict[str, ModelSpec] = {**MODEL_SPECS_MAP, **EXTRA_MODEL_SPECS}
+
+_SPEC_LOOKUP: dict[str, ModelSpec] = {}
+for _spec in (*MODEL_SPECS, *_EXTRA_SPEC_LIST):
+    _SPEC_LOOKUP[_spec.key] = _spec
+    for _alias in _spec.aliases:
+        _SPEC_LOOKUP.setdefault(_alias, _spec)
+    _SPEC_LOOKUP.setdefault(_spec.repo_id, _spec)
+
+
+def get_model_spec(key_or_repo: str) -> ModelSpec:
+    spec = _SPEC_LOOKUP.get(key_or_repo)
+    if spec is None:
+        raise KeyError(f"Unknown model key or repo_id: {key_or_repo!r}")
+    return spec
+
+
+def get_hf_hub_cache_dir() -> Path:
+    if env_hub := os.environ.get("HF_HUB_CACHE", "").strip():
+        return Path(env_hub)
+    if env_home := os.environ.get("HF_HOME", "").strip():
+        return Path(env_home) / "hub"
+    return get_cache_dir() / "huggingface" / "hub"
+
+
+def _get_models_root(app_root: Path | None) -> Path:
+    if app_root is not None:
+        return Path(app_root) / "models"
+    return get_models_dir()
+
+
+def _get_hf_hub_roots(app_root: Path | None) -> list[Path]:
+    roots: list[Path] = []
+    env_hub = os.environ.get("HF_HUB_CACHE", "").strip()
+    env_home = os.environ.get("HF_HOME", "").strip()
+
+    if app_root is not None:
+        if env_hub:
+            roots.append(Path(env_hub))
+        elif env_home:
+            roots.append(Path(env_home) / "hub")
+        app_hub = Path(app_root) / "cache" / "huggingface" / "hub"
+        if app_hub not in roots:
+            roots.append(app_hub)
+        return roots
+
+    primary = get_hf_hub_cache_dir()
+    roots.append(primary)
+    if not is_strict_portable_mode() and not env_hub and not env_home:
+        host_hub = Path.home() / ".cache" / "huggingface" / "hub"
+        if host_hub not in roots:
+            roots.append(host_hub)
+    return roots
+
+
+def _missing_files(directory: Path, required_files: Iterable[str]) -> list[str]:
+    if not directory.is_dir():
+        return list(required_files)
+    return [fname for fname in required_files if not (directory / fname).is_file()]
+
+
+def _find_hf_snapshot(
+    repo_ids: Iterable[str],
+    required_files: tuple[str, ...],
+    *,
+    hf_subpath: str = "",
+    hub_dirs: Iterable[Path] | None = None,
+) -> Path | None:
+    subpath = hf_subpath.strip("/")
+    search_hubs = list(hub_dirs) if hub_dirs is not None else [get_hf_hub_cache_dir()]
+
+    for hub_dir in search_hubs:
+        for repo_id in repo_ids:
+            if not repo_id:
+                continue
+            repo_dir = hub_dir / f"models--{repo_id.replace('/', '--')}"
+            snapshots_dir = repo_dir / "snapshots"
+            if not snapshots_dir.is_dir():
+                continue
+
+            ordered_snaps: list[Path] = []
+            ref_main = repo_dir / "refs" / "main"
+            if ref_main.is_file():
+                rev = ref_main.read_text(encoding="utf-8", errors="ignore").strip()
+                if rev:
+                    ordered_snaps.append(snapshots_dir / rev)
+
+            ordered_snaps.extend(
+                sorted(
+                    (p for p in snapshots_dir.iterdir() if p.is_dir() and p not in ordered_snaps),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+            )
+            for cand in ordered_snaps:
+                if not cand.is_dir():
+                    continue
+                if subpath:
+                    sub_dir = cand / subpath
+                    if sub_dir.is_dir() and not _missing_files(sub_dir, required_files):
+                        return sub_dir
+                if not _missing_files(cand, required_files):
+                    return cand
+    return None
+
+
+def _candidate_local_dirs(app_root: Path | None, spec: ModelSpec) -> list[tuple[str, Path]]:
+    raw_names = [spec.key, *spec.aliases, spec.repo_id.replace("/", "_"), spec.repo_id.split("/")[-1]]
+    names: list[str] = []
+    for n in raw_names:
+        if n and n not in names:
+            names.append(n)
+
+    out: list[tuple[str, Path]] = []
+    models_root = _get_models_root(app_root)
+    # 1. <models_dir>/<local_key>/
+    for n in names:
+        out.append(("app_models", models_root / n))
+
+    # 2. <WORKSPACE>/bench/models/<local_key>/ ONLY in non-frozen, non-strict dev mode
+    if not getattr(sys, "frozen", False) and not is_strict_portable_mode():
+        base_root = Path(app_root) if app_root is not None else get_app_root()
+        bench_roots = [base_root / "bench" / "models"]
+        if app_root is None and len(base_root.parents) >= 2:
+            bench_roots.append(base_root.parents[1] / "bench" / "models")
+        for br in bench_roots:
+            for n in names:
+                out.append(("bench_models", br / n))
+    return out
+
+
+def _effective_repo_candidates(spec: ModelSpec) -> list[str]:
+    repos = [spec.repo_id]
+    if spec.is_custom_repo:
+        try:
+            cfg_repo = load_config().hf_model_repo.strip()
+        except Exception:
+            cfg_repo = ""
+        if cfg_repo and cfg_repo not in repos:
+            repos.insert(0, cfg_repo)
+    return repos
+
+
+def resolve_model_status(key_or_repo: str, app_root: Path | None = None) -> ModelArtifactStatus:
+    spec = get_model_spec(key_or_repo)
+
+    for source, cand_dir in _candidate_local_dirs(app_root, spec):
+        if cand_dir.is_dir() and not _missing_files(cand_dir, spec.required_files):
+            return ModelArtifactStatus(
+                key=spec.key,
+                repo_id=spec.repo_id,
+                description=spec.description,
+                required_tiers=spec.required_tiers,
+                resolved_path=cand_dir,
+                source=source,
+                is_ready=True,
+                missing_files=[],
+            )
+
+    hf_snap = _find_hf_snapshot(
+        _effective_repo_candidates(spec),
+        spec.required_files,
+        hf_subpath=spec.hf_subpath,
+        hub_dirs=_get_hf_hub_roots(app_root),
+    )
+    if hf_snap is not None:
+        return ModelArtifactStatus(
+            key=spec.key,
+            repo_id=spec.repo_id,
+            description=spec.description,
+            required_tiers=spec.required_tiers,
+            resolved_path=hf_snap,
+            source="hf_cache",
+            is_ready=True,
+            missing_files=[],
+        )
+
+    return ModelArtifactStatus(
+        key=spec.key,
+        repo_id=spec.repo_id,
+        description=spec.description,
+        required_tiers=spec.required_tiers,
+        resolved_path=None,
+        source="missing",
+        is_ready=False,
+        missing_files=list(spec.required_files),
+    )
+
+
+def resolve_model_path(key_or_repo: str, app_root: Path | None = None) -> Path:
+    """Resolve an existing local/cached model directory or raise FileNotFoundError."""
+    status = resolve_model_status(key_or_repo, app_root=app_root)
+    if not status.is_ready or status.resolved_path is None:
+        raise FileNotFoundError(
+            f"Required local model '{status.repo_id}' ({status.key}) is missing. "
+            f"Expected files: {status.missing_files}"
+        )
+    return status.resolved_path
+
+
+def get_required_model_keys(tier: ModelTier | str = ModelTier.FLAGSHIP) -> list[str]:
+    tier_val = tier.value if isinstance(tier, ModelTier) else str(tier)
+    return [spec.key for spec in MODEL_SPECS if tier_val in spec.required_tiers]
+
+
+def get_required_models_for_pair(
+    local_lang: str,
+    remote_lang: str,
+    *,
+    listen_only: bool = False,
+    tier: ModelTier | str | None = None,
+) -> tuple[str, ...]:
+    """Return minimal required model keys for (local_lang, remote_lang, listen_only, tier)."""
+    from ..languages.registry import compute_required_models
+
+    plan = compute_required_models(local_lang, remote_lang, listen_only=listen_only)
+    keys = list(plan.required_model_keys)
+    if tier is None:
+        return tuple(keys)
+
+    tier_val = tier.value if isinstance(tier, ModelTier) else str(tier)
+    loc = (local_lang or "").strip().lower()
+    rem = (remote_lang or "").strip().lower()
+
+    adjusted: list[str] = []
+    for k in keys:
+        if tier_val == ModelTier.CPU_FALLBACK.value:
+            if k == "f5_myanmar_tts":
+                k = "mms_tts_mya"
+            elif k == "vocos_mel_24khz":
+                continue
+            elif k == "qwen3_asr_0_6b_gguf" and loc == "zh" and rem == "my":
+                k = "faster_whisper_small"
+        elif tier_val == ModelTier.LOW_VRAM.value:
+            if k == "qwen3_asr_0_6b_gguf" and loc == "zh" and rem == "my":
+                k = "faster_whisper_small"
+        if k not in adjusted:
+            adjusted.append(k)
+    return tuple(adjusted)
+
+
+def inspect_all_models(
+    app_root: Path | None = None,
+    *,
+    include_extra: bool = False,
+) -> list[ModelArtifactStatus]:
+    specs = ALL_MODEL_SPECS.values() if include_extra else MODEL_SPECS
+    return [resolve_model_status(spec.key, app_root=app_root) for spec in specs]
+
+
+def inspect_required_models(
+    local_lang: str,
+    remote_lang: str,
+    *,
+    listen_only: bool = False,
+    tier: ModelTier | str | None = None,
+    app_root: Path | None = None,
+) -> list[ModelArtifactStatus]:
+    keys = get_required_models_for_pair(
+        local_lang,
+        remote_lang,
+        listen_only=listen_only,
+        tier=tier,
+    )
+    return [resolve_model_status(k, app_root=app_root) for k in keys]
+
+
+def all_required_models_cached(
+    tier: ModelTier | str | None = None,
+    app_root: Path | None = None,
+    *,
+    local_lang: str | None = None,
+    remote_lang: str | None = None,
+    listen_only: bool = False,
+    include_extra: bool = False,
+) -> bool:
+    if local_lang is not None and remote_lang is not None:
+        keys = get_required_models_for_pair(
+            local_lang,
+            remote_lang,
+            listen_only=listen_only,
+            tier=tier,
+        )
+        return all(resolve_model_status(k, app_root=app_root).is_ready for k in keys)
+
+    if tier is None:
+        return all(
+            st.is_ready for st in inspect_all_models(app_root=app_root, include_extra=include_extra)
+        )
+    keys = get_required_model_keys(tier)
+    return all(resolve_model_status(k, app_root=app_root).is_ready for k in keys)
+
+
+def _emit_progress(progress_cb: Callable[..., Any] | None, key: str, message: str) -> None:
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(key, message)
+    except TypeError:
+        progress_cb(message)
+
+
+def _find_file_in_source(source_dir: Path, filename: str, hf_subpath: str = "") -> Path | None:
+    sub = hf_subpath.strip("/")
+    if sub:
+        sub_cand = source_dir / sub / filename
+        if sub_cand.is_file():
+            return sub_cand
+    direct = source_dir / filename
+    if direct.is_file():
+        return direct
+    for match in sorted(source_dir.rglob(filename)):
+        if match.is_file():
+            return match
+    return None
+
+
+def _copy_and_verify_files(
+    file_map: dict[str, Path],
+    target_dir: Path,
+    required_files: tuple[str, ...],
+) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for fname in required_files:
+        src_file = file_map.get(fname)
+        if src_file is None or not src_file.is_file():
+            raise FileNotFoundError(f"缺少必要模型文件: {fname}")
+        if src_file.stat().st_size <= 0:
+            raise ValueError(f"模型文件为空 (0 字节): {src_file}")
+
+        dest_file = target_dir / fname
+        if src_file.resolve() == dest_file.resolve():
+            continue
+        tmp_dest = target_dir / f".{fname}.part"
+        shutil.copy2(src_file, tmp_dest)
+        if tmp_dest.stat().st_size <= 0:
+            tmp_dest.unlink(missing_ok=True)
+            raise ValueError(f"复制后的模型文件为空 (0 字节): {dest_file}")
+        os.replace(tmp_dest, dest_file)
+
+    for fname in required_files:
+        final_file = target_dir / fname
+        if not final_file.is_file() or final_file.stat().st_size <= 0:
+            raise FileNotFoundError(f"模型文件校验失败（缺失或为空）: {final_file}")
+
+
+def download_model(
+    key: str,
+    hf_model_repo: str | None = None,
+    app_root: Path | None = None,
+    progress_cb: Callable[..., Any] | None = None,
+) -> ModelArtifactStatus:
+    """Resumable HuggingFace download materialized into <models_dir>/<key>/."""
+    import huggingface_hub
+    import huggingface_hub.constants as hf_constants
+
+    spec = get_model_spec(key)
+    models_root = _get_models_root(app_root)
+    target_dir = models_root / spec.key
+
+    if app_root is not None:
+        hf_hub_cache = Path(app_root) / "cache" / "huggingface" / "hub"
+    else:
+        hf_hub_cache = get_cache_dir() / "huggingface" / "hub"
+    hf_hub_cache.mkdir(parents=True, exist_ok=True)
+
+    repo_id = spec.repo_id
+    if spec.is_custom_repo:
+        override = (hf_model_repo or "").strip()
+        if override:
+            repo_id = override
+        else:
+            try:
+                cfg_repo = load_config().hf_model_repo.strip()
+                if cfg_repo:
+                    repo_id = cfg_repo
+            except Exception:
+                pass
+
+    sub = spec.hf_subpath.strip("/")
+    if sub:
+        allow_patterns = [f"{sub}/{fname}" for fname in spec.required_files] + list(spec.required_files)
+    else:
+        allow_patterns = list(spec.required_files)
+
+    _emit_progress(progress_cb, spec.key, f"正在连接 HuggingFace 下载 {repo_id}...")
+    prev_const_offline = getattr(hf_constants, "HF_HUB_OFFLINE", False)
+    configure_offline_env(False)
+    hf_constants.HF_HUB_OFFLINE = False
+
+    try:
+        snapshot_dir = Path(
+            huggingface_hub.snapshot_download(
+                repo_id=repo_id,
+                cache_dir=str(hf_hub_cache),
+                allow_patterns=allow_patterns,
+            )
+        )
+        _emit_progress(progress_cb, spec.key, f"正在校验并写入本地模型目录 {target_dir.name}...")
+
+        file_map: dict[str, Path] = {}
+        missing: list[str] = []
+        for fname in spec.required_files:
+            found = _find_file_in_source(snapshot_dir, fname, hf_subpath=spec.hf_subpath)
+            if found is None:
+                missing.append(fname)
+            else:
+                file_map[fname] = found
+        if missing:
+            raise FileNotFoundError(
+                f"仓库 {repo_id} 下载完成但缺少必要文件: {', '.join(missing)}"
+            )
+
+        _copy_and_verify_files(file_map, target_dir, spec.required_files)
+        _emit_progress(progress_cb, spec.key, f"已完成 {spec.zh_name or spec.key}")
+    finally:
+        hf_constants.HF_HUB_OFFLINE = prev_const_offline
+        configure_offline_env(True)
+
+    return resolve_model_status(spec.key, app_root=app_root)
+
+
+def import_local_model(
+    key: str,
+    source_path: Path | str,
+    app_root: Path | None = None,
+) -> ModelArtifactStatus:
+    """Validate and copy local model folder or file(s) into <models_dir>/<key>/."""
+    spec = get_model_spec(key)
+    src = Path(source_path).expanduser().resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"导入路径不存在: {src}")
+
+    target_dir = _get_models_root(app_root) / spec.key
+    file_map: dict[str, Path] = {}
+
+    if src.is_file():
+        if src.name not in spec.required_files:
+            raise ValueError(
+                f"所选文件 '{src.name}' 不符合模型 '{spec.key}' 所需文件 {spec.required_files}"
+            )
+        if src.stat().st_size <= 0:
+            raise ValueError(f"所选模型文件为空 (0 字节): {src}")
+        parent_dir = src.parent
+        missing: list[str] = []
+        for fname in spec.required_files:
+            cand = src if fname == src.name else parent_dir / fname
+            if not cand.is_file():
+                missing.append(fname)
+            else:
+                file_map[fname] = cand
+        if missing:
+            raise FileNotFoundError(
+                f"模型 '{spec.key}' 同目录缺少配套文件: {', '.join(missing)}"
+            )
+    elif src.is_dir():
+        missing = []
+        for fname in spec.required_files:
+            found = _find_file_in_source(src, fname, hf_subpath=spec.hf_subpath)
+            if found is None:
+                missing.append(fname)
+            else:
+                file_map[fname] = found
+        if missing:
+            raise FileNotFoundError(
+                f"所选文件夹 '{src}' 缺少模型 '{spec.key}' 必要文件: {', '.join(missing)}"
+            )
+    else:
+        raise ValueError(f"不支持的导入路径类型: {src}")
+
+    _copy_and_verify_files(file_map, target_dir, spec.required_files)
+    return resolve_model_status(spec.key, app_root=app_root)
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for fname in files:
+            fp = Path(root) / fname
+            try:
+                total += fp.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _is_relative_to(path: Path, base: Path) -> bool:
+    try:
+        path.resolve().relative_to(base.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _safe_delete_path(target: Path, allowed_roots: tuple[Path, ...], app_root: Path | None) -> int:
+    resolved = target.resolve()
+    if not resolved.exists():
+        return 0
+
+    host_cache = (Path.home() / ".cache").resolve()
+    if _is_relative_to(resolved, host_cache):
+        raise RuntimeError(f"Refusing to delete inside host cache: {resolved}")
+
+    bench_roots = [(get_app_root() / "bench" / "models").resolve()]
+    if app_root is not None:
+        bench_roots.append((Path(app_root) / "bench" / "models").resolve())
+    for br in bench_roots:
+        if _is_relative_to(resolved, br):
+            raise RuntimeError(f"Refusing to delete inside bench/models: {resolved}")
+
+    if not any(_is_relative_to(resolved, root) and resolved != root.resolve() for root in allowed_roots):
+        raise RuntimeError(f"Refusing to delete outside allowed model/cache roots: {resolved}")
+
+    freed = _dir_size_bytes(resolved)
+    if resolved.is_dir():
+        shutil.rmtree(resolved, ignore_errors=False)
+    else:
+        resolved.unlink(missing_ok=True)
+    return freed
+
+
+def _local_model_dir_candidates(models_root: Path, spec: ModelSpec) -> list[Path]:
+    raw_names = [spec.key, *spec.aliases, spec.repo_id.replace("/", "_"), spec.repo_id.split("/")[-1]]
+    seen: list[Path] = []
+    for n in raw_names:
+        if not n:
+            continue
+        cand = models_root / n
+        if cand not in seen:
+            seen.append(cand)
+    return seen
+
+
+def _app_hf_cache_dir(app_root: Path | None) -> Path:
+    if app_root is not None:
+        return Path(app_root) / "cache" / "huggingface" / "hub"
+    return get_cache_dir() / "huggingface" / "hub"
+
+
+def delete_model_artifacts(
+    key: str,
+    app_root: Path | None = None,
+    *,
+    delete_hf_cache: bool = True,
+) -> int:
+    """Delete a model's local artifacts ONLY from <models_dir> and <cache_dir>/huggingface/hub."""
+    spec = get_model_spec(key)
+    models_root = _get_models_root(app_root).resolve()
+    hf_hub_root = _app_hf_cache_dir(app_root).resolve()
+    allowed_roots = (models_root, hf_hub_root)
+
+    freed = 0
+    for cand in _local_model_dir_candidates(models_root, spec):
+        if cand.exists():
+            freed += _safe_delete_path(cand, allowed_roots, app_root)
+
+    if delete_hf_cache and hf_hub_root.is_dir():
+        for repo_id in _effective_repo_candidates(spec):
+            repo_cache = hf_hub_root / f"models--{repo_id.replace('/', '--')}"
+            if repo_cache.exists():
+                freed += _safe_delete_path(repo_cache, allowed_roots, app_root)
+    return freed
+
+
+def estimate_reclaimable_bytes(
+    keep_keys: Iterable[str],
+    app_root: Path | None = None,
+) -> int:
+    """Estimate bytes that cleanup_unused_models() would free inside <models_dir> & <cache_dir>."""
+    keep_set = {get_model_spec(k).key for k in keep_keys if k in _SPEC_LOOKUP}
+    kept_repos = {
+        repo
+        for k in keep_set
+        for repo in _effective_repo_candidates(ALL_MODEL_SPECS[k])
+    }
+
+    models_root = _get_models_root(app_root)
+    hf_hub_root = _app_hf_cache_dir(app_root)
+
+    total = 0
+    seen_paths: set[Path] = set()
+    kept_local_dirs = {
+        cand.resolve()
+        for k in keep_set
+        for cand in _local_model_dir_candidates(models_root, ALL_MODEL_SPECS[k])
+    }
+
+    for spec in ALL_MODEL_SPECS.values():
+        if spec.key in keep_set:
+            continue
+        for cand in _local_model_dir_candidates(models_root, spec):
+            rc = cand.resolve()
+            if rc.exists() and rc not in kept_local_dirs and rc not in seen_paths:
+                seen_paths.add(rc)
+                total += _dir_size_bytes(rc)
+        if hf_hub_root.is_dir():
+            for repo_id in _effective_repo_candidates(spec):
+                if repo_id in kept_repos:
+                    continue
+                rc = (hf_hub_root / f"models--{repo_id.replace('/', '--')}").resolve()
+                if rc.exists() and rc not in seen_paths:
+                    seen_paths.add(rc)
+                    total += _dir_size_bytes(rc)
+    return total
+
+
+def cleanup_unused_models(
+    keep_keys: Iterable[str],
+    app_root: Path | None = None,
+) -> dict[str, Any]:
+    """Delete unused model directories ONLY inside <models_dir> and <cache_dir>/huggingface/hub.
+
+    NEVER deletes anything under bench/models/ or host ~/.cache.
+    """
+    keep_set = {get_model_spec(k).key for k in keep_keys if k in _SPEC_LOOKUP}
+    kept_repos = {
+        repo
+        for k in keep_set
+        for repo in _effective_repo_candidates(ALL_MODEL_SPECS[k])
+    }
+
+    models_root = _get_models_root(app_root).resolve()
+    hf_hub_root = _app_hf_cache_dir(app_root).resolve()
+    allowed_roots = (models_root, hf_hub_root)
+    kept_local_dirs = {
+        cand.resolve()
+        for k in keep_set
+        for cand in _local_model_dir_candidates(models_root, ALL_MODEL_SPECS[k])
+    }
+
+    removed_keys: list[str] = []
+    bytes_freed = 0
+
+    for spec in ALL_MODEL_SPECS.values():
+        if spec.key in keep_set:
+            continue
+        key_freed = 0
+        for cand in _local_model_dir_candidates(models_root, spec):
+            rc = cand.resolve()
+            if rc.exists() and rc not in kept_local_dirs:
+                key_freed += _safe_delete_path(rc, allowed_roots, app_root)
+        if hf_hub_root.is_dir():
+            for repo_id in _effective_repo_candidates(spec):
+                if repo_id in kept_repos:
+                    continue
+                repo_cache = hf_hub_root / f"models--{repo_id.replace('/', '--')}"
+                if repo_cache.exists():
+                    key_freed += _safe_delete_path(repo_cache, allowed_roots, app_root)
+        if key_freed > 0:
+            removed_keys.append(spec.key)
+            bytes_freed += key_freed
+
+    return {
+        "removed_keys": removed_keys,
+        "bytes_freed": bytes_freed,
+        "mb_freed": round(bytes_freed / (1024 * 1024), 2),
+    }
+
+
+def download_missing_models(
+    keys_or_repos: Iterable[str] | None = None,
+    app_root: Path | None = None,
+    progress_callback=None,
+) -> list[ModelArtifactStatus]:
+    """Explicitly download missing Hugging Face artifacts ONLY when invoked by the user."""
+    targets = list(keys_or_repos) if keys_or_repos is not None else [s.key for s in MODEL_SPECS]
+    results: list[ModelArtifactStatus] = []
+    try:
+        for item in targets:
+            st = resolve_model_status(item, app_root=app_root)
+            if not st.is_ready:
+                if progress_callback:
+                    progress_callback(st.repo_id, "downloading")
+                st = download_model(
+                    st.key,
+                    app_root=app_root,
+                    progress_cb=lambda _k, msg, repo=st.repo_id: (
+                        progress_callback(repo, msg) if progress_callback else None
+                    ),
+                )
+            results.append(st)
+    finally:
+        configure_offline_env(True)
+    return results

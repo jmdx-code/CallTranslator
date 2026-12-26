@@ -1,0 +1,44 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build & release outputs (hosted via Releases / Hugging Face)
+build/
+dist/
+*.spec.bak
+
+# Portable runtime data, caches & downloaded models
+data/
+models/
+cache/
+
+# Local benchmarks, scratch tools & private test recordings
+bench/
+测试.mp3
+测试2.mp3
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.onnx
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# Keep small icon/doc images, ignore OS/IDE clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log

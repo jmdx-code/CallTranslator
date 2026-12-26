@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "call-translator"
+version = "0.2.0"
+description = "Purely local, API-free real-time bidirectional Chinese <-> Myanmar voice call translator (personal free non-commercial use)"
+readme = "NOTICE.md"
+requires-python = ">=3.11"
+license = { text = "Personal Free Non-Commercial Use" }
+authors = [
+    { name = "CallTranslator Local Project" },
+]
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "torch>=2.5",
+    "torchaudio>=2.5",
+    "onnxruntime>=1.20",
+    "silero-vad>=6.0",
+    "faster-whisper>=1.1",
+    "ctranslate2>=4.5",
+    "transformers>=4.45",
+    "sentencepiece>=0.2",
+    "huggingface_hub>=0.28",
+    "safetensors>=0.4",
+    "vocos>=0.1.0",
+    "f5-tts>=1.2",
+    "f5-myanmar-tts>=0.2.1",
+    "sounddevice>=0.5",
+    "soundfile>=0.13",
+    "soxr>=1.0",
+    "PyAudioWPatch>=0.2.12",
+    "RapidFuzz>=3.9",
+    "PySide6-Essentials>=6.8",
+    "piper-tts>=1.9.2",
+    "kokoro-onnx>=0.7.0",
+    "espeakng-loader>=0.2.4",
+    "phonemizer>=3.6.0",
+    "pykakasi>=2.3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "jiwer>=3.0",
+]
+packaging = [
+    "pyinstaller>=6.10",
+]
+
+[project.scripts]
+call-translator = "call_translator.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["call_translator*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

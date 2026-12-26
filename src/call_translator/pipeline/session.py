@@ -1,0 +1,1968 @@
+"""Full-duplex multilingual real-time call translation session orchestrator."""
+
+from __future__ import annotations
+
+import gc
+import json
+import queue
+import threading
+import time
+import uuid
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import torch
+
+from ..audio.capture import EndpointLoopbackStream, MicCaptureStream
+from ..audio.devices import (
+    DeviceHotplugWatcher,
+    DeviceInventory,
+    endpoints_conflict,
+    enumerate_devices,
+    query_gpu_vram_mib,
+    refresh_devices,
+)
+from ..audio.playback import PlaybackController
+from ..audio.vad import TwoStageSileroVAD
+from ..core.compliance import configure_offline_env, install_f5_stubs
+from ..core.config import AppConfig, get_user_data_dir
+from ..core.model_paths import all_required_models_cached
+from ..core.types import (
+    AudioDeviceInfo,
+    Direction,
+    ModelTier,
+    PendingConfirmation,
+    PipelineState,
+    SessionMode,
+    SpeechSegment,
+    SubtitleRecord,
+    TelemetrySnapshot,
+    UtteranceEvent,
+    make_glossary_direction,
+)
+from ..engines.chinese_asr import ChineseASREngine, Qwen3ASREngine, can_use_qwen3_asr
+from ..engines.multilingual_tts import MultilingualTTSEngine
+from ..engines.myanmar_asr import MyanmarASREngine
+from ..engines.translator import AsymmetricTranslator, HyMT2Translator, ZhToMyResult, can_use_hy_mt2
+from ..engines.tts import MyanmarTTSEngine
+from ..languages.registry import get_language_profile, get_rule_pack
+from ..text.echo_guard import EchoGuard
+from ..text.glossary import GlossaryStore
+
+
+@dataclass(slots=True)
+class _DirATask:
+    utterance_id: str
+    segment: SpeechSegment
+    epoch: int
+    vad_ms: float
+    created_ts: float
+
+
+@dataclass(slots=True)
+class _DirBTask:
+    utterance_id: str
+    segment: SpeechSegment
+    vad_ms: float
+    created_ts: float
+
+
+@dataclass(slots=True)
+class _BackTransTask:
+    utterance_id: str
+    zh_source: str
+    tgt_text: str
+    en_pivot: str
+    glossary_hits: list[str]
+    mt_ms: float
+    src_lang: str
+    tgt_lang: str
+    tts_in: str
+    vad_ms: float
+    asr_ms: float
+    tts_ms: float
+    audio_dur_ms: float
+    start_ts: float
+
+
+@dataclass(slots=True)
+class _ApprovedSpeakTask:
+    pending: PendingConfirmation
+    epoch: int
+
+
+def _format_srt_ts(seconds: float) -> str:
+    ms_total = max(0, int(round(seconds * 1000.0)))
+    hrs, rem = divmod(ms_total, 3_600_000)
+    mins, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
+
+
+class TranslationSession:
+    """Thread-safe full-duplex bidirectional call translation orchestrator."""
+
+    def __init__(
+        self,
+        config: AppConfig | None = None,
+        *,
+        glossary: GlossaryStore | None = None,
+        echo_guard: EchoGuard | None = None,
+        on_state_change: Callable[[PipelineState, str], None] | None = None,
+        on_subtitle: Callable[[SubtitleRecord], None] | None = None,
+        on_utterance: Callable[[UtteranceEvent], None] | None = None,
+        on_pending_confirmation: Callable[[PendingConfirmation], None] | None = None,
+        on_confirmation_resolved: Callable[[str, str], None] | None = None,
+        on_telemetry: Callable[[TelemetrySnapshot], None] | None = None,
+        on_diagnostic: Callable[[str, str], None] | None = None,
+        on_error: Callable[[str, Exception | None], None] | None = None,
+        vad_a: TwoStageSileroVAD | None = None,
+        vad_b: TwoStageSileroVAD | None = None,
+        chinese_asr: Any | None = None,
+        myanmar_asr: Any | None = None,
+        translator: Any | None = None,
+        tts: Any | None = None,
+    ):
+        self.config = config or AppConfig()
+        self._glossary_explicit = glossary is not None
+        self.glossary = glossary if glossary is not None else GlossaryStore.for_pair(self.local_lang, self.remote_lang)
+        self.echo_guard = echo_guard or EchoGuard(tail_s=self.config.echo_window_tail_s)
+
+        self.on_state_change = on_state_change
+        self.on_subtitle = on_subtitle
+        self.on_utterance = on_utterance
+        self.on_pending_confirmation = on_pending_confirmation
+        self.on_confirmation_resolved = on_confirmation_resolved
+        self.on_telemetry = on_telemetry
+        self.on_diagnostic = on_diagnostic
+        self.on_error = on_error
+
+        self._lock = threading.RLock()
+        self._audio_io_lock = threading.RLock()
+        self._epoch_lock = threading.Lock()
+        self._barge_in_epoch = 0
+
+        self._state = PipelineState.IDLE
+        self._state_message = "Idle"
+        self._running = False
+        self._run_seq = 0
+        self._with_audio_io = True
+        self._closed = False
+        self._session_start_ts = time.time()
+
+        # Engines (optionally injected or lazy-loaded)
+        self._vad_a = vad_a
+        self._vad_b = vad_b
+        self._injected_vad_a = vad_a is not None
+        self._injected_vad_b = vad_b is not None
+        self._chinese_asr = chinese_asr
+        self._myanmar_asr = myanmar_asr
+        self._translator = translator
+        self._tts = tts
+        self._loaded_tier: ModelTier | None = None
+        self._loaded_mode: SessionMode | None = None
+        self._loaded_local_lang: str | None = None
+        self._loaded_remote_lang: str | None = None
+
+        # Audio devices & streams
+        self._inventory: DeviceInventory | None = None
+        self._mic_device: AudioDeviceInfo | None = None
+        self._loopback_device: AudioDeviceInfo | None = None
+        self._virtual_cable_device: AudioDeviceInfo | None = None
+        self._monitor_device: AudioDeviceInfo | None = None
+
+        self._mic_stream: MicCaptureStream | None = None
+        self._loopback_stream: EndpointLoopbackStream | None = None
+        self._playback: PlaybackController | None = None
+        self._hotplug_watcher: DeviceHotplugWatcher | None = None
+        self._recovering = False
+
+        # Queues & worker threads
+        self._dir_a_queue: queue.Queue[_DirATask | None] = queue.Queue(maxsize=16)
+        self._dir_b_queue: queue.Queue[_DirBTask | None] = queue.Queue(maxsize=16)
+        self._backtrans_queue: queue.Queue[_BackTransTask | None] = queue.Queue(maxsize=32)
+        self._confirm_speak_queue: queue.Queue[_ApprovedSpeakTask | None] = queue.Queue(maxsize=16)
+        self._workers: list[threading.Thread] = []
+        self._telemetry_stop = threading.Event()
+        self._telemetry_thread: threading.Thread | None = None
+        self._active_jobs = 0
+        self._idle_cv = threading.Condition(self._lock)
+
+        # Confirmation & subtitle session state (memory-only by default)
+        self._pending: dict[str, PendingConfirmation] = {}
+        self._subtitles: list[SubtitleRecord] = []
+        self._subtitle_log_path: Path | None = None
+
+        # Telemetry metrics
+        self._mic_rms = 0.0
+        self._loopback_rms = 0.0
+        self._dir_a_e2e_ms = 0.0
+        self._dir_b_e2e_ms = 0.0
+        self._echo_dropped_count = 0
+        self._last_vram: tuple[int, int, int] = (-1, -1, -1)
+        self._last_vram_ts = 0.0
+
+    # ------------------------------------------------------------------
+    # Properties & State
+    # ------------------------------------------------------------------
+
+    @property
+    def local_lang(self) -> str:
+        return str(self.config.local_lang or "zh").strip().lower() or "zh"
+
+    @property
+    def remote_lang(self) -> str:
+        return str(self.config.remote_lang or "my").strip().lower() or "my"
+
+    @property
+    def state(self) -> PipelineState:
+        return self._state
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    @property
+    def barge_in_epoch(self) -> int:
+        with self._epoch_lock:
+            return self._barge_in_epoch
+
+    @property
+    def inventory(self) -> DeviceInventory:
+        if self._inventory is None:
+            self._inventory = enumerate_devices(force_refresh=False)
+        return self._inventory
+
+    def _set_state(self, new_state: PipelineState, message: str = "") -> None:
+        self._state = new_state
+        self._state_message = message
+        cb = self.on_state_change
+        if cb is not None:
+            try:
+                cb(new_state, message)
+            except Exception:
+                pass
+
+    def _emit_diagnostic(self, tag: str, message: str) -> None:
+        cb = self.on_diagnostic
+        if cb is not None:
+            try:
+                cb(tag, message)
+            except Exception:
+                pass
+
+    def _emit_error(self, message: str, exc: Exception | None = None) -> None:
+        cb = self.on_error
+        if cb is not None:
+            try:
+                cb(message, exc)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Model Lifecycle & VRAM-Safe Tier Switching
+    # ------------------------------------------------------------------
+
+    def _ensure_vads(self) -> None:
+        cfg = self.config
+        loc_prof = get_language_profile(self.local_lang)
+        rem_prof = get_language_profile(self.remote_lang)
+
+        if self._vad_a is None:
+            hang_a = (
+                cfg.vad_mic_hangover_silence_ms
+                if self.local_lang == "zh"
+                else loc_prof.vad_hangover_silence_ms
+            )
+            max_a = (
+                cfg.vad_max_utterance_ms
+                if self.local_lang in ("zh", "my")
+                else loc_prof.vad_max_utterance_ms
+            )
+            self._vad_a = TwoStageSileroVAD(
+                rms_floor=cfg.vad_rms_floor,
+                speech_threshold=cfg.vad_speech_threshold,
+                neg_threshold=cfg.vad_neg_threshold,
+                preroll_frames=cfg.vad_preroll_frames,
+                min_speech_ms=cfg.vad_min_speech_ms,
+                hangover_silence_ms=hang_a,
+                max_utterance_ms=max_a,
+            )
+        if self._vad_b is None:
+            hang_b = (
+                cfg.vad_hangover_silence_ms
+                if self.remote_lang == "my"
+                else rem_prof.vad_hangover_silence_ms
+            )
+            max_b = (
+                cfg.vad_max_utterance_ms
+                if self.remote_lang in ("zh", "my")
+                else rem_prof.vad_max_utterance_ms
+            )
+            self._vad_b = TwoStageSileroVAD(
+                rms_floor=cfg.vad_rms_floor,
+                speech_threshold=cfg.vad_speech_threshold,
+                neg_threshold=cfg.vad_neg_threshold,
+                preroll_frames=cfg.vad_preroll_frames,
+                min_speech_ms=cfg.vad_min_speech_ms,
+                hangover_silence_ms=hang_b,
+                max_utterance_ms=max_b,
+            )
+
+    def _unload_dir_a_only(self) -> None:
+        """Unload Direction A models (local ASR if not shared + remote TTS) to reclaim VRAM."""
+        shared_asr = self._chinese_asr is not None and self._chinese_asr is self._myanmar_asr
+        if self._chinese_asr is not None:
+            if not shared_asr:
+                try:
+                    self._chinese_asr.close()
+                except Exception:
+                    pass
+            self._chinese_asr = None
+        if self._tts is not None:
+            try:
+                self._tts.close()
+            except Exception:
+                pass
+            self._tts = None
+        gc.collect()
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+            except Exception:
+                pass
+
+    def _all_required_cached(self, tier: ModelTier, listen_only: bool) -> bool:
+        try:
+            return bool(
+                all_required_models_cached(
+                    tier,
+                    local_lang=self.local_lang,
+                    remote_lang=self.remote_lang,
+                    listen_only=listen_only,
+                )
+            )
+        except TypeError:
+            return bool(all_required_models_cached(tier))
+
+    def load_models(self, tier: ModelTier | None = None, mode: SessionMode | None = None) -> None:
+        """Load ML inference engines on demand for the active language pair, ModelTier, and SessionMode."""
+        target_tier = tier or self.config.model_tier
+        target_mode = mode or self.config.session_mode
+        self.config.model_tier = target_tier
+        self.config.session_mode = target_mode
+        listen_only = target_mode == SessionMode.LISTEN_ONLY
+        loc_lang = self.local_lang
+        rem_lang = self.remote_lang
+        loc_prof = get_language_profile(loc_lang)
+        rem_prof = get_language_profile(rem_lang)
+
+        install_f5_stubs()
+        if self.config.offline_only and self._all_required_cached(target_tier, listen_only):
+            configure_offline_env(True)
+
+        self._ensure_vads()
+
+        if (
+            (self._loaded_local_lang is not None and self._loaded_local_lang != loc_lang)
+            or (self._loaded_remote_lang is not None and self._loaded_remote_lang != rem_lang)
+        ):
+            self.unload_models()
+
+        if listen_only:
+            if self._chinese_asr is not None or self._tts is not None:
+                self._unload_dir_a_only()
+            if (
+                self._loaded_tier == target_tier
+                and self._loaded_mode == target_mode
+                and self._loaded_local_lang == loc_lang
+                and self._loaded_remote_lang == rem_lang
+                and self._myanmar_asr is not None
+                and self._translator is not None
+            ):
+                return
+        else:
+            if (
+                self._loaded_tier == target_tier
+                and self._loaded_mode == target_mode
+                and self._loaded_local_lang == loc_lang
+                and self._loaded_remote_lang == rem_lang
+                and self._chinese_asr is not None
+                and self._myanmar_asr is not None
+                and self._translator is not None
+                and self._tts is not None
+            ):
+                return
+
+        use_cuda = (target_tier != ModelTier.CPU_FALLBACK) and torch.cuda.is_available()
+        device = "cuda" if use_cuda else "cpu"
+        whisper_key = "turbo" if target_tier == ModelTier.FLAGSHIP else "small"
+        tts_backend = "f5" if target_tier != ModelTier.CPU_FALLBACK else "mms"
+        tts_steps = self.config.effective_tts_steps()
+
+        self._emit_diagnostic(
+            "models",
+            f"Loading {target_tier.value} engines ({loc_lang}<->{rem_lang}, mode={target_mode.value}, device={device})...",
+        )
+
+        # 1. Remote ASR (Direction B)
+        if self._myanmar_asr is None:
+            if rem_prof.asr_backend == "myanmar_conformer_ctc":
+                self._myanmar_asr = MyanmarASREngine(device=device)
+            elif self._chinese_asr is not None and isinstance(self._chinese_asr, Qwen3ASREngine):
+                self._myanmar_asr = self._chinese_asr
+            elif can_use_qwen3_asr():
+                self._myanmar_asr = Qwen3ASREngine(device=device)
+            elif rem_lang == "zh":
+                self._myanmar_asr = ChineseASREngine(
+                    tier_or_model=whisper_key,
+                    device=device,
+                    initial_prompt=self.config.chinese_asr_initial_prompt,
+                    hotwords=self.config.chinese_asr_hotwords,
+                )
+            else:
+                self._myanmar_asr = Qwen3ASREngine(device=device)
+
+        # 2. Local ASR (Direction A; shared single Qwen3ASREngine instance when both sides use qwen3_asr)
+        if not listen_only and self._chinese_asr is None:
+            if loc_prof.asr_backend == "myanmar_conformer_ctc":
+                self._chinese_asr = MyanmarASREngine(device=device)
+            elif isinstance(self._myanmar_asr, Qwen3ASREngine) and loc_prof.asr_backend == "qwen3_asr":
+                self._emit_diagnostic("models", "Sharing single Qwen3-ASR-0.6B-Q8_0 instance across both directions.")
+                self._chinese_asr = self._myanmar_asr
+            elif (target_tier == ModelTier.FLAGSHIP or loc_lang != "zh") and can_use_qwen3_asr():
+                self._emit_diagnostic("models", "Using Qwen3-ASR-0.6B-Q8_0 GGUF for Flagship/Multilingual ASR.")
+                self._chinese_asr = Qwen3ASREngine(
+                    device=device,
+                    initial_prompt=self.config.chinese_asr_initial_prompt,
+                    hotwords=self.config.chinese_asr_hotwords,
+                )
+                if rem_prof.asr_backend == "qwen3_asr" and self._myanmar_asr is None:
+                    self._myanmar_asr = self._chinese_asr
+            else:
+                self._chinese_asr = ChineseASREngine(
+                    tier_or_model=whisper_key,
+                    device=device,
+                    initial_prompt=self.config.chinese_asr_initial_prompt,
+                    hotwords=self.config.chinese_asr_hotwords,
+                )
+
+        # 3. Translator
+        if self._translator is None:
+            if can_use_hy_mt2():
+                self._emit_diagnostic("models", f"Using Hy-MT2-1.8B-Q4_K_M GGUF for direct {loc_lang}<->{rem_lang} MT.")
+                self._translator = HyMT2Translator(device=device)
+            else:
+                self._translator = AsymmetricTranslator(device=device)
+
+        # 4. Remote TTS (Direction A output)
+        if not listen_only and self._tts is None:
+            if rem_lang == "my":
+                self._tts = MyanmarTTSEngine(
+                    backend=tts_backend,
+                    device=device,
+                    steps=tts_steps,
+                    cfg_strength=self.config.tts_cfg_strength,
+                    speed=self.config.tts_speed,
+                )
+                if tts_backend == "f5":
+                    # Pre-warm CUDA kernels so first live Dir A utterance never hits cold JIT delay
+                    try:
+                        self._tts.synthesize("ပါ", steps=4)
+                    except Exception:
+                        pass
+            else:
+                self._tts = MultilingualTTSEngine(
+                    lang_code=rem_lang,
+                    tier=target_tier,
+                    device=device,
+                    steps=tts_steps,
+                    cfg_strength=self.config.tts_cfg_strength,
+                    speed=self.config.tts_speed,
+                )
+
+        self._loaded_tier = target_tier
+        self._loaded_mode = target_mode
+        self._loaded_local_lang = loc_lang
+        self._loaded_remote_lang = rem_lang
+
+    def unload_models(self) -> None:
+        """Release all GPU/CPU inference engines and reclaim CUDA memory."""
+        closed_ids: set[int] = set()
+        for attr in ("_chinese_asr", "_myanmar_asr", "_translator", "_tts"):
+            eng = getattr(self, attr, None)
+            if eng is not None:
+                if id(eng) not in closed_ids:
+                    closed_ids.add(id(eng))
+                    try:
+                        eng.close()
+                    except Exception:
+                        pass
+                setattr(self, attr, None)
+        self._loaded_tier = None
+        self._loaded_mode = None
+        self._loaded_local_lang = None
+        self._loaded_remote_lang = None
+        gc.collect()
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+            except Exception:
+                pass
+
+    def switch_languages(self, local_lang: str, remote_lang: str) -> None:
+        """Dynamically switch active (local_lang, remote_lang) pair, VADs, pair glossary, and engines."""
+        loc = get_language_profile(local_lang).code
+        rem = get_language_profile(remote_lang).code
+        with self._lock:
+            if (
+                loc == self.local_lang
+                and rem == self.remote_lang
+                and self._loaded_local_lang in (None, loc)
+                and self._loaded_remote_lang in (None, rem)
+            ):
+                return
+            was_running = self._running
+            was_audio_io = self._with_audio_io
+            had_models = self._loaded_mode is not None
+
+        if was_running:
+            self.stop()
+
+        self.config.local_lang = loc
+        self.config.remote_lang = rem
+        if not self._injected_vad_a:
+            self._vad_a = None
+        if not self._injected_vad_b:
+            self._vad_b = None
+        if not self._glossary_explicit:
+            self.glossary = GlossaryStore.for_pair(loc, rem)
+
+        if not had_models and not was_running:
+            self._set_state(PipelineState.IDLE, f"Languages set to {loc} <-> {rem}")
+            return
+
+        self._set_state(PipelineState.LOADING, f"Switching languages to {loc} <-> {rem}...")
+        try:
+            self.unload_models()
+            self.load_models(self.config.model_tier, mode=self.config.session_mode)
+            if was_running:
+                self.start(with_audio_io=was_audio_io)
+            else:
+                self._set_state(PipelineState.IDLE, f"Languages switched to {loc} <-> {rem}")
+        except Exception as exc:
+            self._set_state(PipelineState.ERROR, f"Language switch failed: {exc}")
+            self._emit_error(f"Language switch failed: {exc}", exc)
+            raise
+
+    def switch_mode(self, new_mode: SessionMode) -> None:
+        """Switch between BIDIRECTIONAL and LISTEN_ONLY (reclaiming or loading Dir A models on demand)."""
+        if not isinstance(new_mode, SessionMode):
+            new_mode = SessionMode(str(new_mode))
+        with self._lock:
+            if new_mode == self.config.session_mode and (self._loaded_mode in (None, new_mode)):
+                return
+            was_running = self._running
+            was_audio_io = self._with_audio_io
+            had_models = self._loaded_mode is not None
+
+        if was_running:
+            self.stop()
+
+        self.config.session_mode = new_mode
+        if not had_models and not was_running:
+            self._set_state(PipelineState.IDLE, f"Mode set to {new_mode.value}")
+            return
+
+        self._set_state(PipelineState.LOADING, f"Switching mode to {new_mode.value}...")
+        try:
+            if new_mode == SessionMode.LISTEN_ONLY:
+                self._unload_dir_a_only()
+            self.load_models(self.config.model_tier, mode=new_mode)
+            if was_running:
+                self.start(with_audio_io=was_audio_io)
+            else:
+                self._set_state(PipelineState.IDLE, f"Mode switched to {new_mode.value}")
+        except Exception as exc:
+            self._set_state(PipelineState.ERROR, f"Mode switch failed: {exc}")
+            self._emit_error(f"Mode switch failed: {exc}", exc)
+            raise
+
+    def switch_tier(self, new_tier: ModelTier) -> None:
+        """Safely switch ModelTier without transient 2x VRAM spikes."""
+        if not isinstance(new_tier, ModelTier):
+            new_tier = ModelTier(str(new_tier))
+        with self._lock:
+            models_ready = (
+                (self._myanmar_asr is not None and self._translator is not None)
+                if self.config.session_mode == SessionMode.LISTEN_ONLY
+                else (self._chinese_asr is not None and self._tts is not None)
+            )
+            if new_tier == self._loaded_tier and self._loaded_mode == self.config.session_mode and models_ready:
+                self.config.model_tier = new_tier
+                return
+            was_running = self._running
+            was_audio_io = self._with_audio_io
+
+        if was_running:
+            self.stop()
+
+        self._set_state(PipelineState.LOADING, f"Switching tier to {new_tier.value}...")
+        try:
+            self.unload_models()
+            self.config.model_tier = new_tier
+            self.load_models(new_tier)
+        except Exception as exc:
+            self._set_state(PipelineState.ERROR, f"Tier switch failed: {exc}")
+            self._emit_error(f"Tier switch to {new_tier.value} failed: {exc}", exc)
+            raise
+
+        if was_running:
+            self.start(with_audio_io=was_audio_io)
+        else:
+            self._set_state(PipelineState.IDLE, f"Ready ({new_tier.value})")
+
+    # ------------------------------------------------------------------
+    # Device Binding & Audio I/O Lifecycle
+    # ------------------------------------------------------------------
+
+    def refresh_audio_devices(self) -> DeviceInventory:
+        """Refresh device list (invalidating PortAudio cache when streams are stopped)."""
+        can_reinit = not self._running
+        inv = refresh_devices() if can_reinit else enumerate_devices(force_refresh=False)
+        self._inventory = inv
+        self._bind_devices_from_inventory(inv)
+        return inv
+
+    def _bind_devices_from_inventory(self, inv: DeviceInventory) -> None:
+        cfg = self.config
+        rec = inv.recommended_defaults()
+
+        mic = inv.find_input(cfg.mic_device_name) if cfg.mic_device_name else rec["mic"]
+        loopback = inv.find_loopback(cfg.loopback_device_name) if cfg.loopback_device_name else rec["loopback"]
+        vc = inv.find_output(cfg.virtual_cable_name, prefer_virtual_cable=True) if cfg.virtual_cable_name else rec["virtual_cable"]
+        if vc is None:
+            vc = inv.find_output("", prefer_virtual_cable=True)
+        mon = inv.find_output(cfg.monitor_device_name, prefer_physical=True) if cfg.monitor_device_name else rec["monitor"]
+
+        self._mic_device = mic
+        self._loopback_device = loopback
+        self._virtual_cable_device = vc
+        self._monitor_device = mon
+
+        if mic is not None and not cfg.mic_device_name:
+            cfg.mic_device_name = mic.name
+        if loopback is not None and not cfg.loopback_device_name:
+            cfg.loopback_device_name = loopback.name
+        if vc is not None and not cfg.virtual_cable_name:
+            cfg.virtual_cable_name = vc.name
+        if mon is not None and not cfg.monitor_device_name:
+            cfg.monitor_device_name = mon.name
+
+    def _open_audio_streams(self) -> None:
+        inv = enumerate_devices(force_refresh=False)
+        self._inventory = inv
+        self._bind_devices_from_inventory(inv)
+
+        if self.config.local_monitor_enabled and endpoints_conflict(self._monitor_device, self._loopback_device):
+            self.config.local_monitor_enabled = False
+            self._emit_diagnostic(
+                "warning",
+                f"Local monitor disabled: '{self._monitor_device.name if self._monitor_device else ''}' "
+                f"conflicts with WASAPI Loopback endpoint.",
+            )
+
+        listen_only = self.config.session_mode == SessionMode.LISTEN_ONLY
+
+        if not listen_only and (self._virtual_cable_device is not None or self._monitor_device is not None):
+            self._playback = PlaybackController(
+                primary_device=self._virtual_cable_device,
+                monitor_device=self._monitor_device,
+                loopback_device=self._loopback_device,
+                monitor_enabled=self.config.local_monitor_enabled,
+                monitor_gain=self.config.local_monitor_gain,
+                echo_guard=self.echo_guard,
+                muted=self.config.tts_muted,
+                initial_epoch=self.barge_in_epoch,
+                on_error=lambda exc: self._handle_audio_fault("playback", exc),
+                on_warning=lambda msg: self._emit_diagnostic("warning", msg),
+            )
+            self._playback.start()
+
+        if not listen_only:
+            if self._mic_device is not None:
+                self._mic_stream = MicCaptureStream(
+                    self._mic_device,
+                    on_audio=self._on_mic_pcm_16k,
+                    on_rms=self._on_mic_rms,
+                    on_error=lambda exc: self._handle_audio_fault("mic", exc),
+                    muted=self.config.mic_muted,
+                )
+                self._mic_stream.start()
+            else:
+                self._emit_diagnostic("warning", "No physical microphone found.")
+
+        if self._loopback_device is not None:
+            self._loopback_stream = EndpointLoopbackStream(
+                self._loopback_device,
+                on_audio=self._on_loopback_pcm_16k,
+                on_inactivity=self._on_loopback_inactivity,
+                on_rms=self._on_loopback_rms,
+                on_error=lambda exc: self._handle_audio_fault("loopback", exc),
+                inactivity_timeout_s=max(0.45, self.config.vad_hangover_silence_ms / 1000.0),
+                watchdog_poll_s=0.10,
+            )
+            self._loopback_stream.start()
+        else:
+            self._emit_diagnostic("warning", "No Endpoint WASAPI Loopback device found.")
+
+    def _close_audio_streams(self) -> None:
+        if self._mic_stream is not None:
+            try:
+                self._mic_stream.stop()
+            except Exception:
+                pass
+            self._mic_stream = None
+
+        if self._loopback_stream is not None:
+            try:
+                self._loopback_stream.stop()
+            except Exception:
+                pass
+            self._loopback_stream = None
+
+        if self._playback is not None:
+            try:
+                self._playback.close()
+            except Exception:
+                pass
+            self._playback = None
+
+    def _handle_audio_fault(self, source: str, exc: Exception) -> None:
+        with self._lock:
+            if not self._running or self._recovering:
+                return
+            self._recovering = True
+            seq = self._run_seq
+
+        self._emit_diagnostic("audio_fault", f"Audio fault on {source}: {exc}")
+        threading.Thread(
+            target=self._recover_audio_worker,
+            args=(source, exc, seq),
+            name="AudioHotplugRecovery",
+            daemon=True,
+        ).start()
+
+    def _recover_audio_worker(self, source: str, exc: Exception, seq: int) -> None:
+        del exc
+        try:
+            with self._audio_io_lock:
+                with self._lock:
+                    if not self._running or not self._with_audio_io or seq != self._run_seq:
+                        return
+                self._set_state(PipelineState.RECOVERING, f"Recovering audio device ({source})...")
+                self._close_audio_streams()
+
+            time.sleep(0.35)
+            with self._lock:
+                if not self._running or not self._with_audio_io or seq != self._run_seq:
+                    return
+
+            inv = refresh_devices()
+            with self._audio_io_lock:
+                with self._lock:
+                    if not self._running or not self._with_audio_io or seq != self._run_seq:
+                        return
+                    self._inventory = inv
+                    self._bind_devices_from_inventory(inv)
+                self._open_audio_streams()
+                with self._lock:
+                    if not self._running or seq != self._run_seq:
+                        self._close_audio_streams()
+                        return
+                self._set_state(PipelineState.RUNNING, "Audio recovered")
+                self._emit_diagnostic("recovered", f"Audio streams recovered after {source} fault.")
+        except Exception as rec_exc:
+            with self._lock:
+                still_active = self._running and seq == self._run_seq
+            if still_active:
+                self._emit_error(f"Audio recovery failed after {source} fault: {rec_exc}", rec_exc)
+                self._set_state(PipelineState.ERROR, f"Audio recovery failed: {rec_exc}")
+        finally:
+            with self._lock:
+                self._recovering = False
+
+    # ------------------------------------------------------------------
+    # Start / Stop / Close
+    # ------------------------------------------------------------------
+
+    def start(self, *, with_audio_io: bool = True) -> None:
+        """Load models (if needed), start worker threads, and open WASAPI audio streams."""
+        with self._lock:
+            if self._running:
+                return
+            self._closed = False
+            self._with_audio_io = bool(with_audio_io)
+
+        self._set_state(PipelineState.LOADING, f"Loading {self.config.model_tier.value} models...")
+        try:
+            self.load_models(self.config.model_tier)
+        except Exception as exc:
+            self._set_state(PipelineState.ERROR, f"Model load failed: {exc}")
+            self._emit_error(f"Model load failed: {exc}", exc)
+            raise
+
+        self._session_start_ts = time.time()
+        self._drain_worker_queues()
+        if self._vad_a is not None:
+            self._vad_a.reset()
+        if self._vad_b is not None:
+            self._vad_b.reset()
+
+        with self._lock:
+            self._run_seq += 1
+            self._running = True
+            self._telemetry_stop.clear()
+            if self.config.session_mode == SessionMode.LISTEN_ONLY:
+                self._workers = [
+                    threading.Thread(target=self._dir_b_worker, name="DirBWorker", daemon=True),
+                ]
+            else:
+                self._workers = [
+                    threading.Thread(target=self._dir_a_worker, name="DirAWorker", daemon=True),
+                    threading.Thread(target=self._dir_b_worker, name="DirBWorker", daemon=True),
+                    threading.Thread(target=self._backtrans_worker, name="BackTransWorker", daemon=True),
+                    threading.Thread(target=self._confirm_speak_worker, name="ConfirmSpeakWorker", daemon=True),
+                ]
+            for th in self._workers:
+                th.start()
+
+            self._telemetry_thread = threading.Thread(
+                target=self._telemetry_loop,
+                name="TelemetryLoop",
+                daemon=True,
+            )
+            self._telemetry_thread.start()
+
+        if with_audio_io:
+            try:
+                with self._audio_io_lock:
+                    self._open_audio_streams()
+            except Exception as exc:
+                self.stop()
+                self._set_state(PipelineState.ERROR, f"Audio stream open failed: {exc}")
+                self._emit_error(f"Audio stream open failed: {exc}", exc)
+                raise
+
+        if self._hotplug_watcher is None:
+            self._hotplug_watcher = DeviceHotplugWatcher(
+                on_change=self._on_devices_changed,
+                can_reinit_fn=lambda: not self._running,
+            )
+            self._hotplug_watcher.start(self._inventory)
+
+        self._set_state(PipelineState.RUNNING, f"Running ({self.config.model_tier.value})")
+
+    def stop(self) -> None:
+        """Stop capture/playback streams and pipeline workers cleanly (keeps models warm)."""
+        self.barge_in()
+        with self._lock:
+            self._run_seq += 1
+            if not self._running and not self._workers:
+                self._set_state(PipelineState.IDLE, "Idle")
+                return
+            self._running = False
+            self._telemetry_stop.set()
+            workers = list(self._workers)
+            self._workers.clear()
+            tel_th = self._telemetry_thread
+            self._telemetry_thread = None
+
+        with self._audio_io_lock:
+            self._close_audio_streams()
+
+        for q in (
+            self._dir_a_queue,
+            self._dir_b_queue,
+            self._backtrans_queue,
+            self._confirm_speak_queue,
+        ):
+            with self._lock:
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    self._drain_single_queue_locked(q)
+                    try:
+                        q.put_nowait(None)
+                    except Exception:
+                        pass
+
+        for th in workers:
+            if th.is_alive() and th is not threading.current_thread():
+                th.join(timeout=3.0)
+        if tel_th is not None and tel_th.is_alive() and tel_th is not threading.current_thread():
+            tel_th.join(timeout=1.5)
+
+        self._drain_worker_queues()
+        if self._vad_a is not None:
+            self._vad_a.reset()
+        if self._vad_b is not None:
+            self._vad_b.reset()
+        self._mic_rms = 0.0
+        self._loopback_rms = 0.0
+        self._set_state(PipelineState.IDLE, "Stopped")
+
+    def close(self) -> None:
+        """Stop session, stop hotplug watcher, and unload all ML models from VRAM."""
+        if self._closed:
+            return
+        self._closed = True
+        self.stop()
+        if self._hotplug_watcher is not None:
+            self._hotplug_watcher.stop()
+            self._hotplug_watcher = None
+        self.unload_models()
+
+    def _on_devices_changed(self, inv: DeviceInventory) -> None:
+        self._inventory = inv
+        self._bind_devices_from_inventory(inv)
+        self._emit_diagnostic("devices_changed", "System audio device topology updated.")
+
+    def _drain_single_queue_locked(self, q: queue.Queue) -> None:
+        while True:
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None:
+                self._active_jobs = max(0, self._active_jobs - 1)
+        self._idle_cv.notify_all()
+
+    def _put_job_locked(self, q: queue.Queue, item: Any) -> None:
+        try:
+            q.put_nowait(item)
+        except queue.Full:
+            try:
+                dropped = q.get_nowait()
+                if dropped is not None:
+                    self._active_jobs = max(0, self._active_jobs - 1)
+            except queue.Empty:
+                pass
+            q.put_nowait(item)
+        self._active_jobs += 1
+
+    def _drain_worker_queues(self) -> None:
+        with self._lock:
+            self._drain_single_queue_locked(self._dir_a_queue)
+            self._drain_single_queue_locked(self._dir_b_queue)
+            self._drain_single_queue_locked(self._backtrans_queue)
+            self._drain_single_queue_locked(self._confirm_speak_queue)
+            if not self._running:
+                self._active_jobs = 0
+                self._idle_cv.notify_all()
+
+    # ------------------------------------------------------------------
+    # Audio Callbacks & Direct Audio Injection API
+    # ------------------------------------------------------------------
+
+    def _on_mic_rms(self, rms: float) -> None:
+        self._mic_rms = rms
+
+    def _on_loopback_rms(self, rms: float) -> None:
+        self._loopback_rms = 0.0 if self.config.loopback_muted else rms
+
+    def _on_mic_pcm_16k(self, pcm_16k: np.ndarray) -> None:
+        if (
+            not self._running
+            or self.config.session_mode == SessionMode.LISTEN_ONLY
+            or self.config.mic_muted
+            or self._vad_a is None
+        ):
+            return
+        t0 = time.perf_counter()
+        segments = self._vad_a.feed_audio(pcm_16k)
+        vad_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if segments:
+            epoch = self.barge_in_epoch
+            for seg in segments:
+                self._enqueue_dir_a(seg, epoch, vad_ms)
+
+    def _on_loopback_pcm_16k(self, pcm_16k: np.ndarray) -> None:
+        if not self._running or self.config.loopback_muted or self._vad_b is None:
+            return
+        t0 = time.perf_counter()
+        segments = self._vad_b.feed_audio(pcm_16k)
+        vad_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        for seg in segments:
+            self._enqueue_dir_b(seg, vad_ms)
+
+    def _on_loopback_inactivity(self) -> None:
+        """Watchdog handler: flush VAD_B when remote loopback endpoint goes silent >=450ms."""
+        if not self._running or self.config.loopback_muted or self._vad_b is None:
+            return
+        if not self._vad_b.in_speech:
+            return
+        t0 = time.perf_counter()
+        seg = self._vad_b.flush()
+        vad_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if seg is not None:
+            self._emit_diagnostic("watchdog", f"Loopback silence watchdog flushed {seg.duration_ms:.0f} ms segment.")
+            self._enqueue_dir_b(seg, vad_ms)
+
+    def inject_mic_audio(self, pcm_16k: np.ndarray, *, flush: bool = True) -> list[SpeechSegment]:
+        """Feed 16 kHz mono float32 audio through production VAD_A -> Dir A pipeline."""
+        if self.config.session_mode == SessionMode.LISTEN_ONLY or self.config.mic_muted:
+            return []
+        self._ensure_vads()
+        assert self._vad_a is not None
+        t0 = time.perf_counter()
+        arr = np.asarray(pcm_16k, dtype=np.float32)
+        self._mic_rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+        segments = self._vad_a.feed_audio(arr)
+        if flush:
+            tail = self._vad_a.flush()
+            if tail is not None:
+                segments.append(tail)
+        vad_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        epoch = self.barge_in_epoch
+        for seg in segments:
+            self._enqueue_dir_a(seg, epoch, vad_ms)
+        return segments
+
+    def inject_loopback_audio(self, pcm_16k: np.ndarray, *, flush: bool = True) -> list[SpeechSegment]:
+        """Feed 16 kHz mono float32 audio through production VAD_B -> Dir B pipeline."""
+        if self.config.loopback_muted:
+            return []
+        self._ensure_vads()
+        assert self._vad_b is not None
+        t0 = time.perf_counter()
+        arr = np.asarray(pcm_16k, dtype=np.float32)
+        self._loopback_rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+        segments = self._vad_b.feed_audio(arr)
+        if flush:
+            tail = self._vad_b.flush()
+            if tail is not None:
+                segments.append(tail)
+        vad_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        for seg in segments:
+            self._enqueue_dir_b(seg, vad_ms)
+        return segments
+
+    def _enqueue_dir_a(self, seg: SpeechSegment, epoch: int, vad_ms: float) -> None:
+        task = _DirATask(
+            utterance_id=uuid.uuid4().hex[:12],
+            segment=seg,
+            epoch=epoch,
+            vad_ms=vad_ms,
+            created_ts=time.perf_counter(),
+        )
+        with self._lock:
+            self._put_job_locked(self._dir_a_queue, task)
+
+    def _enqueue_dir_b(self, seg: SpeechSegment, vad_ms: float) -> None:
+        task = _DirBTask(
+            utterance_id=uuid.uuid4().hex[:12],
+            segment=seg,
+            vad_ms=vad_ms,
+            created_ts=time.perf_counter(),
+        )
+        with self._lock:
+            self._put_job_locked(self._dir_b_queue, task)
+
+    # ------------------------------------------------------------------
+    # Live Call Controls (Barge-In, Mute, Monitor, Confirmation Gate)
+    # ------------------------------------------------------------------
+
+    def barge_in(self) -> int:
+        """Increment monotonic barge_in_epoch, stop/fade active TTS, and truncate EchoGuard."""
+        with self._epoch_lock:
+            self._barge_in_epoch += 1
+            new_epoch = self._barge_in_epoch
+            if self._playback is not None:
+                self._playback.barge_in(target_epoch=new_epoch)
+            else:
+                self.echo_guard.truncate_active(grace_s=0.5)
+
+        self._emit_diagnostic("barge_in", f"Barge-in triggered (epoch={new_epoch}).")
+        return new_epoch
+
+    def set_mic_muted(self, muted: bool) -> None:
+        self.config.mic_muted = bool(muted)
+        if self._mic_stream is not None:
+            self._mic_stream.muted = self.config.mic_muted
+        if self.config.mic_muted and self._vad_a is not None:
+            self._vad_a.reset()
+            self._mic_rms = 0.0
+
+    def set_loopback_muted(self, muted: bool) -> None:
+        """Pause/resume remote caller audio transcription & translation (Direction B)."""
+        self.config.loopback_muted = bool(muted)
+        if self.config.loopback_muted:
+            if self._vad_b is not None:
+                self._vad_b.reset()
+            self._loopback_rms = 0.0
+            with self._lock:
+                self._drain_single_queue_locked(self._dir_b_queue)
+        self._emit_diagnostic(
+            "loopback_mute",
+            "Remote caller translation PAUSED." if self.config.loopback_muted else "Remote caller translation RESUMED.",
+        )
+
+    def set_tts_muted(self, muted: bool) -> None:
+        self.config.tts_muted = bool(muted)
+        if self._playback is not None:
+            self._playback.set_muted(self.config.tts_muted)
+        if self.config.tts_muted:
+            self.barge_in()
+
+    def set_confirm_before_speak(self, enabled: bool) -> None:
+        self.config.confirm_before_speak = bool(enabled)
+
+    def set_local_monitor(
+        self,
+        enabled: bool,
+        gain: float | None = None,
+    ) -> tuple[bool, str]:
+        """Toggle local headphone monitor with loopback endpoint conflict enforcement."""
+        if gain is not None:
+            self.config.local_monitor_gain = max(0.0, min(1.0, float(gain)))
+        if enabled and endpoints_conflict(self._monitor_device, self._loopback_device):
+            self.config.local_monitor_enabled = False
+            msg = (
+                f"Local monitor blocked: '{self._monitor_device.name if self._monitor_device else ''}' "
+                f"is the same endpoint as WASAPI Loopback."
+            )
+            self._emit_diagnostic("warning", msg)
+            return False, msg
+
+        self.config.local_monitor_enabled = bool(enabled)
+        if self._playback is not None:
+            return self._playback.configure_devices(
+                monitor_device=self._monitor_device,
+                loopback_device=self._loopback_device,
+                monitor_enabled=self.config.local_monitor_enabled,
+                monitor_gain=self.config.local_monitor_gain,
+            )
+        return True, "Local monitor updated"
+
+    def set_monitor_gain(self, gain: float) -> None:
+        self.config.local_monitor_gain = max(0.0, min(1.0, float(gain)))
+        if self._playback is not None:
+            self._playback.set_monitor_gain(self.config.local_monitor_gain)
+
+    def select_devices(
+        self,
+        *,
+        mic_name: str | None = None,
+        loopback_name: str | None = None,
+        virtual_cable_name: str | None = None,
+        monitor_name: str | None = None,
+    ) -> tuple[bool, str]:
+        """Update persisted device names and re-open streams if currently running."""
+        if mic_name is not None:
+            self.config.mic_device_name = mic_name
+        if loopback_name is not None:
+            self.config.loopback_device_name = loopback_name
+        if virtual_cable_name is not None:
+            self.config.virtual_cable_name = virtual_cable_name
+        if monitor_name is not None:
+            self.config.monitor_device_name = monitor_name
+
+        inv = self.inventory
+        self._bind_devices_from_inventory(inv)
+        if self.config.local_monitor_enabled and endpoints_conflict(self._monitor_device, self._loopback_device):
+            self.config.local_monitor_enabled = False
+            msg = "Monitor disabled because selected monitor matches WASAPI Loopback endpoint."
+            self._emit_diagnostic("warning", msg)
+        else:
+            msg = "Devices updated"
+
+        with self._audio_io_lock:
+            if self._running and self._with_audio_io:
+                self._close_audio_streams()
+                self._open_audio_streams()
+        return (not (self.config.local_monitor_enabled is False and "Monitor disabled" in msg)), msg
+
+    # ------------------------------------------------------------------
+    # Critical-Scene Confirmation Queue
+    # ------------------------------------------------------------------
+
+    def list_pending_confirmations(self) -> list[PendingConfirmation]:
+        with self._lock:
+            return list(self._pending.values())
+
+    def approve_confirmation(
+        self,
+        utterance_id: str,
+        *,
+        edited_my_text: str | None = None,
+        edited_zh_text: str | None = None,
+    ) -> PendingConfirmation | None:
+        """Approve (and optionally edit) a queued confirmation item for TTS + playback."""
+        with self._lock:
+            pending = self._pending.pop(utterance_id, None)
+        if pending is None:
+            return None
+
+        resolved_emitted = False
+        try:
+            zh_src = pending.zh_source
+            en_pivot = pending.en_pivot
+            my_text = pending.my_translated
+            glossary_hits = list(pending.glossary_hits)
+            back_zh = pending.back_translation
+            tts_in = pending.tts_input_text
+
+            if edited_zh_text is not None and edited_zh_text.strip() and edited_zh_text.strip() != pending.zh_source:
+                if self._translator is None:
+                    raise RuntimeError("Translator is not loaded.")
+                src_lang = pending.src_lang or self.local_lang
+                tgt_lang = pending.tgt_lang or self.remote_lang
+                zh_src = edited_zh_text.strip()
+                tgt_text_out, en_pivot, glossary_hits, _mt_ms, _src_proc = self._run_translate(zh_src, src_lang, tgt_lang)
+                my_text = tgt_text_out
+                tts_in = get_rule_pack(tgt_lang).prepare_for_tts(my_text)
+                back_zh = self._safe_back_translate(my_text, src_lang=tgt_lang, tgt_lang=src_lang)
+            elif edited_my_text is not None and edited_my_text.strip():
+                src_lang = pending.src_lang or self.local_lang
+                tgt_lang = pending.tgt_lang or self.remote_lang
+                my_text = edited_my_text.strip()
+                tts_in = get_rule_pack(tgt_lang).prepare_for_tts(my_text)
+                if self._translator is not None:
+                    back_zh = self._safe_back_translate(my_text, src_lang=tgt_lang, tgt_lang=src_lang)
+
+            updated = replace(
+                pending,
+                zh_source=zh_src,
+                en_pivot=en_pivot,
+                my_translated=my_text,
+                tts_input_text=tts_in,
+                back_translation=back_zh,
+                glossary_hits=glossary_hits,
+            )
+
+            cur_epoch = self.barge_in_epoch
+            with self._lock:
+                is_running = self._running
+                if is_running:
+                    self._put_job_locked(
+                        self._confirm_speak_queue,
+                        _ApprovedSpeakTask(pending=updated, epoch=cur_epoch),
+                    )
+
+            cb_res = self.on_confirmation_resolved
+            if cb_res is not None:
+                try:
+                    cb_res(utterance_id, "approved")
+                except Exception:
+                    pass
+            resolved_emitted = True
+
+            if not is_running:
+                self._execute_approved_speak(_ApprovedSpeakTask(pending=updated, epoch=cur_epoch))
+            return updated
+        except Exception as exc:
+            if not resolved_emitted:
+                with self._lock:
+                    if utterance_id not in self._pending:
+                        self._pending[utterance_id] = pending
+            self._emit_error(f"Confirmation approval failed: {exc}", exc)
+            raise
+
+    def cancel_confirmation(self, utterance_id: str) -> bool:
+        with self._lock:
+            removed = self._pending.pop(utterance_id, None)
+        if removed is None:
+            return False
+        cb_res = self.on_confirmation_resolved
+        if cb_res is not None:
+            try:
+                cb_res(utterance_id, "cancelled")
+            except Exception:
+                pass
+        return True
+
+    # ------------------------------------------------------------------
+    # Subtitles & Optional Export (Memory-Only by Default)
+    # ------------------------------------------------------------------
+
+    def get_subtitles(self) -> list[SubtitleRecord]:
+        with self._lock:
+            return list(self._subtitles)
+
+    def clear_subtitles(self) -> None:
+        with self._lock:
+            self._subtitles.clear()
+
+    def set_record_subtitles(self, enabled: bool, log_path: Path | str | None = None) -> Path | None:
+        """Toggle optional disk subtitle recording (strictly OFF by default)."""
+        self.config.record_subtitles = bool(enabled)
+        if not self.config.record_subtitles:
+            self._subtitle_log_path = None
+            return None
+        if log_path is not None:
+            self._subtitle_log_path = Path(log_path)
+        elif self._subtitle_log_path is None:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self._subtitle_log_path = get_user_data_dir() / "subtitles" / f"call_{stamp}.jsonl"
+        return self._subtitle_log_path
+
+    def export_subtitles(self, path: Path | str, fmt: str = "txt") -> Path:
+        """Export in-memory session subtitles to .txt, .srt, or .json on explicit user request."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        chosen = fmt.strip().lower().lstrip(".")
+        with self._lock:
+            records = list(self._subtitles)
+
+        if chosen == "json":
+            payload = [
+                {
+                    "utterance_id": r.utterance_id,
+                    "direction": r.direction.value,
+                    "speaker": r.speaker,
+                    "source_text": r.source_text,
+                    "translated_text": r.translated_text,
+                    "back_translation": r.back_translation,
+                    "timestamp": r.timestamp,
+                    "duration_ms": r.duration_ms,
+                    "e2e_ms": r.e2e_ms,
+                }
+                for r in records
+            ]
+            target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        elif chosen == "srt":
+            blocks: list[str] = []
+            for idx, r in enumerate(records, start=1):
+                rel_start = max(0.0, r.timestamp - self._session_start_ts)
+                dur_s = max(1.5, r.duration_ms / 1000.0 if r.duration_ms > 0 else 2.5)
+                lines = [
+                    str(idx),
+                    f"{_format_srt_ts(rel_start)} --> {_format_srt_ts(rel_start + dur_s)}",
+                    f"[{r.speaker}] {r.source_text}",
+                    r.translated_text,
+                ]
+                if r.back_translation:
+                    lines.append(f"(回译: {r.back_translation})")
+                blocks.append("\n".join(lines))
+            target.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
+        else:
+            lines_out: list[str] = []
+            for r in records:
+                ts_str = datetime.fromtimestamp(r.timestamp).strftime("%H:%M:%S")
+                line = f"[{ts_str}] {r.speaker}: {r.source_text} -> {r.translated_text}"
+                if r.back_translation:
+                    line += f" (回译: {r.back_translation})"
+                lines_out.append(line)
+            target.write_text("\n".join(lines_out) + ("\n" if lines_out else ""), encoding="utf-8")
+        return target
+
+    def _record_subtitle(self, rec: SubtitleRecord) -> None:
+        with self._lock:
+            self._subtitles.append(rec)
+            should_log = self.config.record_subtitles
+            log_path = self._subtitle_log_path
+
+        if should_log and log_path is not None:
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                entry = {
+                    "utterance_id": rec.utterance_id,
+                    "direction": rec.direction.value,
+                    "speaker": rec.speaker,
+                    "source_text": rec.source_text,
+                    "translated_text": rec.translated_text,
+                    "back_translation": rec.back_translation,
+                    "timestamp": rec.timestamp,
+                    "duration_ms": rec.duration_ms,
+                    "e2e_ms": rec.e2e_ms,
+                }
+                with log_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+
+        cb = self.on_subtitle
+        if cb is not None:
+            try:
+                cb(rec)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Pipeline Workers
+    # ------------------------------------------------------------------
+
+    def _begin_job(self) -> None:
+        with self._lock:
+            self._active_jobs += 1
+
+    def _end_job(self) -> None:
+        with self._lock:
+            self._active_jobs = max(0, self._active_jobs - 1)
+            self._idle_cv.notify_all()
+
+    def wait_for_idle(self, timeout_s: float = 15.0) -> bool:
+        """Wait until all queued ASR/MT/TTS/BackTrans jobs and playback finish."""
+        deadline = time.monotonic() + max(0.1, float(timeout_s))
+        with self._lock:
+            while True:
+                queues_empty = (
+                    self._dir_a_queue.empty()
+                    and self._dir_b_queue.empty()
+                    and self._backtrans_queue.empty()
+                    and self._confirm_speak_queue.empty()
+                )
+                pb_idle = self._playback is None or not self._playback.is_playing
+                if self._active_jobs == 0 and queues_empty and pb_idle:
+                    return True
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._idle_cv.wait(timeout=min(0.05, rem))
+
+    def _safe_back_translate(
+        self,
+        remote_text: str,
+        *,
+        src_lang: str | None = None,
+        tgt_lang: str | None = None,
+    ) -> str:
+        if self._translator is None:
+            return ""
+        s_lang = (src_lang or self.remote_lang).strip().lower()
+        t_lang = (tgt_lang or self.local_lang).strip().lower()
+        if s_lang == "my" and t_lang == "zh" and hasattr(self._translator, "back_translate_my_to_zh"):
+            try:
+                return self._translator.back_translate_my_to_zh(
+                    remote_text,
+                    beam_size=self.config.back_translation_beam_size,
+                    glossary=self.glossary,
+                )
+            except TypeError:
+                return self._translator.back_translate_my_to_zh(
+                    remote_text,
+                    beam_size=self.config.back_translation_beam_size,
+                )
+        if hasattr(self._translator, "back_translate"):
+            try:
+                return self._translator.back_translate(
+                    remote_text,
+                    src_lang=s_lang,
+                    tgt_lang=t_lang,
+                    beam_size=self.config.back_translation_beam_size,
+                    glossary=self.glossary,
+                )
+            except TypeError:
+                return self._translator.back_translate(
+                    remote_text,
+                    src_lang=s_lang,
+                    tgt_lang=t_lang,
+                    beam_size=self.config.back_translation_beam_size,
+                )
+        if hasattr(self._translator, "translate"):
+            res = self._translator.translate(
+                remote_text,
+                src_lang=s_lang,
+                tgt_lang=t_lang,
+                glossary=self.glossary,
+                beam_size=self.config.back_translation_beam_size,
+            )
+            return str(getattr(res, "tgt_text", "") or "")
+        return ""
+
+    def _build_local_hotwords(self, lang_code: str) -> str:
+        """Combine configured ASR hotwords with active glossary terms for `lang_code`."""
+        tokens = [tok for tok in (self.config.chinese_asr_hotwords or "").split() if tok] if lang_code == "zh" else []
+        seen = set(tokens)
+        try:
+            direction = make_glossary_direction(lang_code, self.remote_lang)
+            for entry in self.glossary.list_entries(direction, enabled_only=True):
+                term = entry.src_term.strip()
+                if term and term not in seen:
+                    seen.add(term)
+                    tokens.append(term)
+        except Exception:
+            pass
+        return " ".join(tokens[:40])
+
+    def _run_asr(
+        self,
+        engine: Any,
+        pcm_16k: np.ndarray,
+        lang_code: str,
+        *,
+        hotwords: str = "",
+    ) -> tuple[str, str, float]:
+        """Run ASR across ChineseASREngine, Qwen3ASREngine, MyanmarASREngine, or test stubs."""
+        if lang_code == "my":
+            res = engine.transcribe(pcm_16k)
+            merged = (getattr(res, "merged_text", None) or getattr(res, "text", "") or "").strip()
+            raw = (getattr(res, "raw_syllables", None) or merged).strip()
+            latency = float(getattr(res, "latency_ms", 0.0) or 0.0)
+            return raw, merged, latency
+
+        kwargs: dict[str, Any] = {}
+        if lang_code == "zh" and hotwords:
+            kwargs["hotwords"] = hotwords
+        kwargs["language"] = lang_code
+        try:
+            res = engine.transcribe(pcm_16k, **kwargs)
+        except TypeError:
+            try:
+                if lang_code == "zh" and hotwords:
+                    res = engine.transcribe(pcm_16k, hotwords=hotwords)
+                else:
+                    res = engine.transcribe(pcm_16k)
+            except TypeError:
+                res = engine.transcribe(pcm_16k)
+
+        raw_txt = (getattr(res, "text", None) or getattr(res, "merged_text", "") or "").strip()
+        cleaned = get_rule_pack(lang_code).postprocess_asr(raw_txt) if raw_txt else ""
+        latency = float(getattr(res, "latency_ms", 0.0) or 0.0)
+        return cleaned, cleaned, latency
+
+    def _run_translate(
+        self,
+        text: str,
+        src_lang: str,
+        tgt_lang: str,
+    ) -> tuple[str, str, list[str], float, str]:
+        """Run MT via legacy zh<->my methods (0 regression) or generic translate()."""
+        if src_lang == "zh" and tgt_lang == "my" and hasattr(self._translator, "translate_zh_to_my"):
+            mt_res = self._translator.translate_zh_to_my(
+                text,
+                glossary=self.glossary,
+                beam_size=self.config.mt_beam_size,
+            )
+            return (
+                mt_res.tgt_my,
+                mt_res.en_pivot,
+                list(mt_res.glossary_hits),
+                float(mt_res.latency_ms),
+                mt_res.src_zh,
+            )
+        if src_lang == "my" and tgt_lang == "zh" and hasattr(self._translator, "translate_my_to_zh"):
+            mt_res = self._translator.translate_my_to_zh(
+                text,
+                glossary=self.glossary,
+                beam_size=self.config.mt_beam_size,
+            )
+            return (
+                mt_res.tgt_zh,
+                "",
+                list(mt_res.glossary_hits),
+                float(mt_res.latency_ms),
+                mt_res.src_my_merged,
+            )
+        mt_res = self._translator.translate(
+            text,
+            src_lang=src_lang,
+            tgt_lang=tgt_lang,
+            glossary=self.glossary,
+            beam_size=self.config.mt_beam_size,
+        )
+        return (
+            mt_res.tgt_text,
+            getattr(mt_res, "en_pivot", ""),
+            list(getattr(mt_res, "glossary_hits", [])),
+            float(getattr(mt_res, "latency_ms", 0.0)),
+            getattr(mt_res, "src_text", text),
+        )
+
+    def _dir_a_worker(self) -> None:
+        while self._running:
+            try:
+                task = self._dir_a_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if task is None:
+                break
+            try:
+                self._process_dir_a_task(task)
+            except Exception as exc:
+                self._emit_error(f"Direction A error: {exc}", exc)
+            finally:
+                self._end_job()
+
+    def _process_dir_a_task(self, task: _DirATask) -> None:
+        if task.epoch != self.barge_in_epoch or not self._running:
+            self._emit_diagnostic("stale_discarded", f"Discarded stale Dir A segment {task.utterance_id} before ASR.")
+            return
+        if self._chinese_asr is None or self._translator is None:
+            return
+
+        src_lang = self.local_lang
+        tgt_lang = self.remote_lang
+        local_hotwords = self._build_local_hotwords(src_lang)
+        raw_for_mt, src_display, asr_ms = self._run_asr(
+            self._chinese_asr,
+            task.segment.pcm_16k,
+            src_lang,
+            hotwords=local_hotwords,
+        )
+        if not src_display:
+            return
+
+        if task.epoch != self.barge_in_epoch or not self._running:
+            self._emit_diagnostic("stale_discarded", f"Discarded stale Dir A utterance {task.utterance_id} before MT.")
+            return
+
+        tgt_text, en_pivot, glossary_hits, mt_ms, _src_proc = self._run_translate(raw_for_mt, src_lang, tgt_lang)
+        if not tgt_text:
+            return
+
+        tts_in = get_rule_pack(tgt_lang).prepare_for_tts(tgt_text)
+
+        if self.config.confirm_before_speak:
+            back_local = self._safe_back_translate(tgt_text, src_lang=tgt_lang, tgt_lang=src_lang)
+            pending = PendingConfirmation(
+                utterance_id=task.utterance_id,
+                epoch=task.epoch,
+                zh_source=src_display,
+                en_pivot=en_pivot,
+                my_translated=tgt_text,
+                tts_input_text=tts_in,
+                back_translation=back_local,
+                glossary_hits=list(glossary_hits),
+                vad_ms=task.vad_ms,
+                asr_ms=asr_ms,
+                mt_ms=mt_ms,
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+            )
+            with self._lock:
+                self._pending[task.utterance_id] = pending
+            cb_pend = self.on_pending_confirmation
+            if cb_pend is not None:
+                try:
+                    cb_pend(pending)
+                except Exception:
+                    pass
+            return
+
+        tts_ms = 0.0
+        # Check epoch & mute BEFORE TTS synthesis
+        if not self.config.tts_muted and task.epoch == self.barge_in_epoch and self._tts is not None:
+            tts_res = self._tts.synthesize(tgt_text, steps=self.config.effective_tts_steps())
+            tts_ms = tts_res.latency_ms
+            if tts_res.tts_input_text:
+                tts_in = tts_res.tts_input_text
+
+            # Re-check epoch & mute IMMEDIATELY BEFORE PlaybackController.enqueue()
+            if task.epoch != self.barge_in_epoch or self.config.tts_muted or not self._running:
+                self._emit_diagnostic(
+                    "stale_discarded",
+                    f"Discarded stale TTS audio for {task.utterance_id} before playback enqueue.",
+                )
+            elif tts_res.pcm_24k.size > 0:
+                if self._playback is not None:
+                    self._playback.enqueue(tts_res.pcm_24k, tts_in, epoch=task.epoch)
+                else:
+                    # Headless/injection mode without physical PlaybackController still anchors EchoGuard
+                    self.echo_guard.record_outbound(tts_in, tts_res.duration_s, started_at=time.monotonic())
+
+        with self._lock:
+            self._put_job_locked(
+                self._backtrans_queue,
+                _BackTransTask(
+                    utterance_id=task.utterance_id,
+                    zh_source=src_display,
+                    tgt_text=tgt_text,
+                    en_pivot=en_pivot,
+                    glossary_hits=list(glossary_hits),
+                    mt_ms=mt_ms,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    tts_in=tts_in,
+                    vad_ms=task.vad_ms,
+                    asr_ms=asr_ms,
+                    tts_ms=tts_ms,
+                    audio_dur_ms=task.segment.duration_ms,
+                    start_ts=task.created_ts,
+                ),
+            )
+
+    def _backtrans_worker(self) -> None:
+        while self._running:
+            try:
+                bt = self._backtrans_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if bt is None:
+                break
+            try:
+                back_local = ""
+                if self._translator is not None:
+                    back_local = self._safe_back_translate(
+                        bt.tgt_text,
+                        src_lang=bt.tgt_lang,
+                        tgt_lang=bt.src_lang,
+                    )
+                e2e_ms = round((time.perf_counter() - bt.start_ts) * 1000.0, 2)
+                self._dir_a_e2e_ms = e2e_ms
+
+                rec = SubtitleRecord(
+                    utterance_id=bt.utterance_id,
+                    direction=Direction.DIR_A_ZH_TO_MY,
+                    speaker="You",
+                    source_text=bt.zh_source,
+                    translated_text=bt.tgt_text,
+                    back_translation=back_local,
+                    timestamp=time.time(),
+                    duration_ms=bt.audio_dur_ms,
+                    e2e_ms=e2e_ms,
+                    src_lang=bt.src_lang,
+                    tgt_lang=bt.tgt_lang,
+                )
+                self._record_subtitle(rec)
+
+                cb_u = self.on_utterance
+                if cb_u is not None:
+                    try:
+                        cb_u(
+                            UtteranceEvent(
+                                utterance_id=bt.utterance_id,
+                                direction=Direction.DIR_A_ZH_TO_MY,
+                                src_text=bt.zh_source,
+                                tgt_text=bt.tgt_text,
+                                back_translation=back_local,
+                                en_pivot=bt.en_pivot,
+                                tts_input_text=bt.tts_in,
+                                glossary_hits=list(bt.glossary_hits),
+                                vad_ms=bt.vad_ms,
+                                asr_ms=bt.asr_ms,
+                                mt_ms=bt.mt_ms,
+                                tts_ms=bt.tts_ms,
+                                e2e_ms=e2e_ms,
+                                status="completed",
+                                src_lang=bt.src_lang,
+                                tgt_lang=bt.tgt_lang,
+                            )
+                        )
+                    except Exception:
+                        pass
+            except Exception as exc:
+                self._emit_error(f"Back-translation error: {exc}", exc)
+            finally:
+                self._end_job()
+
+    def _confirm_speak_worker(self) -> None:
+        while self._running:
+            try:
+                task = self._confirm_speak_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if task is None:
+                break
+            try:
+                self._execute_approved_speak(task)
+            except Exception as exc:
+                self._emit_error(f"Confirmed playback error: {exc}", exc)
+            finally:
+                self._end_job()
+
+    def _execute_approved_speak(self, task: _ApprovedSpeakTask) -> None:
+        p = task.pending
+        tts_in = p.tts_input_text
+        tts_ms = 0.0
+        t0 = time.perf_counter()
+
+        if not self.config.tts_muted and task.epoch == self.barge_in_epoch and self._tts is not None:
+            tts_res = self._tts.synthesize(p.my_translated, steps=self.config.effective_tts_steps())
+            tts_ms = tts_res.latency_ms
+            if tts_res.tts_input_text:
+                tts_in = tts_res.tts_input_text
+
+            if task.epoch == self.barge_in_epoch and not self.config.tts_muted and tts_res.pcm_24k.size > 0:
+                if self._playback is not None:
+                    self._playback.enqueue(tts_res.pcm_24k, tts_in, epoch=task.epoch)
+                else:
+                    self.echo_guard.record_outbound(tts_in, tts_res.duration_s, started_at=time.monotonic())
+
+        e2e_ms = round((time.perf_counter() - t0) * 1000.0 + p.vad_ms + p.asr_ms + p.mt_ms, 2)
+        self._dir_a_e2e_ms = e2e_ms
+        rec = SubtitleRecord(
+            utterance_id=p.utterance_id,
+            direction=Direction.DIR_A_ZH_TO_MY,
+            speaker="You",
+            source_text=p.zh_source,
+            translated_text=p.my_translated,
+            back_translation=p.back_translation,
+            timestamp=time.time(),
+            e2e_ms=e2e_ms,
+            src_lang=p.src_lang or self.local_lang,
+            tgt_lang=p.tgt_lang or self.remote_lang,
+        )
+        self._record_subtitle(rec)
+        cb_u = self.on_utterance
+        if cb_u is not None:
+            try:
+                cb_u(
+                    UtteranceEvent(
+                        utterance_id=p.utterance_id,
+                        direction=Direction.DIR_A_ZH_TO_MY,
+                        src_text=p.zh_source,
+                        tgt_text=p.my_translated,
+                        back_translation=p.back_translation,
+                        en_pivot=p.en_pivot,
+                        tts_input_text=tts_in,
+                        glossary_hits=list(p.glossary_hits),
+                        vad_ms=p.vad_ms,
+                        asr_ms=p.asr_ms,
+                        mt_ms=p.mt_ms,
+                        tts_ms=tts_ms,
+                        e2e_ms=e2e_ms,
+                        status="approved",
+                        src_lang=p.src_lang or self.local_lang,
+                        tgt_lang=p.tgt_lang or self.remote_lang,
+                    )
+                )
+            except Exception:
+                pass
+
+    def _dir_b_worker(self) -> None:
+        while self._running:
+            try:
+                task = self._dir_b_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if task is None:
+                break
+            try:
+                self._process_dir_b_task(task)
+            except Exception as exc:
+                self._emit_error(f"Direction B error: {exc}", exc)
+            finally:
+                self._end_job()
+
+    def _process_dir_b_task(self, task: _DirBTask) -> None:
+        if not self._running or self._myanmar_asr is None or self._translator is None:
+            return
+
+        src_lang = self.remote_lang
+        tgt_lang = self.local_lang
+        raw_for_mt, src_display, asr_ms = self._run_asr(self._myanmar_asr, task.segment.pcm_16k, src_lang)
+        if not src_display:
+            return
+
+        is_echo, score, matched = self.echo_guard.is_echo(src_display)
+        if is_echo:
+            self._echo_dropped_count += 1
+            self._emit_diagnostic(
+                "echo_dropped",
+                f"EchoGuard dropped Dir B echo (score={score:.1f}, matched='{matched}'): '{src_display}'",
+            )
+            cb_u = self.on_utterance
+            if cb_u is not None:
+                try:
+                    cb_u(
+                        UtteranceEvent(
+                            utterance_id=task.utterance_id,
+                            direction=Direction.DIR_B_MY_TO_ZH,
+                            src_text=src_display,
+                            tgt_text="",
+                            vad_ms=task.vad_ms,
+                            asr_ms=asr_ms,
+                            is_echo_dropped=True,
+                            status="echo_dropped",
+                            src_lang=src_lang,
+                            tgt_lang=tgt_lang,
+                        )
+                    )
+                except Exception:
+                    pass
+            return
+
+        tgt_text, _en_pivot, glossary_hits, mt_ms, src_final = self._run_translate(raw_for_mt, src_lang, tgt_lang)
+        if not any(ch.isalnum() for ch in tgt_text):
+            return
+        e2e_ms = round((time.perf_counter() - task.created_ts) * 1000.0, 2)
+        self._dir_b_e2e_ms = e2e_ms
+
+        rec = SubtitleRecord(
+            utterance_id=task.utterance_id,
+            direction=Direction.DIR_B_MY_TO_ZH,
+            speaker="Caller",
+            source_text=src_final or src_display,
+            translated_text=tgt_text,
+            timestamp=time.time(),
+            duration_ms=task.segment.duration_ms,
+            e2e_ms=e2e_ms,
+            src_lang=src_lang,
+            tgt_lang=tgt_lang,
+        )
+        self._record_subtitle(rec)
+
+        cb_u = self.on_utterance
+        if cb_u is not None:
+            try:
+                cb_u(
+                    UtteranceEvent(
+                        utterance_id=task.utterance_id,
+                        direction=Direction.DIR_B_MY_TO_ZH,
+                        src_text=src_final or src_display,
+                        tgt_text=tgt_text,
+                        glossary_hits=list(glossary_hits),
+                        vad_ms=task.vad_ms,
+                        asr_ms=asr_ms,
+                        mt_ms=mt_ms,
+                        e2e_ms=e2e_ms,
+                        status="completed",
+                        src_lang=src_lang,
+                        tgt_lang=tgt_lang,
+                    )
+                )
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Telemetry
+    # ------------------------------------------------------------------
+
+    def get_telemetry_snapshot(self, *, refresh_vram: bool = False) -> TelemetrySnapshot:
+        now = time.monotonic()
+        if refresh_vram or (now - self._last_vram_ts) >= 2.0:
+            self._last_vram = query_gpu_vram_mib()
+            self._last_vram_ts = now
+        total_mib, used_mib, proc_mib = self._last_vram
+
+        with self._lock:
+            pending_cnt = len(self._pending)
+        queued = self._playback.queued_count if self._playback is not None else 0
+        return TelemetrySnapshot(
+            state=self._state,
+            tier=self.config.model_tier,
+            gpu_total_mib=total_mib,
+            gpu_used_mib=used_mib,
+            gpu_process_mib=proc_mib,
+            dir_a_e2e_ms=self._dir_a_e2e_ms,
+            dir_b_e2e_ms=self._dir_b_e2e_ms,
+            mic_rms=self._mic_rms,
+            loopback_rms=self._loopback_rms,
+            mic_in_speech=bool(self._vad_a.in_speech) if self._vad_a is not None else False,
+            loopback_in_speech=bool(self._vad_b.in_speech) if self._vad_b is not None else False,
+            playback_queued=queued,
+            pending_confirmations=pending_cnt,
+            echo_dropped_count=self._echo_dropped_count,
+            message=self._state_message,
+            timestamp=time.time(),
+        )
+
+    def _telemetry_loop(self) -> None:
+        while not self._telemetry_stop.wait(timeout=0.25):
+            if not self._running:
+                break
+            cb = self.on_telemetry
+            if cb is not None:
+                try:
+                    cb(self.get_telemetry_snapshot())
+                except Exception:
+                    pass
