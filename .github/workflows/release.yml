@@ -143,23 +143,23 @@ jobs:
           $sums = Join-Path $relDir "SHA256SUMS.txt"
           $portableMB = [math]::Round((Get-Item $portableZip).Length / 1MB, 1)
 
-          $notes = @"
-## 通话翻译（CallTranslator）$tag — 纯 ONNX 轻外壳自动构建版
-
-### 本版亮点
-- **彻底告别 2.8 GB PyTorch**：便携壳体积从 v0.2.0 的 ~2.43 GB 暴降 **93%** 至 **约 $portableMB MB**，直接由 GitHub Releases 高速下载，无需任何外站中转！
-- **全显卡 DirectML + Vulkan 硬件加速**：NVIDIA / AMD / Intel 显卡均支持本地 GPU 推理（ONNX Runtime DirectML + llama.cpp Vulkan `${{ steps.llama.outputs.tag }}`），内置纯 ONNX 版的缅甸语 ASR、F5-Myanmar-TTS v2 及泰/韩/缅 MMS-TTS。
-- **启动秒开优化**：次级弹窗延迟加载 + 合规自检后台异步执行，实测冷启动 ~1 秒内开窗。
-- **绝对绿色便携 + 按需模型下载 + 增量热更新**：解压即用，不写 `%APPDATA%` 或 `~/.cache`，首次打开在「📦 模型中心」仅下载你所选语言对所需的最小模型集。
-
-### 下载说明
-1. **首次使用**：下载下方的 **`CallTranslator-v$ver-portable-nomodel.zip`**，解压后双击 `Launch_CallTranslator.bat` 即可。
-2. **已有旧版用户**：直接打开旧版软件，点击右上角 **「🔄 检查更新」** 即可自动完成热更新（校验 SHA-256，保留全部 `data/` 配置与 `models/` 模型）。
-3. **定制 ONNX 模型仓库**：[dagiaelgag/CallTranslator-Models](https://huggingface.co/dagiaelgag/CallTranslator-Models)
-"@
-
+          $llamaTag = "${{ steps.llama.outputs.tag }}"
+          $notesLines = @(
+            "## 通话翻译（CallTranslator）$tag — 纯 ONNX 轻外壳自动构建版",
+            "",
+            "### 本版亮点",
+            "- **彻底告别 2.8 GB PyTorch**：便携壳体积从 v0.2.0 的 ~2.43 GB 暴降 **93%** 至 **约 $portableMB MB**，直接由 GitHub Releases 高速下载，无需任何外站中转！",
+            "- **全显卡 DirectML + Vulkan 硬件加速**：NVIDIA / AMD / Intel 显卡均支持本地 GPU 推理（ONNX Runtime DirectML + llama.cpp Vulkan ``$llamaTag``），内置纯 ONNX 版的缅甸语 ASR、F5-Myanmar-TTS v2 及泰/韩/缅 MMS-TTS。",
+            "- **启动秒开优化**：次级弹窗延迟加载 + 合规自检后台异步执行，实测冷启动 ~1 秒内开窗。",
+            "- **绝对绿色便携 + 按需模型下载 + 增量热更新**：解压即用，不写 ``%APPDATA%`` 或 ``~/.cache``，首次打开在「📦 模型中心」仅下载你所选语言对所需的最小模型集。",
+            "",
+            "### 下载说明",
+            "1. **首次使用**：下载下方的 **``CallTranslator-v$ver-portable-nomodel.zip``**，解压后双击 ``Launch_CallTranslator.bat`` 即可。",
+            "2. **已有旧版用户**：直接打开旧版软件，点击右上角 **「🔄 检查更新」** 即可自动完成热更新（校验 SHA-256，保留全部 ``data/`` 配置与 ``models/`` 模型）。",
+            "3. **定制 ONNX 模型仓库**：[dagiaelgag/CallTranslator-Models](https://huggingface.co/dagiaelgag/CallTranslator-Models)"
+          )
           $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.md"
-          $notes | Set-Content -Path $notesFile -Encoding utf8
+          ($notesLines -join "`n") | Set-Content -Path $notesFile -Encoding utf8
 
           $exists = $true
           try {
