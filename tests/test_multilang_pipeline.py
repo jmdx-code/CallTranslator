@@ -106,9 +106,9 @@ def test_compute_required_models_for_all_tier1_pairs() -> None:
         "ru": ("piper_ru_ru_onnx",),
         "ja": ("kokoro_82m_onnx",),
         "zh": ("kokoro_82m_onnx",),
-        "th": ("mms_tts_tha",),
-        "ko": ("mms_tts_kor",),
-        "my": ("f5_myanmar_tts", "vocos_mel_24khz"),
+        "th": ("mms_tts_tha_onnx",),
+        "ko": ("mms_tts_kor_onnx",),
+        "my": ("f5_myanmar_onnx",),
     }
     for rem_code, tts_keys in expected_tts.items():
         if rem_code == "zh":
@@ -402,53 +402,59 @@ def test_hangul_uroman_and_japanese_kanji_to_kokoro_ipa_and_vits_no_phonemize(mo
     assert "kakɯɲiɴ" in ipa
     assert "Chinese" not in ipa
 
-    # 3. MmsVitsTtsEngine passes phonemize=False / forces tokenizer.phonemize=False when tokenizer_config.json missing
-    seen_kwargs: dict = {}
+    # 3. Legacy MmsVitsTtsEngine (only verified when optional torch+transformers are installed)
+    try:
+        import torch as _torch_mod
+        import transformers
+    except ImportError:
+        _torch_mod = None
+        transformers = None
 
-    class _FakeTok:
-        phonemize = True
+    if _torch_mod is not None and transformers is not None:
+        seen_kwargs: dict = {}
 
-        def get_vocab(self):
-            return {" ": 0, "a": 1, "n": 2, "y": 3, "e": 4, "o": 5, "g": 6, "h": 7, "s": 8}
+        class _FakeTok:
+            phonemize = True
 
-        def __call__(self, text, return_tensors="pt"):
-            assert self.phonemize is False
-            return {"input_ids": mtts.torch.tensor([[1, 2, 3]])}
+            def get_vocab(self):
+                return {" ": 0, "a": 1, "n": 2, "y": 3, "e": 4, "o": 5, "g": 6, "h": 7, "s": 8}
 
-    class _FakeVits:
-        config = SimpleNamespace(sampling_rate=16000)
+            def __call__(self, text, return_tensors="pt"):
+                assert self.phonemize is False
+                return {"input_ids": _torch_mod.tensor([[1, 2, 3]])}
 
-        def to(self, _dev):
-            return self
+        class _FakeVits:
+            config = SimpleNamespace(sampling_rate=16000)
 
-        def eval(self):
-            return self
+            def to(self, _dev):
+                return self
 
-        def __call__(self, **_inp):
-            t_arr = np.arange(1600, dtype=np.float32) / 16000.0
-            wave = 0.2 * np.sin(2.0 * np.pi * 440.0 * t_arr)
-            return SimpleNamespace(waveform=mtts.torch.from_numpy(wave[None, :]))
+            def eval(self):
+                return self
 
-    import transformers
+            def __call__(self, **_inp):
+                t_arr = np.arange(1600, dtype=np.float32) / 16000.0
+                wave = 0.2 * np.sin(2.0 * np.pi * 440.0 * t_arr)
+                return SimpleNamespace(waveform=_torch_mod.from_numpy(wave[None, :]))
 
-    monkeypatch.setattr(
-        transformers.AutoTokenizer,
-        "from_pretrained",
-        lambda path, **kw: (seen_kwargs.update(kw), _FakeTok())[1],
-    )
-    monkeypatch.setattr(
-        transformers.VitsModel,
-        "from_pretrained",
-        lambda path, **kw: _FakeVits(),
-    )
+        monkeypatch.setattr(
+            transformers.AutoTokenizer,
+            "from_pretrained",
+            lambda path, **kw: (seen_kwargs.update(kw), _FakeTok())[1],
+        )
+        monkeypatch.setattr(
+            transformers.VitsModel,
+            "from_pretrained",
+            lambda path, **kw: _FakeVits(),
+        )
 
-    eng = MmsVitsTtsEngine("ko", model_dir=Path("."))
-    assert seen_kwargs.get("phonemize") is False
-    assert eng.tokenizer.phonemize is False
-    res = eng.synthesize("안녕")
-    assert res.sample_rate == 24000
-    assert res.duration_s > 0.0
-    eng.close()
+        eng = MmsVitsTtsEngine("ko", model_dir=Path("."))
+        assert seen_kwargs.get("phonemize") is False
+        assert eng.tokenizer.phonemize is False
+        res = eng.synthesize("안녕")
+        assert res.sample_rate == 24000
+        assert res.duration_s > 0.0
+        eng.close()
 
     # 4. KokoroOnnxTtsEngine NEVER invokes kokoro.create with is_phonemes=False
     kok_eng = KokoroOnnxTtsEngine.__new__(KokoroOnnxTtsEngine)

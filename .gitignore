@@ -29,6 +29,7 @@ bench/
 *.flac
 *.ogg
 *.onnx
+!assets/silero_vad.onnx
 *.gguf
 *.safetensors
 *.bin

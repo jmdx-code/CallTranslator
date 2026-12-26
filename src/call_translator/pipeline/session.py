@@ -14,14 +14,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-import torch
 
 from ..audio.capture import EndpointLoopbackStream, MicCaptureStream
 from ..audio.devices import (
     DeviceHotplugWatcher,
     DeviceInventory,
+    clear_torch_cache_if_loaded,
     endpoints_conflict,
     enumerate_devices,
+    has_gpu_accelerator,
     query_gpu_vram_mib,
     refresh_devices,
 )
@@ -45,7 +46,7 @@ from ..core.types import (
 )
 from ..engines.chinese_asr import ChineseASREngine, Qwen3ASREngine, can_use_qwen3_asr
 from ..engines.multilingual_tts import MultilingualTTSEngine
-from ..engines.myanmar_asr import MyanmarASREngine
+from ..engines.myanmar_asr_onnx import MyanmarASROnnxEngine, resolve_myanmar_asr_onnx_dir
 from ..engines.translator import AsymmetricTranslator, HyMT2Translator, ZhToMyResult, can_use_hy_mt2
 from ..engines.tts import MyanmarTTSEngine
 from ..languages.registry import get_language_profile, get_rule_pack
@@ -329,13 +330,7 @@ class TranslationSession:
                 pass
             self._tts = None
         gc.collect()
-        if torch.cuda.is_available():
-            try:
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
-            except Exception:
-                pass
+        clear_torch_cache_if_loaded()
 
     def _all_required_cached(self, tier: ModelTier, listen_only: bool) -> bool:
         try:
@@ -399,7 +394,7 @@ class TranslationSession:
             ):
                 return
 
-        use_cuda = (target_tier != ModelTier.CPU_FALLBACK) and torch.cuda.is_available()
+        use_cuda = (target_tier != ModelTier.CPU_FALLBACK) and has_gpu_accelerator()
         device = "cuda" if use_cuda else "cpu"
         whisper_key = "turbo" if target_tier == ModelTier.FLAGSHIP else "small"
         tts_backend = "f5" if target_tier != ModelTier.CPU_FALLBACK else "mms"
@@ -413,7 +408,13 @@ class TranslationSession:
         # 1. Remote ASR (Direction B)
         if self._myanmar_asr is None:
             if rem_prof.asr_backend == "myanmar_conformer_ctc":
-                self._myanmar_asr = MyanmarASREngine(device=device)
+                try:
+                    onnx_dir = resolve_myanmar_asr_onnx_dir(None)
+                    self._myanmar_asr = MyanmarASROnnxEngine(model_dir=onnx_dir, device=device)
+                except FileNotFoundError:
+                    from ..engines.myanmar_asr import MyanmarASREngine
+
+                    self._myanmar_asr = MyanmarASREngine(device=device)
             elif self._chinese_asr is not None and isinstance(self._chinese_asr, Qwen3ASREngine):
                 self._myanmar_asr = self._chinese_asr
             elif can_use_qwen3_asr():
@@ -435,8 +436,8 @@ class TranslationSession:
             elif isinstance(self._myanmar_asr, Qwen3ASREngine) and loc_prof.asr_backend == "qwen3_asr":
                 self._emit_diagnostic("models", "Sharing single Qwen3-ASR-0.6B-Q8_0 instance across both directions.")
                 self._chinese_asr = self._myanmar_asr
-            elif (target_tier == ModelTier.FLAGSHIP or loc_lang != "zh") and can_use_qwen3_asr():
-                self._emit_diagnostic("models", "Using Qwen3-ASR-0.6B-Q8_0 GGUF for Flagship/Multilingual ASR.")
+            elif can_use_qwen3_asr():
+                self._emit_diagnostic("models", "Using Qwen3-ASR-0.6B-Q8_0 GGUF for Local ASR.")
                 self._chinese_asr = Qwen3ASREngine(
                     device=device,
                     initial_prompt=self.config.chinese_asr_initial_prompt,
@@ -509,13 +510,7 @@ class TranslationSession:
         self._loaded_local_lang = None
         self._loaded_remote_lang = None
         gc.collect()
-        if torch.cuda.is_available():
-            try:
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
-            except Exception:
-                pass
+        clear_torch_cache_if_loaded()
 
     def switch_languages(self, local_lang: str, remote_lang: str) -> None:
         """Dynamically switch active (local_lang, remote_lang) pair, VADs, pair glossary, and engines."""

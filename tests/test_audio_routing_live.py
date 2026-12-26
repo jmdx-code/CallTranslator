@@ -13,10 +13,10 @@ import numpy as np
 import pytest
 import soundfile as sf
 import soxr
-import torch
 
 from call_translator.audio.capture import EndpointLoopbackStream
 from call_translator.audio.devices import (
+    clear_torch_cache_if_loaded,
     endpoints_conflict,
     enumerate_devices,
     refresh_devices,
@@ -289,8 +289,7 @@ def test_live_playback_loopback_watchdog_and_barge_in() -> None:
 
 def test_translation_session_e2e_injection_echo_confirm_and_export(tmp_path: Path) -> None:
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    clear_torch_cache_if_loaded()
     vram_baseline = _query_gpu_used_mib()
 
     cfg = AppConfig(model_tier=ModelTier.FLAGSHIP, confirm_before_speak=False, record_subtitles=False)

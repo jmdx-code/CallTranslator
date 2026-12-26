@@ -183,11 +183,14 @@ def install_f5_stubs() -> None:
     pypinyin_mod.Style = type("Style", (), {"TONE3": 0, "NORMAL": 1})
     sys.modules["pypinyin"] = pypinyin_mod
 
-    # 6. Patch torchaudio.load and torchaudio.save to soundfile
-    import numpy as np
-    import soundfile as sf
-    import torch
-    import torchaudio
+    # 6. Patch torchaudio.load and torchaudio.save to soundfile (only when torch/torchaudio are installed)
+    try:
+        import numpy as np
+        import soundfile as sf
+        import torch
+        import torchaudio
+    except ImportError:
+        return
 
     if not getattr(torchaudio.load, "_call_translator_sf_patched", False):
         def _sf_torchaudio_load(

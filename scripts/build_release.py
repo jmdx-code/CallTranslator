@@ -76,7 +76,7 @@ def _copy_tree_clean(src: Path, dst: Path) -> None:
 
 def _zip_directory(root_dir: Path, zip_path: Path, *, arc_prefix: str = "") -> None:
     zip_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as zf:
         # Preserve empty directory entries (e.g. data/, models/, cache/)
         for dirpath, dirnames, filenames in os.walk(root_dir):
             dirnames.sort()
@@ -253,7 +253,7 @@ def build_app_patch_and_manifest(
         resolved_min_base = str(min_base_version).strip().lstrip("vV") if min_base_version else "0.0.0"
         changed_files = sorted(cur_files.items())
 
-    with zipfile.ZipFile(patch_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    with zipfile.ZipFile(patch_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as zf:
         for rel, fpath in changed_files:
             zf.write(fpath, rel)
 

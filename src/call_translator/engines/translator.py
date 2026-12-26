@@ -9,10 +9,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import ctranslate2
-import torch
-from transformers import AutoTokenizer
-
+from ..audio.devices import clear_torch_cache_if_loaded, has_gpu_accelerator
 from ..core.model_paths import resolve_model_path
 from ..core.types import GlossaryDirection, make_glossary_direction
 from ..text.burmese_numbers import merge_burmese_syllables, split_burmese_clauses
@@ -158,8 +155,11 @@ class AsymmetricTranslator:
         model_dir: Path | str | None = None,
         tokenizer_dir: Path | str | None = None,
     ):
+        import ctranslate2
+        from transformers import AutoTokenizer
+
         requested_device = str(device).lower()
-        self.device = "cuda" if (requested_device == "cuda" and torch.cuda.is_available()) else "cpu"
+        self.device = "cuda" if (requested_device == "cuda" and has_gpu_accelerator()) else "cpu"
         self.compute_type = "int8_float16" if self.device == "cuda" else "int8"
 
         self.model_dir = (
@@ -573,8 +573,7 @@ class AsymmetricTranslator:
                 del self.tokenizer
                 self.tokenizer = None
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        clear_torch_cache_if_loaded()
 
     def __enter__(self) -> "AsymmetricTranslator":
         return self
@@ -649,7 +648,7 @@ class HyMT2Translator:
         warmup: bool = True,
     ):
         requested_device = str(device).lower()
-        self.device = "cuda" if (requested_device == "cuda" and torch.cuda.is_available()) else "cpu"
+        self.device = "cuda" if (requested_device == "cuda" and has_gpu_accelerator()) else "cpu"
         self.model_dir = Path(model_dir) if model_dir is not None else resolve_model_path("hy_mt2_1_8b_gguf")
         gguf = self.model_dir / "Hy-MT2-1.8B-Q4_K_M.gguf"
         self._lock = threading.Lock()

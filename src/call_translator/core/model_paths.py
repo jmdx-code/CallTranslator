@@ -204,6 +204,61 @@ _EXTRA_SPEC_LIST: tuple[ModelSpec, ...] = (
         zh_name="中/日自然人声 (Kokoro-82M ONNX 0显存)",
     ),
     ModelSpec(
+        key="f5_myanmar_onnx",
+        repo_id="dagiaelgag/CallTranslator-Models",
+        description="F5-Myanmar-TTS v2 + Vocos (Pure ONNX DirectML/CPU)",
+        required_files=(
+            "f5_text_embed.onnx",
+            "f5_dit_step.onnx",
+            "vocos_decode.onnx",
+            "ref_mel.npy",
+            "vocab.txt",
+            "config.json",
+        ),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value),
+        aliases=("f5_onnx",),
+        size_hint_mb=760,
+        is_custom_repo=True,
+        hf_subpath="tts/f5_myanmar_onnx",
+        zh_name="缅语自然人声 (F5-TTS ONNX 零PyTorch)",
+    ),
+    ModelSpec(
+        key="mms_tts_tha_onnx",
+        repo_id="dagiaelgag/CallTranslator-Models",
+        description="MMS-TTS Thai (Pure ONNX CPU)",
+        required_files=("model.onnx", "vocab.json", "config.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("mms_th_onnx",),
+        size_hint_mb=109,
+        is_custom_repo=True,
+        hf_subpath="tts/mms_tts_tha_onnx",
+        zh_name="泰语发音模型 (MMS ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="mms_tts_kor_onnx",
+        repo_id="dagiaelgag/CallTranslator-Models",
+        description="MMS-TTS Korean (Pure ONNX CPU)",
+        required_files=("model.onnx", "vocab.json", "config.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("mms_ko_onnx",),
+        size_hint_mb=109,
+        is_custom_repo=True,
+        hf_subpath="tts/mms_tts_kor_onnx",
+        zh_name="韩语发音模型 (MMS ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="mms_tts_mya_onnx",
+        repo_id="dagiaelgag/CallTranslator-Models",
+        description="MMS-TTS Myanmar (Pure ONNX CPU Fallback)",
+        required_files=("model.onnx", "vocab.json", "config.json"),
+        required_tiers=(ModelTier.CPU_FALLBACK.value,),
+        aliases=("mms_my_onnx",),
+        size_hint_mb=109,
+        is_custom_repo=True,
+        hf_subpath="tts/mms_tts_mya_onnx",
+        zh_name="缅语极省 CPU 发音 (MMS ONNX 0显存)",
+    ),
+    ModelSpec(
         key="mms_tts_tha",
         repo_id="facebook/mms-tts-tha",
         description="MMS-TTS Thai (CPU VITS)",
@@ -494,15 +549,10 @@ def get_required_models_for_pair(
     adjusted: list[str] = []
     for k in keys:
         if tier_val == ModelTier.CPU_FALLBACK.value:
-            if k == "f5_myanmar_tts":
-                k = "mms_tts_mya"
+            if k in ("f5_myanmar_onnx", "f5_myanmar_tts"):
+                k = "mms_tts_mya_onnx"
             elif k == "vocos_mel_24khz":
                 continue
-            elif k == "qwen3_asr_0_6b_gguf" and loc == "zh" and rem == "my":
-                k = "faster_whisper_small"
-        elif tier_val == ModelTier.LOW_VRAM.value:
-            if k == "qwen3_asr_0_6b_gguf" and loc == "zh" and rem == "my":
-                k = "faster_whisper_small"
         if k not in adjusted:
             adjusted.append(k)
     return tuple(adjusted)

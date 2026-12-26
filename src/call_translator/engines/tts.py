@@ -9,65 +9,24 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
 import soxr
-import torch
 
+from ..audio.devices import clear_torch_cache_if_loaded
 from ..audio.postprocess import apply_soft_limiter, trim_trailing_silence
 from ..core.compliance import install_f5_stubs
 from ..core.model_paths import resolve_model_path
 from ..text.burmese_numbers import expand_burmese_numbers_and_tags, normalize_for_mms_tts
-
-# Must execute BEFORE importing f5_tts so zero Chinese libs or plotting/pydub bloat load
-install_f5_stubs()
-
-from f5_tts.infer.utils_infer import load_model as _f5_load_model  # noqa: E402
-from f5_tts.infer.utils_infer import load_vocoder as _f5_load_vocoder  # noqa: E402
-from f5_tts.model import DiT  # noqa: E402
+from .f5_onnx_tts import F5MyanmarOnnxTtsEngine, can_use_f5_onnx, clean_burmese_text
+from .mms_onnx_tts import MmsOnnxTtsEngine, can_use_mms_onnx
+from .tts_types import TTSResult
 
 DEFAULT_F5_REF_TEXT = "အပြင် မသွားရလို့ စိတ်ညစ်နေပါတယ် မိုးတွေ တအား ရွာနေပါတယ်"
 _F5_DIT_CFG = dict(dim=1024, depth=22, heads=16, ff_mult=2, text_dim=512, conv_layers=4)
 _PRONOUNCEABLE_RE = re.compile(r"[\u1000-\u1021\u1023-\u1027\u1029-\u102a\u1040-\u1049A-Za-z0-9]")
-
-
-@dataclass(slots=True)
-class TTSResult:
-    """Structured Myanmar TTS synthesis output (always 24 kHz mono float32)."""
-
-    pcm_24k: np.ndarray
-    sample_rate: int
-    tts_input_text: str
-    duration_s: float
-    latency_ms: float
-    backend: str
-
-
-def clean_burmese_text(
-    text: str,
-    sec_per_syllable: float = 0.28,
-    tail_buffer: float = 0.45,
-    speed: float = 1.0,
-) -> tuple[str, float]:
-    """Normalize Burmese orthography and estimate F5 target speech duration in seconds."""
-    norm = unicodedata.normalize("NFC", text or "")
-    norm = re.sub(r"\s+([\u1004][\u103a][\u1037]?)", r"\1", norm)
-    norm = re.sub(r"\s+([\u1000-\u1021][\u103a][\u1037\u1038]?)", r"\1", norm)
-    norm = re.sub(r"\s+([\u102b-\u103e])", r"\1", norm)
-    norm = re.sub(r"(\u1031)([\u103b\u103c\u103d\u103e]+)", r"\2\1", norm)
-    norm = re.sub(r"([၊။])(?=[^\s])", r"\1 ", norm)
-    clean = re.sub(r"\s+", " ", norm).strip()
-    if not clean or not _PRONOUNCEABLE_RE.search(clean):
-        return "", 0.0
-
-    initial_consonants = re.findall(r"[\u1000-\u1021](?!\u103a)|[\u1023-\u1027\u1029-\u102a]", clean)
-    if not initial_consonants and not re.search(r"[A-Za-z0-9\u1040-\u1049]", clean):
-        return "", 0.0
-    syllable_count = max(1, len(initial_consonants))
-    eff_speed = max(0.25, float(speed))
-    target_sec = round(((syllable_count * sec_per_syllable) / eff_speed) + tail_buffer, 2)
-    return clean, target_sec
 
 
 def _load_and_prepare_ref_audio(ref_audio_path: Path, target_sr: int = 24000) -> np.ndarray:
@@ -109,6 +68,11 @@ class F5MyanmarTtsEngine:
         ref_text: str = DEFAULT_F5_REF_TEXT,
     ):
         install_f5_stubs()
+        import torch
+        from f5_tts.infer.utils_infer import load_model as _f5_load_model
+        from f5_tts.infer.utils_infer import load_vocoder as _f5_load_vocoder
+        from f5_tts.model import DiT
+
         requested_device = str(device).lower()
         self.device = "cuda" if (requested_device == "cuda" and torch.cuda.is_available()) else "cpu"
         self.default_steps = max(4, int(steps))
@@ -151,8 +115,9 @@ class F5MyanmarTtsEngine:
             )
         del ref_wav_t
 
-    @torch.inference_mode()
     def synthesize(self, my_text: str, steps: int | None = None) -> TTSResult:
+        import torch
+
         t0 = time.perf_counter()
 
         expanded = expand_burmese_numbers_and_tags(my_text)
@@ -175,7 +140,7 @@ class F5MyanmarTtsEngine:
         gen_frames = max(1, int(target_sec * self.SAMPLE_RATE / self.HOP_LENGTH))
         total_frames = self.ref_len + gen_frames
 
-        with self._lock:
+        with self._lock, torch.inference_mode():
             if self._closed or self.model is None or self.vocoder is None or self.ref_cond is None:
                 raise RuntimeError("F5MyanmarTtsEngine is closed.")
             generated, _ = self.model.sample(
@@ -216,8 +181,7 @@ class F5MyanmarTtsEngine:
                 del self.vocoder
                 self.vocoder = None  # type: ignore[assignment]
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        clear_torch_cache_if_loaded()
 
     def __enter__(self) -> "F5MyanmarTtsEngine":
         return self
@@ -245,9 +209,10 @@ class MmsCpuTtsEngine:
         self.valid_chars: set[str] = set(self.tokenizer.get_vocab().keys())
         self.native_sr = int(getattr(self.model.config, "sampling_rate", 16000))
 
-    @torch.inference_mode()
     def synthesize(self, my_text: str, steps: int | None = None) -> TTSResult:
         del steps  # unused for VITS
+        import torch
+
         t0 = time.perf_counter()
 
         cleaned = normalize_for_mms_tts(my_text, self.valid_chars)
@@ -264,7 +229,7 @@ class MmsCpuTtsEngine:
                 backend="mms",
             )
 
-        with self._lock:
+        with self._lock, torch.inference_mode():
             if self._closed or self.model is None or self.tokenizer is None:
                 raise RuntimeError("MmsCpuTtsEngine is closed.")
             inputs = self.tokenizer(cleaned, return_tensors="pt")
@@ -329,17 +294,29 @@ class MyanmarTTSEngine:
         self.backend = chosen
 
         if chosen == "f5":
-            self._impl: F5MyanmarTtsEngine | MmsCpuTtsEngine = F5MyanmarTtsEngine(
-                device=device,
-                steps=steps,
-                cfg_strength=cfg_strength,
-                speed=speed,
-                model_dir=model_dir,
-                vocos_dir=vocos_dir,
-            )
+            if can_use_f5_onnx(model_dir):
+                self._impl: Any = F5MyanmarOnnxTtsEngine(
+                    device=device,
+                    steps=steps,
+                    cfg_strength=cfg_strength,
+                    speed=speed,
+                    model_dir=model_dir,
+                )
+            else:
+                self._impl = F5MyanmarTtsEngine(
+                    device=device,
+                    steps=steps,
+                    cfg_strength=cfg_strength,
+                    speed=speed,
+                    model_dir=model_dir,
+                    vocos_dir=vocos_dir,
+                )
             self.device = self._impl.device
         else:
-            self._impl = MmsCpuTtsEngine(model_dir=model_dir)
+            if can_use_mms_onnx("my", model_dir):
+                self._impl = MmsOnnxTtsEngine(lang_code="my", model_dir=model_dir)
+            else:
+                self._impl = MmsCpuTtsEngine(model_dir=model_dir)
             self.device = "cpu"
 
     def synthesize(self, my_text: str, steps: int | None = None) -> TTSResult:

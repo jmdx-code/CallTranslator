@@ -51,7 +51,18 @@ def test_vad_and_myanmar_onnx_modules_have_no_torch_imports() -> None:
 def test_pure_ort_silero_vad_subprocess_zero_torch() -> None:
     root = get_app_root()
     zh_wavs = sorted((root / "bench" / "data" / "fleurs_zh_dev" / "dev").glob("*.wav"))
-    assert zh_wavs, "Expected sample WAV in bench/data/fleurs_zh_dev/dev"
+
+    if zh_wavs:
+        pcm_snippet = (
+            f"pcm, sr = sf.read({str(zh_wavs[0])!r}, dtype='float32'); "
+            "segs = vad.feed_audio(pcm) + vad.feed_audio(np.zeros(16000, dtype=np.float32)); "
+            "last = vad.flush(); "
+            "segs = segs + ([last] if last is not None else []); "
+            "assert len(segs) >= 1, 'Expected at least 1 VAD speech segment'; "
+            "n_segs = len(segs); "
+        )
+    else:
+        pcm_snippet = "n_segs = 0; "
 
     script = (
         "import sys, numpy as np, soundfile as sf; "
@@ -60,15 +71,11 @@ def test_pure_ort_silero_vad_subprocess_zero_torch() -> None:
         "assert 'silero_vad' not in sys.modules, 'silero_vad imported at module load'; "
         "vad = TwoStageSileroVAD(); "
         "assert vad.feed_audio(np.zeros(16000, dtype=np.float32)) == []; "
-        f"pcm, sr = sf.read({str(zh_wavs[0])!r}, dtype='float32'); "
-        "segs = vad.feed_audio(pcm) + vad.feed_audio(np.zeros(16000, dtype=np.float32)); "
-        "last = vad.flush(); "
-        "segs = segs + ([last] if last is not None else []); "
-        "assert len(segs) >= 1, 'Expected at least 1 VAD speech segment'; "
-        "assert 'torch' not in sys.modules, 'torch was imported during VAD runtime'; "
+        + pcm_snippet
+        + "assert 'torch' not in sys.modules, 'torch was imported during VAD runtime'; "
         "assert 'torchaudio' not in sys.modules, 'torchaudio was imported during VAD runtime'; "
         "assert 'silero_vad' not in sys.modules, 'silero_vad was imported during VAD runtime'; "
-        "print('OK', len(segs))"
+        "print('OK', n_segs)"
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = str(root / "src")
@@ -84,8 +91,9 @@ def test_pure_ort_silero_vad_subprocess_zero_torch() -> None:
 
 
 def test_pure_onnx_silero_vad_matches_official_wrapper() -> None:
-    import torch
-    from silero_vad import load_silero_vad
+    torch = pytest.importorskip("torch")
+    silero_vad = pytest.importorskip("silero_vad")
+    load_silero_vad = silero_vad.load_silero_vad
 
     onnx_path = _find_silero_onnx_path()
     assert onnx_path.is_file()
@@ -119,7 +127,10 @@ def test_pure_onnx_silero_vad_empty_input_raises_value_error() -> None:
 
 
 def test_myanmar_asr_onnx_artifacts_and_edge_cases() -> None:
-    onnx_dir = resolve_myanmar_asr_onnx_dir()
+    try:
+        onnx_dir = resolve_myanmar_asr_onnx_dir()
+    except FileNotFoundError:
+        pytest.skip("Local myanmar_asr_onnx model not cached")
     for fname in ("myanmar_asr_ctc.onnx", "mel_fb.npy", "hann_win.npy", "vocab.json", "cmvn.json", "config.json"):
         assert (onnx_dir / fname).is_file(), f"Missing ONNX artifact: {onnx_dir / fname}"
 
@@ -144,6 +155,7 @@ def test_myanmar_asr_onnx_artifacts_and_edge_cases() -> None:
 
 
 def test_myanmar_asr_onnx_vs_pytorch_parity_on_real_clips() -> None:
+    pytest.importorskip("torch")
     manifest_path = get_app_root() / "bench" / "data" / "burmese_eval_30.json"
     items = json.loads(manifest_path.read_text(encoding="utf-8"))[:6]
 
@@ -194,6 +206,7 @@ def test_myanmar_asr_onnx_vs_pytorch_parity_on_real_clips() -> None:
 
 
 def test_myanmar_asr_onnx_parity_on_test_mp3() -> None:
+    pytest.importorskip("torch")
     mp3_path = get_app_root() / "测试.mp3"
     if not mp3_path.is_file():
         pytest.skip("测试.mp3 not present")
@@ -257,7 +270,8 @@ def test_myanmar_asr_onnx_parity_on_test_mp3() -> None:
 def test_myanmar_asr_onnx_parity_on_test2_mp3_and_persisted_report() -> None:
     root = get_app_root()
     report_path = root / "bench" / "results" / "myanmar_asr_onnx_parity.json"
-    assert report_path.is_file(), f"Missing persisted parity report: {report_path}"
+    if not report_path.is_file():
+        pytest.skip(f"Persisted parity report not present: {report_path}")
     report = json.loads(report_path.read_text(encoding="utf-8"))
     datasets = report.get("datasets", {})
     for key in ("测试.mp3", "测试2.mp3", "burmese_eval_30"):
@@ -269,6 +283,7 @@ def test_myanmar_asr_onnx_parity_on_test2_mp3_and_persisted_report() -> None:
     mp3_path = root / "测试2.mp3"
     if not mp3_path.is_file():
         pytest.skip("测试2.mp3 not present")
+    pytest.importorskip("torch")
 
     # Live VAD-chunked parity check on the first 60s slice of 测试2.mp3
     proc = subprocess.run(
@@ -324,3 +339,73 @@ def test_myanmar_asr_onnx_parity_on_test2_mp3_and_persisted_report() -> None:
 def test_audit_environment_passes_with_onnx_packages() -> None:
     res = audit_environment(check_stubs=False)
     assert res.ok, f"Compliance audit failed: {res}"
+
+
+def test_zero_pytorch_core_modules_have_no_top_level_torch_imports() -> None:
+    """Ensure all v0.3.0 zero-PyTorch runtime modules never import torch/torchaudio/transformers at top level."""
+    root = get_app_root() / "src" / "call_translator"
+    checked = [
+        root / "audio" / "devices.py",
+        root / "audio" / "vad.py",
+        root / "engines" / "tts_types.py",
+        root / "engines" / "myanmar_asr_onnx.py",
+        root / "engines" / "f5_onnx_tts.py",
+        root / "engines" / "mms_onnx_tts.py",
+        root / "engines" / "chinese_asr.py",
+        root / "engines" / "translator.py",
+        root / "engines" / "tts.py",
+        root / "engines" / "multilingual_tts.py",
+        root / "ui" / "main_window.py",
+    ]
+    for py_path in checked:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        top_imports: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top_imports.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top_imports.add(node.module.split(".")[0])
+        for forbidden in ("torch", "torchaudio", "transformers", "f5_tts", "silero_vad"):
+            assert forbidden not in top_imports, f"{py_path.name} has top-level import {forbidden}"
+
+
+def test_pure_onnx_tts_engines_zero_torch_smoke() -> None:
+    """Verify F5MyanmarOnnxTtsEngine and MmsOnnxTtsEngine synthesize audio without importing torch."""
+    from call_translator.audio.devices import clear_torch_cache_if_loaded, has_gpu_accelerator
+    from call_translator.core.model_paths import resolve_model_status
+    from call_translator.engines.f5_onnx_tts import F5MyanmarOnnxTtsEngine
+    from call_translator.engines.mms_onnx_tts import MmsOnnxTtsEngine
+
+    assert isinstance(has_gpu_accelerator(), bool)
+    clear_torch_cache_if_loaded()
+
+    # Check MMS ONNX Thai & Korean when cached locally
+    for lang, key, sample in (
+        ("th", "mms_tts_tha_onnx", "สวัสดีครับ"),
+        ("ko", "mms_tts_kor_onnx", "안녕하세요"),
+    ):
+        st = resolve_model_status(key)
+        if not st.is_ready:
+            continue
+        eng = MmsOnnxTtsEngine(lang_code=lang, model_dir=st.resolved_path)
+        try:
+            res = eng.synthesize(sample)
+            assert res.sample_rate == 24000
+            assert res.duration_s > 0.2
+            assert res.pcm_24k.ndim == 1 and len(res.pcm_24k) > 4000
+            assert float(np.sqrt(np.mean(res.pcm_24k ** 2))) > 1e-4
+        finally:
+            eng.close()
+
+    # Check F5 Myanmar ONNX when cached locally
+    st_f5 = resolve_model_status("f5_myanmar_onnx")
+    if st_f5.is_ready:
+        eng_f5 = F5MyanmarOnnxTtsEngine(model_dir=st_f5.resolved_path, device="cuda", steps=16)
+        try:
+            res_f5 = eng_f5.synthesize("မင်္ဂလာပါ။")
+            assert res_f5.sample_rate == 24000
+            assert res_f5.duration_s > 0.3
+            assert float(np.sqrt(np.mean(res_f5.pcm_24k ** 2))) > 1e-4
+        finally:
+            eng_f5.close()

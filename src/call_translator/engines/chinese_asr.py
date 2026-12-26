@@ -13,9 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-import torch
-from faster_whisper import WhisperModel
 
+from ..audio.devices import clear_torch_cache_if_loaded, has_gpu_accelerator
 from ..core.model_paths import resolve_model_path
 from ..core.types import ModelTier
 from .llama_runtime import ManagedLlamaServer, resolve_llama_server_path
@@ -82,8 +81,10 @@ class ChineseASREngine:
         beam_size: int = 2,
         cpu_threads: int = 4,
     ):
+        from faster_whisper import WhisperModel
+
         requested_device = str(device).lower()
-        self.device = "cuda" if (requested_device == "cuda" and torch.cuda.is_available()) else "cpu"
+        self.device = "cuda" if (requested_device == "cuda" and has_gpu_accelerator()) else "cpu"
         self.compute_type = "int8_float16" if self.device == "cuda" else "int8"
         self.model_key, self.model_dir = _resolve_whisper_model_dir(tier_or_model)
         self.initial_prompt = initial_prompt
@@ -171,8 +172,7 @@ class ChineseASREngine:
                 del self.model
                 self.model = None
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        clear_torch_cache_if_loaded()
 
     def __enter__(self) -> "ChineseASREngine":
         return self
@@ -300,7 +300,7 @@ class Qwen3ASREngine:
     ):
         self.model_dir = Path(model_dir) if model_dir is not None else resolve_model_path("qwen3_asr_0_6b_gguf")
         requested_device = str(device).lower()
-        self.device = "cuda" if (requested_device == "cuda" and torch.cuda.is_available()) else "cpu"
+        self.device = "cuda" if (requested_device == "cuda" and has_gpu_accelerator()) else "cpu"
         self.initial_prompt = initial_prompt
         self.hotwords = (hotwords or "").strip()
         self._lock = threading.Lock()

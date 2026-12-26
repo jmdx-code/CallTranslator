@@ -50,10 +50,6 @@ from ..core.types import (
 from ..languages.registry import LANGUAGE_PROFILES, get_language_profile
 from ..pipeline.session import TranslationSession
 from ..text.glossary import GlossaryStore, get_glossary_path_for_pair
-from .diagnostics_dialog import AudioDiagnosticsDialog
-from .glossary_dialog import GlossaryEditorDialog
-from .model_manager_dialog import ModelManagerDialog
-from .setup_wizard import SetupWizardDialog
 from .subtitle_overlay import SubtitleOverlay
 from .theme import get_app_icon, make_bilingual_font
 
@@ -137,6 +133,7 @@ class SessionSignalBridge(QObject):
     quick_tone_done = Signal(bool, str)
     update_check_done = Signal(bool, object, str)
     update_stage_done = Signal(bool, object, str)
+    compliance_checked = Signal(object)
 
 
 class _PendingConfirmCard(QFrame):
@@ -306,9 +303,9 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._pending_cards: dict[str, _PendingConfirmCard] = {}
         self._utterance_card_meta: dict[str, QLabel] = {}
-        self._diag_dialog: AudioDiagnosticsDialog | None = None
-        self._glossary_dialog: GlossaryEditorDialog | None = None
-        self._model_manager_dialog: ModelManagerDialog | None = None
+        self._diag_dialog: object | None = None
+        self._glossary_dialog: object | None = None
+        self._model_manager_dialog: object | None = None
 
         self._overlay = SubtitleOverlay(
             opacity=self._config.overlay_opacity,
@@ -335,9 +332,16 @@ class MainWindow(QMainWindow):
         self._sync_language_labels()
         self._populate_quick_audio_bar()
         self._apply_session_mode_ui()
-        self._refresh_compliance_badge()
+        # Instant-open optimization: show optimistic local badge immediately, audit in background
+        self.badge_compliance.setText("纯本地 · 离线")
+        self.badge_compliance.setStyleSheet(
+            "background: #064E3B; border: 1px solid #10B981; border-radius: 8px; "
+            "padding: 4px 8px; color: #D1FAE5; font-size: 11px; font-weight: 700;"
+        )
         self._refresh_monitor_conflict_ui()
         self._setup_tray_and_hotkey()
+
+        QTimer.singleShot(40, self._refresh_compliance_badge_async)
 
         self._idle_vram_timer = QTimer(self)
         self._idle_vram_timer.setInterval(2500)
@@ -380,6 +384,7 @@ class MainWindow(QMainWindow):
         self._bridge.quick_tone_done.connect(self._on_quick_tone_done, qconn)
         self._bridge.update_check_done.connect(self._on_update_check_done, qconn)
         self._bridge.update_stage_done.connect(self._on_update_stage_done, qconn)
+        self._bridge.compliance_checked.connect(self._apply_compliance_badge, qconn)
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -964,8 +969,23 @@ class MainWindow(QMainWindow):
         self.chk_record_subtitles.blockSignals(False)
         self._update_privacy_badge(None)
 
+    def _refresh_compliance_badge_async(self) -> None:
+        if self._closing:
+            return
+
+        def _worker() -> None:
+            try:
+                res = audit_environment(check_stubs=True)
+                self._bridge.compliance_checked.emit(res)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="ComplianceAuditWorker", daemon=True).start()
+
     def _refresh_compliance_badge(self) -> None:
-        res = audit_environment(check_stubs=True)
+        self._apply_compliance_badge(audit_environment(check_stubs=True))
+
+    def _apply_compliance_badge(self, res) -> None:
         if res.ok and res.offline_env_ready:
             self.badge_compliance.setText("纯本地 · 离线")
             self.badge_compliance.setToolTip("纯本地离线 · 零联网 · 零云端 API")
@@ -1706,6 +1726,8 @@ class MainWindow(QMainWindow):
         self._refresh_monitor_conflict_ui()
 
     def _open_setup_wizard(self) -> None:
+        from .setup_wizard import SetupWizardDialog
+
         dlg = SetupWizardDialog(
             inventory=self._session.inventory,
             config=self._session.config,
@@ -1721,6 +1743,8 @@ class MainWindow(QMainWindow):
         self._refresh_compliance_badge()
 
     def _open_diagnostics(self) -> None:
+        from .diagnostics_dialog import AudioDiagnosticsDialog
+
         dlg = AudioDiagnosticsDialog(self._session, auto_start_probes=True, parent=self)
         self._diag_dialog = dlg
         dlg.devices_applied.connect(self._on_diag_devices_applied)
@@ -1736,6 +1760,8 @@ class MainWindow(QMainWindow):
         self._refresh_monitor_conflict_ui()
 
     def _open_glossary(self) -> None:
+        from .glossary_dialog import GlossaryEditorDialog
+
         loc_code = self._session.local_lang
         rem_code = self._session.remote_lang
         pair_path = get_glossary_path_for_pair(loc_code, rem_code)
@@ -1763,6 +1789,8 @@ class MainWindow(QMainWindow):
             self._glossary_dialog = None
 
     def _open_model_manager(self) -> None:
+        from .model_manager_dialog import ModelManagerDialog
+
         dlg = ModelManagerDialog(
             config=self._session.config,
             local_lang=self._session.local_lang,

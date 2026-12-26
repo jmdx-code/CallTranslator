@@ -204,6 +204,8 @@ def test_vad_in_speech_and_flush_starvation_recovery() -> None:
 
 def test_vad_real_fleurs_zh_dev_wav_segmentation() -> None:
     zh_dir = get_app_root() / "bench" / "data" / "fleurs_zh_dev" / "dev"
+    if not zh_dir.is_dir():
+        pytest.skip(f"Local FLEURS dataset not present: {zh_dir}")
     wavs = sorted(zh_dir.glob("*.wav"))[:5]
     assert len(wavs) == 5, f"Expected real FLEURS Chinese WAVs in {zh_dir}"
 
@@ -299,6 +301,8 @@ def test_trim_trailing_silence_80ms_speech_plus_minus42db_vocoder_noise_tail() -
 
 def test_trim_trailing_silence_on_real_f5_mya_s16_wavs() -> None:
     wav_dir = get_app_root() / "bench" / "results" / "tts_wavs"
+    if not wav_dir.is_dir():
+        pytest.skip(f"Local F5 benchmark WAVs not present: {wav_dir}")
     wavs = sorted(wav_dir.glob("f5_mya_s16_*.wav"))
     assert len(wavs) == 5, f"Expected 5 real f5_mya_s16_*.wav files in {wav_dir}"
 

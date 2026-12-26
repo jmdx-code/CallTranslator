@@ -14,14 +14,14 @@ from typing import Any
 import numpy as np
 import onnxruntime as ort
 import soxr
-import torch
 
 from ..audio.postprocess import apply_soft_limiter, trim_trailing_silence
 from ..core.model_paths import resolve_model_path
 from ..core.portable import get_cache_dir, get_models_dir, is_strict_portable_mode
 from ..core.types import ModelTier
 from ..text.burmese_numbers import normalize_for_mms_tts
-from .tts import MyanmarTTSEngine, TTSResult
+from .mms_onnx_tts import MmsOnnxTtsEngine, can_use_mms_onnx
+from .tts_types import TTSResult
 
 
 def _prepare_tts_text(lang_code: str, text: str) -> str:
@@ -595,9 +595,10 @@ class MmsVitsTtsEngine:
         )
         return re.sub(r"\s+", " ", filtered).strip()
 
-    @torch.inference_mode()
     def synthesize(self, text: str, steps: int | None = None) -> TTSResult:
         del steps
+        import torch
+
         t0 = time.perf_counter()
         cleaned = self._prepare_text(text)
         if not cleaned:
@@ -613,7 +614,7 @@ class MmsVitsTtsEngine:
                 backend="mms",
             )
 
-        with self._lock:
+        with self._lock, torch.inference_mode():
             if self._closed or self.model is None or self.tokenizer is None:
                 raise RuntimeError("MmsVitsTtsEngine is closed.")
             inputs = self.tokenizer(cleaned, return_tensors="pt")
@@ -666,6 +667,8 @@ def create_tts_engine(
     """Create the optimal TTS engine for `lang_code` with automatic CPU VITS fallback."""
     code = (lang_code or "").strip().lower()
     if code == "my":
+        from .tts import MyanmarTTSEngine
+
         backend = "f5" if tier != ModelTier.CPU_FALLBACK else "mms"
         return MyanmarTTSEngine(
             backend=backend,
@@ -678,10 +681,13 @@ def create_tts_engine(
         try:
             return PiperOnnxTtsEngine(code, speed=speed)
         except Exception:
-            # Guaranteed CPU VITS fallback if Piper ONNX voice/espeak fails or is missing
+            if can_use_mms_onnx(code):
+                return MmsOnnxTtsEngine(code)
             return MmsVitsTtsEngine(code)
     if code in ("ja", "zh"):
         return KokoroOnnxTtsEngine(code, speed=speed)
+    if can_use_mms_onnx(code):
+        return MmsOnnxTtsEngine(code)
     if code in MMS_VITS_LANGUAGE_MODELS:
         return MmsVitsTtsEngine(code)
     raise ValueError(f"No TTS backend configured for language: {lang_code!r}")

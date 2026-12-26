@@ -144,16 +144,16 @@ def test_all_required_models_cached_minimal_pair_and_tier_substitutions(
     assert all_required_models_cached() is False
     assert all_required_models_cached(include_extra=True) is False
 
-    # CPU_FALLBACK substitution for zh<->my uses mms_tts_mya + faster_whisper_small
+    # CPU_FALLBACK substitution for zh<->my uses pure-ONNX mms_tts_mya_onnx (0 VRAM)
     cpu_keys = get_required_models_for_pair("zh", "my", listen_only=False, tier=ModelTier.CPU_FALLBACK)
-    assert "mms_tts_mya" in cpu_keys
-    assert "faster_whisper_small" in cpu_keys
+    assert "mms_tts_mya_onnx" in cpu_keys
+    assert "qwen3_asr_0_6b_gguf" in cpu_keys
+    assert "f5_myanmar_onnx" not in cpu_keys
     assert "f5_myanmar_tts" not in cpu_keys
     assert "vocos_mel_24khz" not in cpu_keys
 
-    _create_dummy_model_files(models_dir / "freococo_myanmar_asr", "freococo_myanmar_asr")
-    _create_dummy_model_files(models_dir / "faster_whisper_small", "faster_whisper_small")
-    _create_dummy_model_files(models_dir / "mms_tts_mya", "mms_tts_mya")
+    _create_dummy_model_files(models_dir / "myanmar_asr_onnx", "myanmar_asr_onnx")
+    _create_dummy_model_files(models_dir / "mms_tts_mya_onnx", "mms_tts_mya_onnx")
     assert all_required_models_cached(
         tier=ModelTier.CPU_FALLBACK,
         local_lang="zh",

@@ -2,14 +2,33 @@
     [string]$Version = "",
     [string]$BaseAppDir = "",
     [string]$UpdateRepo = "jmdx-code/CallTranslator",
+    [string]$VenvDir = "",
+    [string]$LlamaDir = "",
+    [switch]$Clean,
     [switch]$SkipPortableZip
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$PyInstallerExe = Join-Path $RepoRoot ".venv\Scripts\pyinstaller.exe"
-$PythonExe = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+if ($VenvDir) {
+    $ResolvedVenv = $VenvDir
+} elseif (Test-Path (Join-Path $RepoRoot ".venv_light\Scripts\pyinstaller.exe")) {
+    $ResolvedVenv = Join-Path $RepoRoot ".venv_light"
+} else {
+    $ResolvedVenv = Join-Path $RepoRoot ".venv"
+}
+$PyInstallerExe = Join-Path $ResolvedVenv "Scripts\pyinstaller.exe"
+$PythonExe = Join-Path $ResolvedVenv "Scripts\python.exe"
+if (-not (Test-Path $PyInstallerExe)) {
+    # Fallback to PATH (e.g. GitHub Actions system python)
+    $piCmd = Get-Command pyinstaller -ErrorAction SilentlyContinue
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($piCmd -and $pyCmd) {
+        $PyInstallerExe = $piCmd.Source
+        $PythonExe = $pyCmd.Source
+    }
+}
 $SpecPath = Join-Path $RepoRoot "packaging\call_translator.spec"
 $DistDir = Join-Path $RepoRoot "dist\CallTranslator"
 $DistExe = Join-Path $DistDir "CallTranslator.exe"
@@ -18,11 +37,12 @@ $ReleaseDir = Join-Path $RepoRoot "dist\release"
 $BuildReleasePy = Join-Path $RepoRoot "scripts\build_release.py"
 
 if (-not (Test-Path $PyInstallerExe)) {
-    throw "PyInstaller not found at: $PyInstallerExe. Please install pyinstaller in .venv first."
+    throw "PyInstaller not found at: $PyInstallerExe. Please install pyinstaller first."
 }
 if (-not (Test-Path $PythonExe)) {
     throw "Python not found at: $PythonExe."
 }
+Write-Host "Using build Python: $PythonExe" -ForegroundColor DarkCyan
 
 $BenchModelsDir = Join-Path $RepoRoot "bench\models"
 $BenchModelsExisted = Test-Path $BenchModelsDir
@@ -32,8 +52,11 @@ $BenchModelsBeforeCount = if ($BenchModelsExisted) {
 
 Push-Location $RepoRoot
 try {
-    Write-Host "[1/6] Running PyInstaller (--onedir)..." -ForegroundColor Cyan
-    & $PyInstallerExe --noconfirm --clean $SpecPath
+    Write-Host "[1/6] Running PyInstaller (--onedir, Light Zero-PyTorch Shell)..." -ForegroundColor Cyan
+    $PiArgs = @("--noconfirm")
+    if ($Clean) { $PiArgs += "--clean" }
+    $PiArgs += $SpecPath
+    & $PyInstallerExe @PiArgs
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller failed with exit code $LASTEXITCODE"
     }
@@ -50,20 +73,21 @@ try {
 
     # Explicitly place silero_vad.onnx into app/assets/silero_vad.onnx
     $SileroCandidates = @(
+        (Join-Path $RepoRoot "assets\silero_vad.onnx"),
         (Join-Path $RepoRoot ".venv\Lib\site-packages\silero_vad\data\silero_vad.onnx"),
         (Join-Path $InternalDir "assets\silero_vad.onnx"),
         (Join-Path $InternalDir "silero_vad\data\silero_vad.onnx")
     )
     $SileroSrc = $SileroCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $SileroSrc) {
-        throw "Required silero_vad.onnx missing in .venv and _internal!"
+        throw "Required silero_vad.onnx missing in assets/ and _internal!"
     }
     $DstAssetsDir = Join-Path $DistDir "assets"
     New-Item -ItemType Directory -Path $DstAssetsDir -Force | Out-Null
     Copy-Item -Path $SileroSrc -Destination (Join-Path $DstAssetsDir "silero_vad.onnx") -Force
 
     # Bundle minimal llama-server.exe + Vulkan/GGML runtime DLLs only (skip unused CLI tools)
-    $SrcLlamaDir = Join-Path $RepoRoot "bench\tools\llama_vulkan"
+    $SrcLlamaDir = if ($LlamaDir) { $LlamaDir } else { Join-Path $RepoRoot "bench\tools\llama_vulkan" }
     if (-not (Test-Path (Join-Path $SrcLlamaDir "llama-server.exe"))) {
         throw "Required llama-server.exe missing in: $SrcLlamaDir"
     }

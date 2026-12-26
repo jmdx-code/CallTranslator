@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 import sounddevice as sd
-import torch
 
 from ..core.types import AudioDeviceInfo
 
@@ -470,15 +469,52 @@ def query_gpu_vram_mib() -> tuple[int, int, int]:
     except Exception:
         pass
 
-    if torch.cuda.is_available():
+    if "torch" in sys.modules:
         try:
-            if total_mib < 0 or used_mib < 0:
-                free_b, total_b = torch.cuda.mem_get_info()
-                total_mib = int(total_b // (1024 * 1024))
-                used_mib = int((total_b - free_b) // (1024 * 1024))
-            if proc_mib < 0:
-                proc_mib = int(torch.cuda.memory_reserved() // (1024 * 1024))
+            torch = sys.modules["torch"]
+            if torch.cuda.is_available():
+                if total_mib < 0 or used_mib < 0:
+                    free_b, total_b = torch.cuda.mem_get_info()
+                    total_mib = int(total_b // (1024 * 1024))
+                    used_mib = int((total_b - free_b) // (1024 * 1024))
+                if proc_mib < 0:
+                    proc_mib = int(torch.cuda.memory_reserved() // (1024 * 1024))
         except Exception:
             pass
 
     return total_mib, used_mib, proc_mib
+
+
+def has_gpu_accelerator() -> bool:
+    """Detect GPU acceleration (DirectML / CUDA / nvidia-smi) without importing torch."""
+    try:
+        import onnxruntime as ort
+
+        avail = ort.get_available_providers()
+        if "DmlExecutionProvider" in avail or "CUDAExecutionProvider" in avail:
+            return True
+    except Exception:
+        pass
+    total_mib, _, _ = query_gpu_vram_mib()
+    if total_mib > 0:
+        return True
+    if "torch" in sys.modules:
+        try:
+            return bool(sys.modules["torch"].cuda.is_available())
+        except Exception:
+            pass
+    return False
+
+
+def clear_torch_cache_if_loaded() -> None:
+    """Reclaim CUDA cache only if PyTorch is actually loaded in this process."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    try:
+        if torch_mod.cuda.is_available():
+            torch_mod.cuda.synchronize()
+            torch_mod.cuda.empty_cache()
+            torch_mod.cuda.ipc_collect()
+    except Exception:
+        pass

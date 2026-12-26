@@ -9,8 +9,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 import soundfile as sf
-import torch
-import torchaudio
 
 from call_translator.core.compliance import (
     REQUIRED_STUB_MODULES,
@@ -75,7 +73,13 @@ def test_install_f5_stubs_and_torchaudio_soundfile_patch(tmp_path: Path) -> None
     assert pypinyin.lazy_pinyin("ab", style=pypinyin.Style.TONE3) == ["a", "b"]
     assert plt.subplots() == (None, None)
 
-    # Verify torchaudio.load / torchaudio.save round-trip via soundfile without torchcodec
+    # Verify torchaudio.load / torchaudio.save round-trip via soundfile when PyTorch is installed
+    try:
+        import torch
+        import torchaudio
+    except ImportError:
+        return
+
     wav_path = tmp_path / "roundtrip.wav"
     sr = 24000
     t = np.linspace(0.0, 0.1, int(sr * 0.1), endpoint=False, dtype=np.float32)
@@ -144,6 +148,8 @@ def test_configure_offline_env_roundtrip(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_resolve_all_10_models_locally_without_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not (get_app_root() / "bench" / "models").is_dir():
+        pytest.skip("Local bench/models cache not present on CI runner")
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
 
@@ -188,6 +194,10 @@ def test_extra_and_all_model_specs_cover_all_registry_languages() -> None:
 
     expected_extra = {
         "myanmar_asr_onnx",
+        "f5_myanmar_onnx",
+        "mms_tts_tha_onnx",
+        "mms_tts_kor_onnx",
+        "mms_tts_mya_onnx",
         "piper_en_us_onnx",
         "piper_vi_vn_onnx",
         "piper_id_id_onnx",
@@ -391,14 +401,14 @@ def test_isolated_language_registry_and_minimal_model_plan() -> None:
 
     # Minimal model calculation: listen_only never downloads local ASR or TTS
     plan_lo = compute_required_models("zh", "my", listen_only=True)
-    assert plan_lo.required_model_keys == ("freococo_myanmar_asr", "hy_mt2_1_8b_gguf")
+    assert plan_lo.required_model_keys == ("myanmar_asr_onnx", "hy_mt2_1_8b_gguf")
 
     plan_en = compute_required_models("zh", "en", listen_only=False)
     assert "qwen3_asr_0_6b_gguf" in plan_en.required_model_keys
     assert "hy_mt2_1_8b_gguf" in plan_en.required_model_keys
     assert "piper_en_us_onnx" in plan_en.required_model_keys
-    assert "freococo_myanmar_asr" not in plan_en.required_model_keys
-    assert "f5_myanmar_tts" not in plan_en.required_model_keys
+    assert "myanmar_asr_onnx" not in plan_en.required_model_keys
+    assert "f5_myanmar_onnx" not in plan_en.required_model_keys
 
 
 def test_hymt2_helpers_and_llama_server_resolution() -> None:
@@ -410,9 +420,10 @@ def test_hymt2_helpers_and_llama_server_resolution() -> None:
         can_use_hy_mt2,
     )
 
-    assert resolve_llama_server_path() is not None
-    assert can_use_qwen3_asr() is True
-    assert can_use_hy_mt2() is True
+    if (get_app_root() / "bench" / "models").is_dir():
+        assert resolve_llama_server_path() is not None
+        assert can_use_qwen3_asr() is True
+        assert can_use_hy_mt2() is True
     assert _clean_hymt_burmese("“မကြားရဘူးလား？”") == "မကြားရဘူးလား?"
     repaired = _repair_near_miss_glossary_term(
         "ရန်ကုန်၏ အကောက်ခွန်ရှင်လင်းလင်းခကို ပေးပါ။",

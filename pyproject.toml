@@ -4,34 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "call-translator"
-version = "0.2.0"
-description = "Purely local, API-free real-time bidirectional Chinese <-> Myanmar voice call translator (personal free non-commercial use)"
-readme = "NOTICE.md"
+version = "0.3.0"
+description = "Purely local, API-free, zero-PyTorch real-time multilingual voice call translator (personal free non-commercial use)"
+readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "Personal Free Non-Commercial Use" }
+license = { text = "MIT (Personal Free Non-Commercial Use)" }
 authors = [
-    { name = "CallTranslator Local Project" },
+    { name = "jmdx-code" },
 ]
 dependencies = [
     "numpy>=2.0",
-    "scipy>=1.14",
-    "torch>=2.5",
-    "torchaudio>=2.5",
-    "onnxruntime>=1.20",
-    "silero-vad>=6.0",
-    "faster-whisper>=1.1",
-    "ctranslate2>=4.5",
-    "transformers>=4.45",
-    "sentencepiece>=0.2",
+    "onnxruntime-directml>=1.24; sys_platform == 'win32'",
+    "onnxruntime>=1.20; sys_platform != 'win32'",
     "huggingface_hub>=0.28",
-    "safetensors>=0.4",
-    "vocos>=0.1.0",
-    "f5-tts>=1.2",
-    "f5-myanmar-tts>=0.2.1",
     "sounddevice>=0.5",
     "soundfile>=0.13",
     "soxr>=1.0",
-    "PyAudioWPatch>=0.2.12",
+    "PyAudioWPatch>=0.2.12; sys_platform == 'win32'",
     "RapidFuzz>=3.9",
     "PySide6-Essentials>=6.8",
     "piper-tts>=1.9.2",
@@ -48,6 +37,20 @@ dev = [
 ]
 packaging = [
     "pyinstaller>=6.10",
+]
+legacy-export = [
+    "torch>=2.5",
+    "torchaudio>=2.5",
+    "scipy>=1.14",
+    "silero-vad>=6.0",
+    "faster-whisper>=1.1",
+    "ctranslate2>=4.5",
+    "transformers>=4.45",
+    "sentencepiece>=0.2",
+    "safetensors>=0.4",
+    "vocos>=0.1.0",
+    "f5-tts>=1.2",
+    "f5-myanmar-tts>=0.2.1",
 ]
 
 [project.scripts]

@@ -1,0 +1,179 @@
+name: Build & Publish Portable Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v, e.g. 0.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ inputs.version }}".Trim().TrimStart("v", "V")
+          } else {
+            $ver = "${{ github.ref_name }}".Trim().TrimStart("v", "V")
+          }
+          if (-not $ver) { throw "Could not resolve version" }
+          $tag = "v$ver"
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Building CallTranslator release: $tag ($ver)"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Zero-PyTorch packaging dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[packaging]"
+          # Ensure DirectML GPU acceleration DLLs are not overwritten by CPU-only onnxruntime
+          pip uninstall -y onnxruntime
+          pip install --force-reinstall --no-deps onnxruntime-directml
+          python -c "import importlib.util, onnxruntime as ort; assert importlib.util.find_spec('torch') is None; provs = ort.get_available_providers(); print('ORT providers:', provs); assert 'DmlExecutionProvider' in provs"
+
+      - name: Download official llama.cpp Windows x64 Vulkan runtime
+        id: llama
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{
+            "Authorization" = "Bearer $env:GH_TOKEN"
+            "Accept" = "application/vnd.github+json"
+            "User-Agent" = "CallTranslator-Release-CI"
+          }
+          $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15" -Headers $headers
+          $asset = $null
+          $relTag = ""
+          foreach ($r in $rels) {
+            $hit = $r.assets | Where-Object { $_.name -like "*win-vulkan-x64*.zip" } | Select-Object -First 1
+            if ($hit) {
+              $asset = $hit
+              $relTag = $r.tag_name
+              break
+            }
+          }
+          if (-not $asset) {
+            throw "Could not find Windows x64 Vulkan release asset in ggml-org/llama.cpp"
+          }
+          Write-Host "Downloading llama.cpp $relTag ($($asset.name))..."
+          $zipPath = Join-Path $env:RUNNER_TEMP $asset.name
+          $extractDir = Join-Path $env:RUNNER_TEMP "llama_vulkan"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -Headers $headers
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $serverExe = Get-ChildItem -Path $extractDir -Filter "llama-server.exe" -Recurse | Select-Object -First 1
+          if (-not $serverExe) {
+            throw "llama-server.exe not found after extracting $($asset.name)"
+          }
+          $llamaDir = $serverExe.DirectoryName
+          "dir=$llamaDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$relTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Extracted llama-server.exe at: $llamaDir"
+
+      - name: Build Zero-PyTorch Light Shell portable release
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File packaging\build_dist.ps1 `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -UpdateRepo "${{ github.repository }}" `
+            -LlamaDir "${{ steps.llama.outputs.dir }}" `
+            -Clean
+
+      - name: Verify frozen executable startup & generate SHA256SUMS
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $exe = (Resolve-Path "dist\release\CallTranslator\app\CallTranslator.exe").Path
+          if (-not (Test-Path $exe)) { throw "Built executable missing: $exe" }
+          foreach ($flag in @("--verify-startup", "--check")) {
+            $p = Start-Process -FilePath $exe -ArgumentList $flag -WorkingDirectory (Split-Path -Parent $exe) -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -ne 0) { throw "$flag failed with exit code $($p.ExitCode)" }
+            Write-Host "Verified $flag -> ExitCode=$($p.ExitCode)"
+          }
+
+          $relDir = "dist\release"
+          $files = @(
+            "CallTranslator-v$ver-portable-nomodel.zip",
+            "app-v$ver.zip",
+            "manifest.json"
+          )
+          $lines = @()
+          foreach ($f in $files) {
+            $full = Join-Path $relDir $f
+            if (-not (Test-Path $full)) { throw "Expected release asset missing: $full" }
+            $hash = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sizeMB = [math]::Round((Get-Item $full).Length / 1MB, 2)
+            Write-Host "Asset: $f ($sizeMB MB) sha256=$hash"
+            $lines += "$hash  $f"
+          }
+          $lines -join "`n" | Set-Content -Path (Join-Path $relDir "SHA256SUMS.txt") -Encoding ascii
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $relDir = "dist\release"
+          $portableZip = Join-Path $relDir "CallTranslator-v$ver-portable-nomodel.zip"
+          $appZip = Join-Path $relDir "app-v$ver.zip"
+          $manifest = Join-Path $relDir "manifest.json"
+          $sums = Join-Path $relDir "SHA256SUMS.txt"
+          $portableMB = [math]::Round((Get-Item $portableZip).Length / 1MB, 1)
+
+          $notes = @"
+## 通话翻译（CallTranslator）$tag — 纯 ONNX 轻外壳自动构建版
+
+### 本版亮点
+- **彻底告别 2.8 GB PyTorch**：便携壳体积从 v0.2.0 的 ~2.43 GB 暴降 **93%** 至 **约 $portableMB MB**，直接由 GitHub Releases 高速下载，无需任何外站中转！
+- **全显卡 DirectML + Vulkan 硬件加速**：NVIDIA / AMD / Intel 显卡均支持本地 GPU 推理（ONNX Runtime DirectML + llama.cpp Vulkan `${{ steps.llama.outputs.tag }}`），内置纯 ONNX 版的缅甸语 ASR、F5-Myanmar-TTS v2 及泰/韩/缅 MMS-TTS。
+- **启动秒开优化**：次级弹窗延迟加载 + 合规自检后台异步执行，实测冷启动 ~1 秒内开窗。
+- **绝对绿色便携 + 按需模型下载 + 增量热更新**：解压即用，不写 `%APPDATA%` 或 `~/.cache`，首次打开在「📦 模型中心」仅下载你所选语言对所需的最小模型集。
+
+### 下载说明
+1. **首次使用**：下载下方的 **`CallTranslator-v$ver-portable-nomodel.zip`**，解压后双击 `Launch_CallTranslator.bat` 即可。
+2. **已有旧版用户**：直接打开旧版软件，点击右上角 **「🔄 检查更新」** 即可自动完成热更新（校验 SHA-256，保留全部 `data/` 配置与 `models/` 模型）。
+3. **定制 ONNX 模型仓库**：[dagiaelgag/CallTranslator-Models](https://huggingface.co/dagiaelgag/CallTranslator-Models)
+"@
+
+          $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          $notes | Set-Content -Path $notesFile -Encoding utf8
+
+          $exists = $true
+          try {
+            gh release view $tag --repo "${{ github.repository }}" | Out-Null
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release edit $tag --repo "${{ github.repository }}" --title "CallTranslator $tag" --notes-file $notesFile
+            gh release upload $tag $portableZip $appZip $manifest $sums --repo "${{ github.repository }}" --clobber
+          } else {
+            gh release create $tag $portableZip $appZip $manifest $sums `
+              --repo "${{ github.repository }}" `
+              --title "CallTranslator $tag" `
+              --notes-file $notesFile
+          }

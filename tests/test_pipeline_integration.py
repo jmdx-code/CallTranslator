@@ -17,9 +17,8 @@ import numpy as np
 import pytest
 import soundfile as sf
 import soxr
-import torch
 
-from call_translator.audio.devices import query_gpu_vram_mib
+from call_translator.audio.devices import clear_torch_cache_if_loaded, query_gpu_vram_mib
 from call_translator.audio.postprocess import probe_audio_ffmpeg
 from call_translator.audio.vad import TwoStageSileroVAD
 from call_translator.core.compliance import configure_offline_env, install_f5_stubs
@@ -323,17 +322,18 @@ def test_f5_tts_ffmpeg_roundtrip_and_mms_cpu_fallback() -> None:
         tts.close()
         asr.close()
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        clear_torch_cache_if_loaded()
 
     # B. MMS CPU fallback: 0 MiB per-process CUDA footprint + clean 24kHz audio
     _, _, proc_before = query_gpu_vram_mib()
-    alloc_before_b = torch.cuda.memory_allocated() if torch.cuda.is_available() else 0
+    import sys as _sys
+    _torch = _sys.modules.get("torch")
+    alloc_before_b = _torch.cuda.memory_allocated() if (_torch is not None and _torch.cuda.is_available()) else 0
     mms = MmsCpuTtsEngine()
     try:
         mms_res = mms.synthesize("မော်ဒယ် A200 က US$3,500 ပါ။")
         _, _, proc_after = query_gpu_vram_mib()
-        alloc_after_b = torch.cuda.memory_allocated() if torch.cuda.is_available() else 0
+        alloc_after_b = _torch.cuda.memory_allocated() if (_torch is not None and _torch.cuda.is_available()) else 0
         proc_delta = max(0, proc_after - proc_before) if (proc_before >= 0 and proc_after >= 0) else 0
         alloc_delta_mib = max(0.0, (alloc_after_b - alloc_before_b) / (1024.0 * 1024.0))
         vram_delta = max(float(proc_delta), alloc_delta_mib)
@@ -363,9 +363,11 @@ def test_f5_tts_ffmpeg_roundtrip_and_mms_cpu_fallback() -> None:
 
 def test_five_model_concurrent_bidirectional_vram_budget() -> None:
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
+    import sys as _sys
+    _torch = _sys.modules.get("torch")
+    clear_torch_cache_if_loaded()
+    if _torch is not None and _torch.cuda.is_available():
+        _torch.cuda.reset_peak_memory_stats()
 
     baseline_mib = _query_gpu_used_mib()
     assert baseline_mib > 0
@@ -447,8 +449,7 @@ def test_five_model_concurrent_bidirectional_vram_budget() -> None:
         zh_asr.close()
         my_asr.close()
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        clear_torch_cache_if_loaded()
 
     assert not errors, f"Concurrent pipeline errors: {errors}"
     assert len(dir_a_outputs) == len(zh_wavs)
@@ -457,7 +458,9 @@ def test_five_model_concurrent_bidirectional_vram_budget() -> None:
     peak_delta_mib = peak_mib_box[0] - baseline_mib
     peak_delta_gib = peak_delta_mib / 1024.0
     torch_peak_mib = (
-        torch.cuda.max_memory_allocated() / (1024 * 1024) if torch.cuda.is_available() else 0.0
+        _torch.cuda.max_memory_allocated() / (1024 * 1024)
+        if (_torch is not None and _torch.cuda.is_available())
+        else 0.0
     )
     print(
         f"\n[5-Model Concurrent VRAM] baseline={baseline_mib} MiB, peak={peak_mib_box[0]} MiB, "
