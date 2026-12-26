@@ -271,7 +271,10 @@ def test_vad_pure_import_and_audio_edge_cases() -> None:
 
 
 def test_myanmar_onnx_asr_cpu_edge_cases() -> None:
-    onnx_dir = resolve_myanmar_asr_onnx_dir()
+    try:
+        onnx_dir = resolve_myanmar_asr_onnx_dir()
+    except FileNotFoundError:
+        pytest.skip("Local myanmar_asr_onnx model not cached")
     engine = MyanmarASROnnxEngine(model_dir=onnx_dir, device="cpu")
     try:
         t_short = np.arange(800, dtype=np.float32) / 16000.0

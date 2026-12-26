@@ -817,8 +817,6 @@ def _is_relative_to(path: Path, base: Path) -> bool:
 
 def _safe_delete_path(target: Path, allowed_roots: tuple[Path, ...], app_root: Path | None) -> int:
     resolved = target.resolve()
-    if not resolved.exists():
-        return 0
 
     host_cache = (Path.home() / ".cache").resolve()
     if _is_relative_to(resolved, host_cache):
@@ -830,6 +828,9 @@ def _safe_delete_path(target: Path, allowed_roots: tuple[Path, ...], app_root: P
     for br in bench_roots:
         if _is_relative_to(resolved, br):
             raise RuntimeError(f"Refusing to delete inside bench/models: {resolved}")
+
+    if not resolved.exists():
+        return 0
 
     if not any(_is_relative_to(resolved, root) and resolved != root.resolve() for root in allowed_roots):
         raise RuntimeError(f"Refusing to delete outside allowed model/cache roots: {resolved}")
