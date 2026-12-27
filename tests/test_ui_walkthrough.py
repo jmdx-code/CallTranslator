@@ -806,20 +806,20 @@ def test_dynamic_language_switching_overlay_glossary_model_manager_and_updater(
     # Local HTTP server serving a valid delta patch + manifest.json
     server_dir = tmp_path / "update_server"
     server_dir.mkdir()
-    patch_zip = server_dir / "app-v0.4.0.zip"
+    patch_zip = server_dir / "app-v0.5.0.zip"
     with zipfile.ZipFile(patch_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("version.json", json.dumps({"version": "0.4.0"}))
-        zf.writestr("marker.txt", "new_v0.4.0")
+        zf.writestr("version.json", json.dumps({"version": "0.5.0"}))
+        zf.writestr("marker.txt", "new_v0.5.0")
     patch_sha = hashlib.sha256(patch_zip.read_bytes()).hexdigest().lower()
     patch_size = patch_zip.stat().st_size
 
     server, base_url = _start_local_update_server(server_dir)
     manifest_payload = {
-        "version": "0.4.0",
+        "version": "0.5.0",
         "min_base_version": "0.1.0",
         "patch_type": "delta",
-        "asset_name": "app-v0.4.0.zip",
-        "download_url": f"{base_url}/app-v0.4.0.zip",
+        "asset_name": "app-v0.5.0.zip",
+        "download_url": f"{base_url}/app-v0.5.0.zip",
         "sha256": patch_sha,
         "size": patch_size,
         "release_notes": "支持多语种与热更新测试",
@@ -959,11 +959,11 @@ def test_dynamic_language_switching_overlay_glossary_model_manager_and_updater(
             lambda: (portable_root / "app_next" / "marker.txt").is_file(),
             timeout_s=5.0,
         )
-        assert (portable_root / "app_next" / "marker.txt").read_text(encoding="utf-8") == "new_v0.4.0"
+        assert (portable_root / "app_next" / "marker.txt").read_text(encoding="utf-8") == "new_v0.5.0"
         pending = load_pending_update_state(portable_root=portable_root)
         assert pending is not None and pending.status == "staged"
-        assert pending.target_version == "0.4.0"
-        assert any("0.4.0" in m for m in info_msgs)
+        assert pending.target_version == "0.5.0"
+        assert any("0.5.0" in m for m in info_msgs)
     finally:
         win.close()
         _pump_events(qt_app, 0.05)

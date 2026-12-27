@@ -617,6 +617,7 @@ def test_translation_session_multilang_switch_and_shared_qwen3_lock(tmp_path: Pa
         # Stop & switch_languages without needing live model weights
         session.stop()
         session._loaded_mode = None
+        session._loaded_scenario = None
         session.switch_languages("zh", "my")
         assert session.local_lang == "zh"
         assert session.remote_lang == "my"
