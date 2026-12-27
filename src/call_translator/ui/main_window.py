@@ -331,6 +331,7 @@ class MainWindow(QMainWindow):
         self._pre_start_vram_used_mib: int = -1
         self._pre_start_gpu_info: GpuVramInfo | None = None
         self._pending_cards: dict[str, _PendingConfirmCard] = {}
+        self._utterance_cards: dict[str, QFrame] = {}
         self._utterance_card_meta: dict[str, QLabel] = {}
         self._diag_dialog: object | None = None
         self._glossary_dialog: object | None = None
@@ -732,6 +733,14 @@ class MainWindow(QMainWindow):
         ctl_lay.addWidget(self.lbl_monitor_warn)
 
         ctl_lay.addStretch(1)
+
+        self.chk_context_refine = QCheckBox("✨ 上下文精修", controls)
+        self.chk_context_refine.setObjectName("chk_context_refine")
+        self.chk_context_refine.setToolTip(
+            "对方停顿且空闲时，用上下文对连续 2–3 句做二次精修合并（仅译对方默认开启，双向通话默认关闭；不阻塞实时首句字幕）"
+        )
+        self.chk_context_refine.toggled.connect(self._on_context_refine_toggled)
+        ctl_lay.addWidget(self.chk_context_refine)
 
         self.chk_floating_overlay = QCheckBox("🪟 悬浮字幕", controls)
         self.chk_floating_overlay.setObjectName("chk_floating_overlay")
@@ -1377,6 +1386,10 @@ class MainWindow(QMainWindow):
 
         self.btn_mute_loopback.setEnabled(dir_b_enabled)
         self.combo_quick_loopback.setEnabled(dir_b_enabled)
+        self.chk_context_refine.setEnabled(dir_b_enabled)
+        self.chk_context_refine.blockSignals(True)
+        self.chk_context_refine.setChecked(self._session.config.effective_context_refine_enabled())
+        self.chk_context_refine.blockSignals(False)
 
         if not dir_a_enabled:
             self.lbl_dir_a_latency.setText("我说→对方: 已关闭")
@@ -1903,6 +1916,14 @@ class MainWindow(QMainWindow):
     def _on_monitor_gain_changed(self, value: int) -> None:
         self._session.set_monitor_gain(value / 100.0)
 
+    def _on_context_refine_toggled(self, checked: bool) -> None:
+        self._session.set_context_refine_enabled(bool(checked))
+        self.lbl_status_msg.setText(
+            "✨ 已开启上下文二次精修（空闲时自动合并精修连续长句）"
+            if checked
+            else "已关闭上下文二次精修（仅显示实时首遍译文）"
+        )
+
     def _on_overlay_toggled(self, checked: bool) -> None:
         self._session.config.overlay_enabled = bool(checked)
         if checked:
@@ -1990,25 +2011,60 @@ class MainWindow(QMainWindow):
 
         if ev.direction == Direction.DIR_A_ZH_TO_MY:
             self.lbl_dir_a_latency.setText(f"我说→对方: {ev.e2e_ms:.0f} ms")
-        else:
+        elif not ev.is_refined:
             self.lbl_dir_b_latency.setText(f"对方→我看: {ev.e2e_ms:.0f} ms")
 
         meta_lbl = self._utterance_card_meta.get(ev.utterance_id)
         if meta_lbl is not None:
-            parts = [
-                f"断句 {ev.vad_ms:.0f}ms",
-                f"识别 {ev.asr_ms:.0f}ms",
-                f"翻译 {ev.mt_ms:.0f}ms",
-            ]
-            if ev.tts_ms > 0:
-                parts.append(f"发音 {ev.tts_ms:.0f}ms")
-            parts.append(f"总耗时 {ev.e2e_ms:.0f}ms")
-            if ev.glossary_hits:
-                parts.append(f"命中术语：{', '.join(ev.glossary_hits)}")
-            meta_lbl.setText("  |  ".join(parts))
+            if ev.is_refined:
+                merged_n = max(2, len(ev.replaces_ids))
+                parts = [f"✨ 上下文二次精修（合并 {merged_n} 句）"]
+                if ev.mt_ms > 0:
+                    parts.append(f"精修耗时 {ev.mt_ms:.0f}ms")
+                if ev.glossary_hits:
+                    parts.append(f"命中术语：{', '.join(ev.glossary_hits)}")
+                meta_lbl.setText("  |  ".join(parts))
+            else:
+                parts = [
+                    f"断句 {ev.vad_ms:.0f}ms",
+                    f"识别 {ev.asr_ms:.0f}ms",
+                    f"翻译 {ev.mt_ms:.0f}ms",
+                ]
+                if ev.tts_ms > 0:
+                    parts.append(f"发音 {ev.tts_ms:.0f}ms")
+                parts.append(f"总耗时 {ev.e2e_ms:.0f}ms")
+                if ev.glossary_hits:
+                    parts.append(f"命中术语：{', '.join(ev.glossary_hits)}")
+                meta_lbl.setText("  |  ".join(parts))
 
     def _add_subtitle_card(self, rec: SubtitleRecord) -> None:
         is_caller = rec.direction == Direction.DIR_B_MY_TO_ZH
+        is_refined = bool(getattr(rec, "is_refined", False))
+        replaces_ids = tuple(str(x) for x in (getattr(rec, "replaces_ids", ()) or ()) if x)
+
+        sb = self.feed_scroll.verticalScrollBar()
+        was_at_bottom = True if sb is None else (sb.value() >= sb.maximum() - 24)
+        saved_scroll = 0 if sb is None else sb.value()
+
+        insert_idx: int | None = None
+        if replaces_ids:
+            replace_set = set(replaces_ids)
+            matching_indices: list[tuple[int, QWidget]] = []
+            for idx_i in range(self._feed_layout.count()):
+                item = self._feed_layout.itemAt(idx_i)
+                w = item.widget() if item is not None else None
+                if w is not None and str(w.property("utterance_id") or "") in replace_set:
+                    matching_indices.append((idx_i, w))
+            if matching_indices:
+                insert_idx = matching_indices[0][0]
+                for _idx_i, old_w in reversed(matching_indices):
+                    old_uid = str(old_w.property("utterance_id") or "")
+                    self._utterance_cards.pop(old_uid, None)
+                    self._utterance_card_meta.pop(old_uid, None)
+                    self._feed_layout.removeWidget(old_w)
+                    old_w.setParent(None)
+                    old_w.deleteLater()
+
         card = QFrame(self._feed_inner)
         card.setObjectName("card_caller" if is_caller else "card_you")
         lay = QVBoxLayout(card)
@@ -2026,6 +2082,17 @@ class MainWindow(QMainWindow):
             f"color: {'#60A5FA' if is_caller else '#34D399'}; font-weight: 700; font-size: 11px;"
         )
         top.addWidget(lbl_speaker)
+
+        if is_refined:
+            lbl_refined = QLabel("✨ 已精修", card)
+            lbl_refined.setObjectName("pill_refined")
+            lbl_refined.setToolTip("已结合上下文对该段连续长句完成二次精修合并")
+            lbl_refined.setStyleSheet(
+                "background: #312E81; border: 1px solid #818CF8; border-radius: 8px; "
+                "padding: 1px 7px; color: #E0E7FF; font-size: 10px; font-weight: 700;"
+            )
+            top.addWidget(lbl_refined)
+
         top.addStretch(1)
 
         ts_str = datetime.fromtimestamp(rec.timestamp).strftime("%H:%M:%S")
@@ -2060,16 +2127,30 @@ class MainWindow(QMainWindow):
             )
             lay.addWidget(lbl_back)
 
-        lbl_meta = QLabel(f"总耗时 {rec.e2e_ms:.0f}ms" if rec.e2e_ms > 0 else "", card)
+        default_meta = (
+            f"✨ 上下文二次精修（合并 {max(2, len(replaces_ids))} 句）"
+            if is_refined
+            else (f"总耗时 {rec.e2e_ms:.0f}ms" if rec.e2e_ms > 0 else "")
+        )
+        lbl_meta = QLabel(default_meta, card)
         lbl_meta.setStyleSheet("color: #94A3B8; font-size: 10px;")
         lay.addWidget(lbl_meta)
         card.setProperty("utterance_id", rec.utterance_id)
-        self._utterance_card_meta[rec.utterance_id] = lbl_meta
+        if rec.utterance_id:
+            self._utterance_cards[rec.utterance_id] = card
+            self._utterance_card_meta[rec.utterance_id] = lbl_meta
 
-        idx = max(0, self._feed_layout.count() - 1)
-        self._feed_layout.insertWidget(idx, card)
+        final_idx = (
+            min(insert_idx, max(0, self._feed_layout.count() - 1))
+            if insert_idx is not None
+            else max(0, self._feed_layout.count() - 1)
+        )
+        self._feed_layout.insertWidget(final_idx, card)
         self._trim_feed_overflow()
-        self._scroll_timer.start()
+        if was_at_bottom or insert_idx is None:
+            self._scroll_timer.start()
+        elif sb is not None:
+            QTimer.singleShot(0, lambda v=saved_scroll: sb.setValue(min(v, sb.maximum())))
 
     def _add_notice_card(self, text: str) -> None:
         card = QFrame(self._feed_inner)
@@ -2093,6 +2174,7 @@ class MainWindow(QMainWindow):
             if w is not None:
                 uid = w.property("utterance_id")
                 if uid:
+                    self._utterance_cards.pop(str(uid), None)
                     self._utterance_card_meta.pop(str(uid), None)
                 w.setParent(None)
                 w.deleteLater()
@@ -2344,6 +2426,7 @@ class MainWindow(QMainWindow):
     def _clear_session_feed(self) -> None:
         self._session.clear_subtitles()
         self._overlay.clear_subtitles()
+        self._utterance_cards.clear()
         self._utterance_card_meta.clear()
         while self._feed_layout.count() > 1:
             item = self._feed_layout.takeAt(0)

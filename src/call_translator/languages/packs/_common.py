@@ -20,8 +20,8 @@ from ..base import (
 # ---------------------------------------------------------------------------
 # Proven real-GPU VRAM measurements (in MiB, RTX 4060 Laptop post-long-clip peaks)
 # ---------------------------------------------------------------------------
-VRAM_HY_MT3_7B_IQ3_NGL99_MIB = 3210   # 3.13 GiB (Hy-MT3-7B-IQ3_XXS L2: -c 768 -b 256 -ub 128 q8_0 post-V1 peak)
-VRAM_HY_MT3_7B_IQ3_NGL24_MIB = 2440   # 2.38 GiB (STRICTLY listen_only short-output fallback)
+VRAM_HY_MT3_7B_IQ3_NGL99_MIB = 3295   # 3.22 GiB (Hy-MT3-7B-IQ3_XXS L2: -c 2048 -b 256 -ub 128 q8_0 post-V1 peak)
+VRAM_HY_MT3_7B_IQ3_NGL24_MIB = 2525   # 2.47 GiB (STRICTLY listen_only short-output fallback, -c 2048)
 VRAM_HY_MT3_1_8B_MIB = 1900           # 1.86 GiB (Hy-MT3-1.8B-Q8_0, full GPU ngl=99, fast fallback)
 # Legacy Hy-MT2 constants kept for reference/compatibility only (not used in active recipes)
 VRAM_HY_MT2_7B_IQ3_NGL99_MIB = 3144   # 3.07 GiB (legacy Hy-MT2-7B-UD-IQ3_XXS)
@@ -145,7 +145,7 @@ def make_mt_7b_iq3(
         model_key="hy_mt3_7b_iq3_gguf",
         n_gpu_layers=eff_ngl,
         vram_mib=vram,
-        ctx_size=768,
+        ctx_size=2048,
         kv_cache_type="q8_0",
         enable_dual_asr_fusion=enable_dual_asr_fusion,
     )
@@ -158,7 +158,7 @@ def make_mt_1_8b(*, n_gpu_layers: int = 99) -> LanguageMtSpec:
         model_key="hy_mt3_1_8b_gguf",
         n_gpu_layers=eff_ngl,
         vram_mib=VRAM_HY_MT3_1_8B_MIB if eff_ngl > 0 else 0,
-        ctx_size=768,
+        ctx_size=2048,
         kv_cache_type="q8_0",
         enable_dual_asr_fusion=False,
     )

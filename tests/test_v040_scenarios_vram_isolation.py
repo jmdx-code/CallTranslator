@@ -186,7 +186,7 @@ def test_high_resource_never_wastes_vram_on_dual_asr_and_burmese_uses_dual_asr()
     assert my_listen.selected_recipe.peer_asr_primary.device == "cpu"
     assert my_listen.selected_recipe.peer_asr_secondary is not None
     assert my_listen.selected_recipe.peer_asr_secondary.model_key == "omniasr_ctc_1b_v2_gguf"
-    assert my_listen.estimated_vram_mib == 4095
+    assert my_listen.estimated_vram_mib == 4180
 
 
 def test_requesting_unsafe_tier_auto_downgrades() -> None:
@@ -203,8 +203,8 @@ def test_requesting_unsafe_tier_auto_downgrades() -> None:
     assert p_bal.selected_tier == "ultra"
     assert p_bal.was_downgraded is False
 
-    # With Qwen3-ASR on pure CPU (0 MiB), OmniASR-CTC-1B (885 MiB), Hy-MT3-7B L2 (3210 MiB) & 384 MiB headroom:
-    # 6 GB GPU with free=5000 MiB -> safe=4616 MiB unlocks my/bidirectional/ultra (4095 MiB ≈ 4.0 GB)!
+    # With Qwen3-ASR on pure CPU (0 MiB), OmniASR-CTC-1B (885 MiB), Hy-MT3-7B L2 -c 2048 (3295 MiB) & 384 MiB headroom:
+    # 6 GB GPU with free=5000 MiB -> safe=4616 MiB unlocks my/bidirectional/ultra (4180 MiB ≈ 4.1 GB)!
     p_my_bi_6g = plan_scenario("my", UsageScenario.BIDIRECTIONAL, available_vram_mib=5000)
     assert p_my_bi_6g.safe_budget_mib == 4616
     assert p_my_bi_6g.selected_tier == "ultra"
@@ -213,37 +213,37 @@ def test_requesting_unsafe_tier_auto_downgrades() -> None:
     assert p_my_bi_6g.selected_recipe.peer_asr_secondary is not None
     assert p_my_bi_6g.selected_recipe.peer_asr_secondary.model_key == "omniasr_ctc_1b_v2_gguf"
     assert p_my_bi_6g.llama_n_gpu_layers == 99
-    assert p_my_bi_6g.estimated_vram_mib == 4095 <= 4616
+    assert p_my_bi_6g.estimated_vram_mib == 4180 <= 4616
 
-    # my/speak_only ultra uses F5-ONNX (4560 MiB) when >= 4600 MiB safe, auto-falls back to MMS-CPU (3210 MiB, ngl=99) below 4600
+    # my/speak_only ultra uses F5-ONNX (4645 MiB) when >= 4680 MiB safe, auto-falls back to MMS-CPU (3295 MiB, ngl=99) below 4680
     p_my_sp_hi = plan_scenario("my", UsageScenario.SPEAK_ONLY, available_vram_mib=5200)
     assert p_my_sp_hi.selected_tier == "ultra"
-    assert p_my_sp_hi.estimated_vram_mib == 4560
+    assert p_my_sp_hi.estimated_vram_mib == 4645
     assert p_my_sp_hi.llama_n_gpu_layers == 99
 
     p_my_sp_mid = plan_scenario("my", UsageScenario.SPEAK_ONLY, available_vram_mib=4200)
     assert p_my_sp_mid.selected_tier == "ultra"
-    assert p_my_sp_mid.estimated_vram_mib == 3210 <= p_my_sp_mid.safe_budget_mib
+    assert p_my_sp_mid.estimated_vram_mib == 3295 <= p_my_sp_mid.safe_budget_mib
     assert p_my_sp_mid.llama_n_gpu_layers == 99
 
     p_th_5g = plan_scenario("th", UsageScenario.LISTEN_ONLY, available_vram_mib=5000)
     assert p_th_5g.selected_tier == "ultra"
     assert p_th_5g.mt_model_key == "hy_mt3_7b_iq3_gguf"
-    assert p_th_5g.estimated_vram_mib == 4095 <= 4616
+    assert p_th_5g.estimated_vram_mib == 4180 <= 4616
     assert p_th_5g.llama_n_gpu_layers == 99
 
-    # 5 OmniASR-Primary languages (uk, he, bn, ur, ta) use single omniasr_ctc_1b_v2_gguf across BOTH tiers (4095 / 2785 MiB)
+    # 5 OmniASR-Primary languages (uk, he, bn, ur, ta) use single omniasr_ctc_1b_v2_gguf across BOTH tiers (4180 / 2785 MiB)
     for omni_lang in ("uk", "he", "bn", "ur", "ta"):
         p_omni_u = plan_scenario(omni_lang, UsageScenario.LISTEN_ONLY, available_vram_mib=6000)
         assert p_omni_u.selected_tier == "ultra"
-        assert p_omni_u.estimated_vram_mib == 4095
+        assert p_omni_u.estimated_vram_mib == 4180
         assert p_omni_u.selected_recipe.peer_asr_primary.model_key == "omniasr_ctc_1b_v2_gguf"
         p_omni_l = plan_scenario(omni_lang, UsageScenario.LISTEN_ONLY, available_vram_mib=3200)
         assert p_omni_l.selected_tier == "lite"
         assert p_omni_l.estimated_vram_mib == 2785 <= p_omni_l.safe_budget_mib
         assert p_omni_l.selected_recipe.peer_asr_primary.model_key == "omniasr_ctc_1b_v2_gguf"
 
-    # When VRAM cannot fit 7B (ngl=99 = 3210 MiB) in bidirectional/speak_only, MUST downgrade to fast Hy-MT3-1.8B ngl=99 (1900 MiB), NOT 7B ngl=24!
+    # When VRAM cannot fit 7B (ngl=99 = 3295 MiB) in bidirectional/speak_only, MUST downgrade to fast Hy-MT3-1.8B ngl=99 (1900 MiB), NOT 7B ngl=24!
     p_en_tight = plan_scenario("en", UsageScenario.BIDIRECTIONAL, available_vram_mib=3000)
     assert p_en_tight.safe_budget_mib == 2616
     assert p_en_tight.selected_tier == "lite"
@@ -252,7 +252,7 @@ def test_requesting_unsafe_tier_auto_downgrades() -> None:
     assert p_en_tight.estimated_vram_mib == 1900 <= 2616
     assert any(t.tier == "ultra" and not t.allowed for t in p_en_tight.tiers)
 
-    # Tight listen_only (free=4200 -> safe=3816) uses ultra listen_only step-down (7B ngl=24 + CTC-1B = 3325 MiB)
+    # Tight listen_only (free=4200 -> safe=3816) uses ultra listen_only step-down (7B ngl=24 + CTC-1B = 3410 MiB)
     p_my_lo_tight = plan_scenario("my", UsageScenario.LISTEN_ONLY, available_vram_mib=4200)
     assert p_my_lo_tight.safe_budget_mib == 3816
     assert p_my_lo_tight.selected_tier == "ultra"

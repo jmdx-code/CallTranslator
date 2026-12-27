@@ -246,8 +246,8 @@ LANGUAGE_PACK = LanguagePack(
         base_hangover_ms=460,
         fast_hangover_ms=300,
         slow_hangover_ms=540,
-        soft_max_s=5.0,
-        hard_max_s=8.5,
+        soft_max_s=9.0,
+        hard_max_s=12.5,
         backtrack_window_s=2.2,
         min_speech_ms=380,
         sov_clause_guard=True,
@@ -332,7 +332,7 @@ LANGUAGE_PACK = LanguagePack(
                 mt=make_mt_7b_iq3(n_gpu_layers=99),
                 tts=_MY_F5_TTS,
                 low_vram_tts_fallback=_MY_MMS_CPU_TTS,
-                low_vram_tts_threshold_mib=4600,  # ~4.49 GiB (4560 MiB with F5 -> 3210 MiB with MMS-CPU, still ngl=99!)
+                low_vram_tts_threshold_mib=4680,  # ~4.57 GiB (4645 MiB with F5 -> 3295 MiB with MMS-CPU, still ngl=99!)
             ),
             build_recipe(
                 tier=QualityTier.LITE,

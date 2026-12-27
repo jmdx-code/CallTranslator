@@ -156,9 +156,9 @@ def test_vad_clause_completion_grace_cuts_on_dip_and_respects_hard_cap(
     my_prof = get_language_pack("my").vad_profile
     vad = TwoStageSileroVAD.from_profile(my_prof, preset="auto_adaptive")
     assert vad.clause_grace_ms == 1200.0
-    assert vad.max_utterance_ms == 8500.0
+    assert vad.max_utterance_ms == 12500.0
 
-    # Synthetic 10s audio: active speech up to 8.9s, then 160ms genuine dip, then speech
+    # Synthetic 14s audio: active speech up to ~12.9s, then 160ms genuine dip, then speech
     frame_len = vad.FRAME_SAMPLES  # 512 samples = 32ms @ 16kHz
     loud_frame = np.full(frame_len, 0.08, dtype=np.float32)
     quiet_frame = np.zeros(frame_len, dtype=np.float32)
@@ -168,22 +168,22 @@ def test_vad_clause_completion_grace_cuts_on_dip_and_respects_hard_cap(
     def _fake_prob(_frame: np.ndarray) -> float:
         i = state["idx"]
         state["idx"] += 1
-        # Frames 0..277 (~8.896s): high speech prob -> triggers grace at 8.5s
-        # Frames 278..282 (~160ms): genuine dip -> MUST cut cleanly inside grace (< 9.7s)!
-        if 278 <= i <= 282:
+        # Frames 0..402 (~12.896s): high speech prob -> triggers grace at 12.5s
+        # Frames 403..407 (~160ms): genuine dip -> MUST cut cleanly inside grace (< 13.7s)!
+        if 403 <= i <= 407:
             return 0.05
         return 0.85
 
     monkeypatch.setattr(vad, "_infer_prob_locked", _fake_prob)
 
     emitted: list[SpeechSegment] = []
-    for i in range(290):
-        chunk = quiet_frame if (278 <= i <= 282) else loud_frame
+    for i in range(415):
+        chunk = quiet_frame if (403 <= i <= 407) else loud_frame
         emitted.extend(vad.feed_audio(chunk))
 
     assert len(emitted) == 1
     dur_ms = emitted[0].duration_ms
-    assert 8500.0 < dur_ms <= 9730.0, f"Expected grace dip cut in (8500, 9730] ms, got {dur_ms:.1f}ms"
+    assert 12500.0 < dur_ms <= 13730.0, f"Expected grace dip cut in (12500, 13730] ms, got {dur_ms:.1f}ms"
 
 
 # ---------------------------------------------------------------------------

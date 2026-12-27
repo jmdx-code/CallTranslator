@@ -86,12 +86,14 @@ class _FlatSubtitleRow(QWidget):
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
+        self.utterance_id: str = str(getattr(rec, "utterance_id", "") or "")
+        self.is_refined: bool = bool(getattr(rec, "is_refined", False))
         self.direction = rec.direction
         self._source_text = rec.source_text
         self._local_name = local_name
         self._remote_name = remote_name
         is_caller = rec.direction == Direction.DIR_B_MY_TO_ZH
-        accent = "#38BDF8" if is_caller else "#10B981"
+        accent = "#818CF8" if (is_caller and self.is_refined) else ("#38BDF8" if is_caller else "#10B981")
 
         self.setObjectName("overlay_row_caller" if is_caller else "overlay_row_you")
         self.setStyleSheet(
@@ -132,8 +134,9 @@ class _FlatSubtitleRow(QWidget):
 
     def _formatted_source_text(self) -> str:
         is_caller = self.direction == Direction.DIR_B_MY_TO_ZH
+        refined_tag = " ✨已精修" if self.is_refined else ""
         src_prefix = (
-            f"对方 [{self._remote_name}→{self._local_name}]："
+            f"对方 [{self._remote_name}→{self._local_name}{refined_tag}]："
             if is_caller
             else f"我 [{self._local_name}→{self._remote_name}]："
         )
@@ -780,11 +783,25 @@ class SubtitleOverlay(QWidget):
         if self._idle_holder.isVisible():
             self._idle_holder.setVisible(False)
 
-        # Remember previous caller row before appending new caller row
-        prev_caller_row = next(
-            (r for r in reversed(self._rows) if r.direction == Direction.DIR_B_MY_TO_ZH),
-            None,
-        )
+        replaces_ids = tuple(str(x) for x in (getattr(rec, "replaces_ids", ()) or ()) if x)
+        replace_set = set(replaces_ids)
+        insert_row_idx: int | None = None
+        insert_layout_idx: int | None = None
+
+        if replace_set:
+            matching_rows: list[tuple[int, _FlatSubtitleRow]] = [
+                (i, r) for i, r in enumerate(self._rows) if r.utterance_id in replace_set
+            ]
+            if matching_rows:
+                insert_row_idx = matching_rows[0][0]
+                first_layout_idx = self._stream_layout.indexOf(matching_rows[0][1])
+                if first_layout_idx >= 0:
+                    insert_layout_idx = first_layout_idx
+                for _i, old_row in reversed(matching_rows):
+                    self._rows.remove(old_row)
+                    self._stream_layout.removeWidget(old_row)
+                    old_row.setParent(None)
+                    old_row.deleteLater()
 
         row = _FlatSubtitleRow(
             rec,
@@ -799,15 +816,22 @@ class SubtitleOverlay(QWidget):
         elif self._scenario == UsageScenario.SPEAK_ONLY and rec.direction == Direction.DIR_B_MY_TO_ZH:
             row.setVisible(False)
 
-        insert_idx = max(0, self._stream_layout.count() - 1)
-        self._stream_layout.insertWidget(insert_idx, row)
-        self._rows.append(row)
+        if insert_row_idx is not None and insert_layout_idx is not None:
+            clamped_layout_idx = min(insert_layout_idx, max(0, self._stream_layout.count() - 1))
+            self._stream_layout.insertWidget(clamped_layout_idx, row)
+            self._rows.insert(min(insert_row_idx, len(self._rows)), row)
+        else:
+            insert_idx = max(0, self._stream_layout.count() - 1)
+            self._stream_layout.insertWidget(insert_idx, row)
+            self._rows.append(row)
 
         if rec.direction == Direction.DIR_B_MY_TO_ZH:
-            if prev_caller_row is not None:
-                self.lbl_caller_prev = prev_caller_row.lbl_tgt
-            self.lbl_caller_src = row.lbl_src
-            self.lbl_caller_tgt = row.lbl_tgt
+            caller_rows = [r for r in self._rows if r.direction == Direction.DIR_B_MY_TO_ZH]
+            if caller_rows:
+                self.lbl_caller_src = caller_rows[-1].lbl_src
+                self.lbl_caller_tgt = caller_rows[-1].lbl_tgt
+                if len(caller_rows) >= 2:
+                    self.lbl_caller_prev = caller_rows[-2].lbl_tgt
         else:
             self.lbl_you_src = row.lbl_src
             self.lbl_you_tgt = row.lbl_tgt

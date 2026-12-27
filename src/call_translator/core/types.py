@@ -176,6 +176,8 @@ class UtteranceEvent:
     status: str = "completed"
     src_lang: str = ""
     tgt_lang: str = ""
+    replaces_ids: tuple[str, ...] = ()
+    is_refined: bool = False
 
 
 @dataclass(slots=True)
@@ -213,6 +215,8 @@ class SubtitleRecord:
     e2e_ms: float = 0.0
     src_lang: str = ""
     tgt_lang: str = ""
+    replaces_ids: tuple[str, ...] = ()
+    is_refined: bool = False
 
 
 @dataclass(slots=True)

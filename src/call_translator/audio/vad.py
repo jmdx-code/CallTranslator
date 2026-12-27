@@ -38,7 +38,7 @@ VAD_PRESETS: dict[str, VadPresetConfig] = {
         hangover_scale=1.0,
         min_hangover_ms=288.0,
         max_hangover_ms=576.0,
-        soft_max_ms=5400.0,
+        soft_max_ms=9000.0,
         backtrack_window_ms=2200.0,
         dip_silence_ms=160.0,
         adaptive_rate=True,
@@ -58,12 +58,47 @@ VAD_PRESETS: dict[str, VadPresetConfig] = {
         hangover_scale=1.15,
         min_hangover_ms=450.0,
         max_hangover_ms=650.0,
-        soft_max_ms=7200.0,
+        soft_max_ms=9600.0,
         backtrack_window_ms=1800.0,
         dip_silence_ms=192.0,
         adaptive_rate=False,
     ),
 }
+
+
+def gentle_low_rms_gain(
+    pcm_16k: np.ndarray,
+    *,
+    low_rms_threshold: float = 0.015,
+    target_rms: float = 0.035,
+    max_gain: float = 3.0,
+    peak_limit: float = 0.85,
+) -> np.ndarray:
+    """Gently boost genuinely quiet speech (0.0005 < rms < low_rms_threshold) with soft peak ceiling.
+
+    Leaves normal-volume audio (rms >= low_rms_threshold) and digital silence (rms <= 0.0005)
+    completely untouched — 0 VRAM, pure NumPy, zero spectral filtering distortion.
+    """
+    arr = np.asarray(pcm_16k, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    if not np.all(np.isfinite(arr)):
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+    rms = float(np.sqrt(np.mean(arr * arr)))
+    if rms <= 0.0005 or rms >= float(low_rms_threshold):
+        return arr
+
+    gain = min(float(max_gain), float(target_rms) / rms)
+    if gain <= 1.0:
+        return arr
+
+    boosted = (arr * np.float32(gain)).astype(np.float32, copy=False)
+    peak = float(np.max(np.abs(boosted)))
+    ceil = max(0.1, float(peak_limit))
+    if peak > ceil:
+        # Smooth soft limiter keeps transient peaks strictly <= peak_limit without harsh clipping
+        boosted = (np.float32(ceil) * np.tanh(boosted / np.float32(ceil))).astype(np.float32, copy=False)
+    return np.ascontiguousarray(boosted, dtype=np.float32)
 
 
 def _normalize_preset(preset: str | None) -> str:
@@ -209,7 +244,7 @@ class TwoStageSileroVAD:
         rms_floor: float = 0.004,
         speech_threshold: float = 0.45,
         neg_threshold: float = 0.30,
-        preroll_frames: int = 8,
+        preroll_frames: int = 10,
         min_speech_ms: int = 450,
         hangover_silence_ms: int = 450,
         max_utterance_ms: int = 9000,
@@ -546,11 +581,13 @@ class TwoStageSileroVAD:
         if self.preset == "slow_call":
             return min(self.max_utterance_ms * 0.88, max(self.soft_max_utterance_ms, p_cfg.soft_max_ms))
 
-        # auto_adaptive: let natural 5.5-6.5s sentences complete before scanning for real Silero dips,
-        # avoiding premature mid-clause cuts while slow calls retain ~6.8-7.5s.
+        # auto_adaptive: respect relaxed per-language soft_max_s (~9.0s) so complex long clauses
+        # finish naturally without premature mid-clause cuts, while preserving fast_video & legacy caps.
         rate = self._speech_rate_index
-        fast_soft = 5800.0 if not self.sov_clause_guard else 6100.0
-        slow_soft = min(7500.0, self.max_utterance_ms * 0.85)
+        profile_soft = self.soft_max_utterance_ms
+        slow_soft = min(self.max_utterance_ms * 0.85, max(7500.0, profile_soft))
+        base_fast = 5800.0 if not self.sov_clause_guard else 6100.0
+        fast_soft = min(slow_soft, max(base_fast, profile_soft * 0.88))
         soft = slow_soft - rate * max(0.0, slow_soft - fast_soft)
         return max(4800.0, min(self.max_utterance_ms * 0.88, soft))
 
@@ -613,8 +650,8 @@ class TwoStageSileroVAD:
             self._recent_durations_ms.append(dur_ms)
 
         if carry_over and rem_frames:
-            # Keep 3 frames (96 ms) acoustic onset overlap so no initial syllable is clipped on backtrack split
-            ov = min(3, len(frames))
+            # Keep 5 frames (160 ms) acoustic onset overlap so no soft initial consonant is clipped on forced split
+            ov = min(5, len(frames))
             self._speech_frames = frames[-ov:] + rem_frames
             self._frame_rms = self._frame_rms[split_at - ov : split_at] + rem_rms
             self._frame_prob = self._frame_prob[split_at - ov : split_at] + rem_prob

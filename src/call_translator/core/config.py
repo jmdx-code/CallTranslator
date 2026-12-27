@@ -38,6 +38,7 @@ class AppConfig:
     usage_scenario: UsageScenario = UsageScenario.BIDIRECTIONAL
     quality_tier: str = "auto"  # "auto" | "ultra" | "lite"
     vad_preset: str = "auto_adaptive"  # "auto_adaptive" | "fast_video" | "slow_call"
+    context_refine_enabled: bool | None = None  # None = smart default (ON in listen_only, OFF in bidirectional/speak_only)
 
     # Persistent audio device names (re-bound by name across PortAudio re-inits)
     mic_device_name: str = ""
@@ -120,6 +121,18 @@ class AppConfig:
             vp = "auto_adaptive"
         self.vad_preset = vp
 
+        if self.context_refine_enabled is not None:
+            if isinstance(self.context_refine_enabled, str):
+                raw_cr = self.context_refine_enabled.strip().lower()
+                if raw_cr in ("", "none", "null", "auto"):
+                    self.context_refine_enabled = None
+                elif raw_cr in ("false", "0", "no", "off"):
+                    self.context_refine_enabled = False
+                else:
+                    self.context_refine_enabled = True
+            else:
+                self.context_refine_enabled = bool(self.context_refine_enabled)
+
     @property
     def effective_scenario(self) -> UsageScenario:
         """Return canonical UsageScenario even if legacy session_mode was mutated directly."""
@@ -133,6 +146,15 @@ class AppConfig:
         self.usage_scenario = norm
         self.session_mode = SessionMode(norm.value)
         return norm
+
+    def effective_context_refine_enabled(self) -> bool:
+        """Return whether Pass-2 context refinement is active for the current scenario."""
+        scen = self.effective_scenario
+        if scen == UsageScenario.SPEAK_ONLY:
+            return False
+        if self.context_refine_enabled is not None:
+            return bool(self.context_refine_enabled)
+        return scen == UsageScenario.LISTEN_ONLY
 
     def effective_tts_steps(self) -> int:
         if self.model_tier == ModelTier.LOW_VRAM and self.tts_steps > 12:

@@ -28,7 +28,7 @@ from ..audio.devices import (
     refresh_devices,
 )
 from ..audio.playback import PlaybackController
-from ..audio.vad import TwoStageSileroVAD
+from ..audio.vad import TwoStageSileroVAD, gentle_low_rms_gain
 from ..core.compliance import configure_offline_env, install_f5_stubs
 from ..core.config import AppConfig, get_user_data_dir
 from ..core.model_paths import ALL_MODEL_SPECS, all_required_models_cached, resolve_model_status
@@ -100,6 +100,28 @@ class _DirBFlushTask:
     flush_gen: int
     run_seq: int
     created_ts: float
+
+
+@dataclass(slots=True)
+class _DirBRefineTask:
+    refine_gen: int
+    run_seq: int
+    created_ts: float
+
+
+@dataclass(slots=True)
+class _RefineTurn:
+    utterance_id: str
+    text_a: str
+    text_b: str
+    pass1_text: str
+    src_display: str
+    src_lang: str
+    tgt_lang: str
+    duration_ms: float
+    timestamp: float
+    created_ts: float
+    was_forced_or_carried: bool = False
 
 
 @dataclass(slots=True)
@@ -224,13 +246,14 @@ class TranslationSession:
 
         # Queues & worker threads
         self._dir_a_queue: queue.Queue[_DirATask | None] = queue.Queue(maxsize=16)
-        self._dir_b_queue: queue.Queue[_DirBTask | _DirBFlushTask | None] = queue.Queue(maxsize=16)
+        self._dir_b_queue: queue.Queue[_DirBTask | _DirBFlushTask | _DirBRefineTask | None] = queue.Queue(maxsize=16)
         self._backtrans_queue: queue.Queue[_BackTransTask | None] = queue.Queue(maxsize=32)
         self._confirm_speak_queue: queue.Queue[_ApprovedSpeakTask | None] = queue.Queue(maxsize=16)
         self._workers: list[threading.Thread] = []
         self._telemetry_stop = threading.Event()
         self._telemetry_thread: threading.Thread | None = None
         self._active_jobs = 0
+        self._utterance_seq = 0
         self._idle_cv = threading.Condition(self._lock)
 
         # Direction B per-language dangling-clause carry-over buffer (zero cross-language bleed)
@@ -246,6 +269,17 @@ class TranslationSession:
         self._peer_pending_flush_s: float = 2.5
         self._peer_pending_max_hops: int = 2
         self._peer_pending_max_chars: int = 240
+
+        # Direction B Idle-Queue-Only Pass-2 Context Refinement buffer (v0.4.5)
+        self._refine_lock = threading.RLock()
+        self._refine_group: list[_RefineTurn] = []
+        self._refine_timer: threading.Timer | None = None
+        self._refine_gen: int = 0
+        self._refine_pause_s: float = 0.70
+        self._refine_max_gap_s: float = 0.70
+        self._refine_max_turns: int = 3
+        self._refine_max_audio_s: float = 18.0
+        self._refine_max_chars: int = 450
 
         # Confirmation & subtitle session state (memory-only by default)
         self._pending: dict[str, PendingConfirmation] = {}
@@ -1025,6 +1059,7 @@ class TranslationSession:
             self.stop()
 
         self._clear_peer_pending()
+        self._clear_refine_group()
         self.config.local_lang = loc
         self.config.remote_lang = rem
         if not self._injected_vad_a:
@@ -1068,6 +1103,7 @@ class TranslationSession:
             self.stop()
 
         self._clear_peer_pending()
+        self._clear_refine_group()
         self.config.set_scenario(target_scen)
         if not had_models and not was_running:
             self._set_state(PipelineState.IDLE, f"Scenario set to {target_scen.value}")
@@ -1389,6 +1425,7 @@ class TranslationSession:
 
         self._session_start_ts = time.time()
         self._clear_peer_pending()
+        self._clear_refine_group()
         self._drain_worker_queues()
         if self._vad_a is not None:
             self._vad_a.reset()
@@ -1455,6 +1492,7 @@ class TranslationSession:
         """Stop capture/playback streams and pipeline workers cleanly (optionally releasing GPU VRAM)."""
         self.barge_in()
         self._clear_peer_pending()
+        self._clear_refine_group()
         with self._lock:
             self._run_seq += 1
             if not self._running and not self._workers:
@@ -1657,9 +1695,14 @@ class TranslationSession:
             self._enqueue_dir_b(seg, vad_ms)
         return segments
 
+    def _next_utterance_id(self) -> str:
+        with self._lock:
+            self._utterance_seq += 1
+            return f"u_{self._utterance_seq}"
+
     def _enqueue_dir_a(self, seg: SpeechSegment, epoch: int, vad_ms: float) -> None:
         task = _DirATask(
-            utterance_id=uuid.uuid4().hex[:12],
+            utterance_id=self._next_utterance_id(),
             segment=seg,
             epoch=epoch,
             vad_ms=vad_ms,
@@ -1670,7 +1713,7 @@ class TranslationSession:
 
     def _enqueue_dir_b(self, seg: SpeechSegment, vad_ms: float) -> None:
         task = _DirBTask(
-            utterance_id=uuid.uuid4().hex[:12],
+            utterance_id=self._next_utterance_id(),
             segment=seg,
             vad_ms=vad_ms,
             created_ts=time.perf_counter(),
@@ -1708,6 +1751,7 @@ class TranslationSession:
         self.config.loopback_muted = bool(muted)
         if self.config.loopback_muted:
             self._clear_peer_pending()
+            self._clear_refine_group()
             if self._vad_b is not None:
                 self._vad_b.reset()
             self._loopback_rms = 0.0
@@ -1727,6 +1771,12 @@ class TranslationSession:
 
     def set_confirm_before_speak(self, enabled: bool) -> None:
         self.config.confirm_before_speak = bool(enabled)
+
+    def set_context_refine_enabled(self, enabled: bool | None) -> None:
+        """Enable/disable (or reset to scenario default via None) Direction B Pass-2 context refinement."""
+        self.config.context_refine_enabled = None if enabled is None else bool(enabled)
+        if not self.config.effective_context_refine_enabled():
+            self._clear_refine_group()
 
     def set_local_monitor(
         self,
@@ -1904,6 +1954,7 @@ class TranslationSession:
     def clear_subtitles(self) -> None:
         with self._lock:
             self._subtitles.clear()
+        self._clear_refine_group()
 
     def set_record_subtitles(self, enabled: bool, log_path: Path | str | None = None) -> Path | None:
         """Toggle optional disk subtitle recording (strictly OFF by default)."""
@@ -1970,7 +2021,24 @@ class TranslationSession:
 
     def _record_subtitle(self, rec: SubtitleRecord) -> None:
         with self._lock:
-            self._subtitles.append(rec)
+            replaces_ids = tuple(str(x) for x in (getattr(rec, "replaces_ids", ()) or ()) if x)
+            if replaces_ids:
+                replace_set = set(replaces_ids)
+                first_idx: int | None = None
+                kept: list[SubtitleRecord] = []
+                for idx_i, existing in enumerate(self._subtitles):
+                    if existing.utterance_id in replace_set:
+                        if first_idx is None:
+                            first_idx = len(kept)
+                    else:
+                        kept.append(existing)
+                if first_idx is not None:
+                    kept.insert(first_idx, rec)
+                else:
+                    kept.append(rec)
+                self._subtitles = kept
+            else:
+                self._subtitles.append(rec)
             should_log = self.config.record_subtitles
             log_path = self._subtitle_log_path
 
@@ -2619,7 +2687,7 @@ class TranslationSession:
             f"Auto-flushed pending {src_lang} dangling clause after {self._peer_pending_flush_s:.1f}s timeout.",
         )
         self._translate_and_emit_peer(
-            utterance_id=f"peer-flush-{uuid.uuid4().hex[:8]}",
+            utterance_id=self._next_utterance_id(),
             text_a=pend_a,
             text_b=pend_b,
             src_lang=src_lang,
@@ -2628,6 +2696,264 @@ class TranslationSession:
             asr_ms=0.0,
             duration_ms=0.0,
             created_ts=time.perf_counter(),
+            was_forced_or_carried=True,
+        )
+        return True
+
+    def _clear_refine_group(self) -> None:
+        """Cancel any pending Pass-2 context-refinement timer and clear accumulated turns."""
+        with self._refine_lock:
+            timer = self._refine_timer
+            self._refine_timer = None
+            self._refine_gen += 1
+            self._refine_group.clear()
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _arm_refine_timer_locked(self, gen: int, run_seq: int) -> None:
+        old = self._refine_timer
+        self._refine_timer = None
+        if old is not None:
+            try:
+                old.cancel()
+            except Exception:
+                pass
+        delay_s = max(0.05, float(self._refine_pause_s))
+        timer = threading.Timer(delay_s, self._on_refine_timeout, args=(gen, run_seq))
+        timer.daemon = True
+        self._refine_timer = timer
+        timer.start()
+
+    def _dispatch_refine_task(self, gen: int, run_seq: int) -> None:
+        with self._lock:
+            has_workers = bool(self._workers)
+            is_running = self._running
+            cur_seq = self._run_seq
+        if not is_running or self.config.loopback_muted or not self.config.effective_context_refine_enabled():
+            self._clear_refine_group()
+            return
+        if has_workers and run_seq != cur_seq:
+            return
+        if has_workers:
+            # STRICT Pass-1 Priority: skip/defer if live audio tasks are already waiting in queue
+            if not self._dir_b_queue.empty():
+                return
+            refine_task = _DirBRefineTask(
+                refine_gen=gen,
+                run_seq=cur_seq,
+                created_ts=time.perf_counter(),
+            )
+            self._begin_job()
+            try:
+                self._dir_b_queue.put_nowait(refine_task)
+            except queue.Full:
+                self._end_job()
+        else:
+            self._run_context_refine(expected_gen=gen)
+
+    def _on_refine_timeout(self, expected_gen: int, expected_run_seq: int) -> None:
+        with self._refine_lock:
+            if expected_gen != self._refine_gen or len(self._refine_group) < 2:
+                return
+            self._refine_timer = None
+        self._dispatch_refine_task(expected_gen, expected_run_seq)
+
+    def _record_turn_for_refine(self, turn: _RefineTurn) -> None:
+        """Accumulate continuous same-language peer turns and arm idle-queue Pass-2 refinement."""
+        if not self.config.effective_context_refine_enabled():
+            return
+        if self._translator is None or not hasattr(self._translator, "translate_context_refine"):
+            return
+
+        trigger_gen: int | None = None
+        trigger_seq: int = self._run_seq
+        with self._refine_lock:
+            old_timer = self._refine_timer
+            self._refine_timer = None
+            if old_timer is not None:
+                try:
+                    old_timer.cancel()
+                except Exception:
+                    pass
+
+            if self._refine_group:
+                prev = self._refine_group[-1]
+                same_pair = prev.src_lang == turn.src_lang and prev.tgt_lang == turn.tgt_lang
+                est_gap_s = max(0.0, (turn.created_ts - prev.created_ts) - (turn.duration_ms / 1000.0))
+                continuous = same_pair and (
+                    est_gap_s < self._refine_max_gap_s
+                    or turn.was_forced_or_carried
+                    or prev.was_forced_or_carried
+                )
+                proj_audio_s = (
+                    sum(t.duration_ms for t in self._refine_group) + turn.duration_ms
+                ) / 1000.0
+                proj_chars = sum(len(t.text_a or t.text_b) for t in self._refine_group) + len(
+                    turn.text_a or turn.text_b
+                )
+                within_caps = (
+                    len(self._refine_group) < self._refine_max_turns
+                    and proj_audio_s <= self._refine_max_audio_s
+                    and proj_chars <= self._refine_max_chars
+                )
+                if not (continuous and within_caps):
+                    self._refine_group.clear()
+
+            self._refine_group.append(turn)
+            self._refine_gen += 1
+            cur_gen = self._refine_gen
+
+            if len(self._refine_group) >= self._refine_max_turns:
+                trigger_gen = cur_gen
+            elif len(self._refine_group) >= 2:
+                self._arm_refine_timer_locked(cur_gen, trigger_seq)
+
+        if trigger_gen is not None:
+            self._dispatch_refine_task(trigger_gen, trigger_seq)
+
+    def _run_context_refine(self, *, expected_gen: int | None = None) -> bool:
+        """Execute Pass-2 context refinement when idle and atomically replace Pass-1 turns if accepted."""
+        with self._refine_lock:
+            if expected_gen is not None and expected_gen != self._refine_gen:
+                return False
+            if len(self._refine_group) < 2:
+                return False
+            group = list(self._refine_group)
+            self._refine_group.clear()
+            timer = self._refine_timer
+            self._refine_timer = None
+            self._refine_gen += 1
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+        if (
+            not self._running
+            or self._translator is None
+            or self.config.loopback_muted
+            or not self.config.effective_context_refine_enabled()
+            or not hasattr(self._translator, "translate_context_refine")
+        ):
+            return False
+
+        src_lang = group[0].src_lang
+        tgt_lang = group[0].tgt_lang
+        if src_lang != self.remote_lang:
+            return False
+
+        src_pack = self._get_pack_safe(src_lang)
+        mt_rules = src_pack.mt_rules if src_pack is not None else None
+        group_a = [t.text_a for t in group]
+        group_b = [t.text_b for t in group if t.text_b]
+        pass1_outputs = [t.pass1_text for t in group]
+
+        try:
+            res, accepted, reason = self._translator.translate_context_refine(
+                group_a,
+                group_b,
+                pass1_outputs,
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+                glossary=self.glossary,
+                mt_rules=mt_rules,
+            )
+        except TypeError:
+            res, accepted, reason = self._translator.translate_context_refine(
+                group_a,
+                group_b,
+                pass1_outputs,
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+                glossary=self.glossary,
+            )
+        except Exception as exc:
+            self._emit_diagnostic("context_refine_skip", f"Pass-2 context refine error ({exc}); kept Pass-1.")
+            return False
+
+        if not accepted or res is None:
+            self._emit_diagnostic("context_refine_skip", f"Pass-2 context refine rejected ({reason}); kept Pass-1.")
+            return False
+
+        refined_tgt = str(getattr(res, "tgt_text", "") or "").strip()
+        if not refined_tgt or not any(ch.isalnum() for ch in refined_tgt):
+            return False
+
+        joined_p1_tight = "".join(p.strip() for p in pass1_outputs)
+        joined_p1_spaced = " ".join(p.strip() for p in pass1_outputs)
+        if refined_tgt in (joined_p1_tight, joined_p1_spaced):
+            return False
+
+        # Re-check session is still running in the same language after MT finished
+        if not self._running or self.config.loopback_muted or src_lang != self.remote_lang:
+            return False
+
+        def _join_src(parts: list[str]) -> str:
+            out = ""
+            for p in parts:
+                s = (p or "").strip()
+                if not s:
+                    continue
+                if not out:
+                    out = s
+                elif src_pack is not None and hasattr(src_pack, "join_carried_text"):
+                    out = src_pack.join_carried_text(out, s)
+                else:
+                    out = f"{out} {s}".strip()
+            return out
+
+        old_ids = tuple(t.utterance_id for t in group if t.utterance_id)
+        new_id = self._next_utterance_id()
+        merged_src = _join_src([t.src_display for t in group])
+        mt_ms = float(getattr(res, "latency_ms", 0.0))
+        glossary_hits = list(getattr(res, "glossary_hits", []))
+
+        merged_rec = SubtitleRecord(
+            utterance_id=new_id,
+            direction=Direction.DIR_B_MY_TO_ZH,
+            speaker="Caller",
+            source_text=merged_src,
+            translated_text=refined_tgt,
+            timestamp=group[0].timestamp,
+            duration_ms=sum(t.duration_ms for t in group),
+            e2e_ms=mt_ms,
+            src_lang=src_lang,
+            tgt_lang=tgt_lang,
+            replaces_ids=old_ids,
+            is_refined=True,
+        )
+        self._record_subtitle(merged_rec)
+
+        cb_u = self.on_utterance
+        if cb_u is not None:
+            try:
+                cb_u(
+                    UtteranceEvent(
+                        utterance_id=new_id,
+                        direction=Direction.DIR_B_MY_TO_ZH,
+                        src_text=merged_src,
+                        tgt_text=refined_tgt,
+                        glossary_hits=glossary_hits,
+                        vad_ms=0.0,
+                        asr_ms=0.0,
+                        mt_ms=mt_ms,
+                        e2e_ms=mt_ms,
+                        status="refined",
+                        src_lang=src_lang,
+                        tgt_lang=tgt_lang,
+                        replaces_ids=old_ids,
+                        is_refined=True,
+                    )
+                )
+            except Exception:
+                pass
+        self._emit_diagnostic(
+            "context_refine",
+            f"Pass-2 context refined {len(old_ids)} turns -> {new_id} ({mt_ms:.0f}ms).",
         )
         return True
 
@@ -2643,6 +2969,7 @@ class TranslationSession:
         asr_ms: float,
         duration_ms: float,
         created_ts: float,
+        was_forced_or_carried: bool = False,
     ) -> None:
         if not self._running or self._translator is None:
             return
@@ -2727,6 +3054,22 @@ class TranslationSession:
             except Exception:
                 pass
 
+        self._record_turn_for_refine(
+            _RefineTurn(
+                utterance_id=utterance_id,
+                text_a=clean_a,
+                text_b=clean_b,
+                pass1_text=tgt_text,
+                src_display=src_final or src_display,
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+                duration_ms=duration_ms,
+                timestamp=rec.timestamp,
+                created_ts=created_ts,
+                was_forced_or_carried=was_forced_or_carried,
+            )
+        )
+
     def _dir_b_worker(self) -> None:
         while self._running:
             try:
@@ -2739,6 +3082,10 @@ class TranslationSession:
                 if isinstance(task, _DirBFlushTask):
                     if task.run_seq == self._run_seq:
                         self._flush_peer_pending(expected_gen=task.flush_gen)
+                elif isinstance(task, _DirBRefineTask):
+                    # STRICT Pass-1 Priority: never delay an incoming live audio task behind Pass-2
+                    if task.run_seq == self._run_seq and self._dir_b_queue.empty():
+                        self._run_context_refine(expected_gen=task.refine_gen)
                 else:
                     self._process_dir_b_task(task)
             except Exception as exc:
@@ -2753,12 +3100,13 @@ class TranslationSession:
         src_lang = self.remote_lang
         tgt_lang = self.local_lang
         src_pack = self._get_pack_safe(src_lang)
+        peer_pcm = gentle_low_rms_gain(task.segment.pcm_16k)
 
         if self._peer_asr_secondary is not None:
-            raw_for_mt, disp_a, disp_b, asr_ms = self._run_dual_asr_peer(task.segment.pcm_16k, src_lang)
+            raw_for_mt, disp_a, disp_b, asr_ms = self._run_dual_asr_peer(peer_pcm, src_lang)
             src_display = disp_a or disp_b
         else:
-            raw_for_mt, src_display, asr_ms = self._run_asr(self._myanmar_asr, task.segment.pcm_16k, src_lang)
+            raw_for_mt, src_display, asr_ms = self._run_asr(self._myanmar_asr, peer_pcm, src_lang)
             disp_a, disp_b = src_display, ""
 
         if not src_display:
@@ -2894,6 +3242,7 @@ class TranslationSession:
             asr_ms=asr_ms,
             duration_ms=task.segment.duration_ms,
             created_ts=task.created_ts,
+            was_forced_or_carried=bool(prev_a or prev_b or has_tail),
         )
 
     # ------------------------------------------------------------------

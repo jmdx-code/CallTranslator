@@ -44,8 +44,8 @@ class LanguageVadProfile:
     base_hangover_ms: int = 450
     fast_hangover_ms: int = 300
     slow_hangover_ms: int = 550
-    soft_max_s: float = 5.2
-    hard_max_s: float = 8.0
+    soft_max_s: float = 9.0
+    hard_max_s: float = 12.5
     backtrack_window_s: float = 2.2
     min_speech_ms: int = 380
     sov_clause_guard: bool = False
@@ -96,8 +96,8 @@ class LanguageMtSpec:
     backend: str = "hy_mt2"
     model_key: str = "hy_mt3_7b_iq3_gguf"
     n_gpu_layers: int = 99
-    vram_mib: int = 3210  # 3.13 GiB post-V1 peak for Hy-MT3-7B-IQ3_XXS ngl=99 (L2 flags)
-    ctx_size: int = 768
+    vram_mib: int = 3295  # 3.22 GiB post-V1 peak for Hy-MT3-7B-IQ3_XXS ngl=99 (L2 -c 2048)
+    ctx_size: int = 2048
     kv_cache_type: str = "q8_0"
     enable_dual_asr_fusion: bool = False
 

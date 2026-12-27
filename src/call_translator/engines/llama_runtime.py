@@ -186,7 +186,7 @@ class ManagedLlamaServer:
         mmproj_path: Path | str | None = None,
         device: str = "cuda",
         n_gpu_layers: int | None = None,
-        ctx_size: int = 768,
+        ctx_size: int = 2048,
         threads: int = 4,
         parallel: int = 1,
         batch_size: int | None = None,

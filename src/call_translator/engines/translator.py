@@ -6,6 +6,8 @@ import gc
 import re
 import threading
 import time
+import unicodedata
+import urllib.error
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -825,6 +827,129 @@ def _clean_hymt_burmese(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _normalize_digits_ascii(text: str) -> str:
+    """Convert Unicode decimal digits (e.g. Burmese/Arabic-Indic/fullwidth) to ASCII 0-9 for comparison."""
+    out: list[str] = []
+    for ch in text or "":
+        if ch.isdigit() and not ("0" <= ch <= "9"):
+            try:
+                out.append(str(unicodedata.digit(ch)))
+                continue
+            except Exception:
+                pass
+        out.append(ch)
+    return "".join(out)
+
+
+def check_refinement_completeness(
+    pass1_texts: list[str],
+    refined_text: str,
+    glossary_terms: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Zero-VRAM completeness guard for Pass-2 context refinement.
+
+    Rejects refined output if:
+      1. Empty/whitespace;
+      2. Total character ratio < 65% of concatenated Pass-1 (when sum_len >= 16);
+      3. Any digit sequence present across Pass-1 is dropped;
+      4. Any matched glossary target term is dropped.
+    """
+    refined = (refined_text or "").strip()
+    if not refined:
+        return False, "empty_output"
+
+    p1_parts = [(t or "").strip() for t in (pass1_texts or []) if (t or "").strip()]
+    p1_joined = "".join(p1_parts)
+    if len(p1_joined) >= 16:
+        ratio = len(refined) / float(len(p1_joined))
+        if ratio < 0.65:
+            return False, f"length_ratio_too_low:{ratio:.2f}"
+
+    # Digit preservation check across normalized ASCII digits
+    p1_digits = set(re.findall(r"\d+", _normalize_digits_ascii(p1_joined)))
+    if p1_digits:
+        ref_digits = set(re.findall(r"\d+", _normalize_digits_ascii(refined)))
+        missing_digits = sorted(p1_digits - ref_digits)
+        if missing_digits:
+            return False, f"dropped_digits:{','.join(missing_digits)}"
+
+    # Glossary target-term preservation check
+    if glossary_terms:
+        ref_lower = refined.lower()
+        for term in glossary_terms:
+            clean_term = (term or "").strip()
+            if not clean_term:
+                continue
+            if all(ord(c) < 128 for c in clean_term):
+                if clean_term.lower() not in ref_lower:
+                    return False, f"dropped_glossary_term:{clean_term}"
+            else:
+                if clean_term not in refined:
+                    return False, f"dropped_glossary_term:{clean_term}"
+
+    return True, "ok"
+
+
+def _is_context_overflow_error(exc: Exception) -> bool:
+    """Return True when llama-server rejects an oversized prompt with HTTP 400 / context overflow."""
+    if isinstance(exc, urllib.error.HTTPError) and int(getattr(exc, "code", 0) or 0) == 400:
+        return True
+    msg = str(exc).lower()
+    if "http error 400" in msg or "400 bad request" in msg:
+        return True
+    return any(
+        tok in msg
+        for tok in ("exceeds the available context", "context size", "n_ctx", "prompt is too long")
+    )
+
+
+_MIDPOINT_PUNCT = frozenset("。！？!?.\n;；，,、၊။")
+_UNSPACED_LANGS = frozenset({"my", "ja", "zh", "zh-cn", "zh-tw", "yue", "th", "km", "lo"})
+
+
+def _split_text_midpoint_safe(text: str, lang: str) -> tuple[str, str]:
+    """Split an overly long text near its midpoint on a natural punctuation/space boundary."""
+    s = (text or "").strip()
+    n = len(s)
+    if n < 2:
+        return s, ""
+    mid = n // 2
+    lo = max(1, int(n * 0.30))
+    hi = min(n - 1, int(n * 0.70))
+
+    # 1. Nearest punctuation boundary within [30%, 70%]
+    best_idx = -1
+    best_dist = n
+    for idx in range(lo, hi):
+        if s[idx] in _MIDPOINT_PUNCT:
+            dist = abs(idx - mid)
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = idx + 1
+    if best_idx > 0 and best_idx < n:
+        left, right = s[:best_idx].strip(), s[best_idx:].strip()
+        if left and right:
+            return left, right
+
+    # 2. Nearest whitespace boundary within [30%, 70%]
+    if (lang or "").strip().lower() not in _UNSPACED_LANGS:
+        best_ws = -1
+        best_ws_dist = n
+        for idx in range(lo, hi):
+            if s[idx].isspace():
+                dist = abs(idx - mid)
+                if dist < best_ws_dist:
+                    best_ws_dist = dist
+                    best_ws = idx
+        if best_ws > 0 and best_ws < n:
+            left, right = s[:best_ws].strip(), s[best_ws:].strip()
+            if left and right:
+                return left, right
+
+    # 3. Hard midpoint fallback
+    return s[:mid].strip(), s[mid:].strip()
+
+
 def _repair_near_miss_glossary_term(output: str, target_term: str) -> str:
     """If an injected long Burmese glossary term had a 1-2 char typo in LLM output, snap it exact."""
     if not output or not target_term or target_term in output or len(target_term) < 6:
@@ -873,7 +998,7 @@ class HyMT2Translator:
         model_path: Path | str | None = None,
         model_key: str | None = None,
         n_gpu_layers: int | None = None,
-        ctx_size: int = 768,
+        ctx_size: int = 2048,
         threads: int = 4,
         kv_cache_type: str = "q8_0",
         flash_attn: bool = True,
@@ -1155,6 +1280,7 @@ class HyMT2Translator:
         mt_rules: Any | None = None,
         mt_prompt_hint: str | None = None,
         post_rule_fn: Callable[[str], str] | None = None,
+        _split_depth: int = 0,
     ) -> TranslationResult:
         """Direct single-hop multilingual translation across all Hy-MT2 languages."""
         t0 = time.perf_counter()
@@ -1166,29 +1292,63 @@ class HyMT2Translator:
 
         sys_hint, user_hint = self._extract_prompt_hints(mt_rules, mt_prompt_hint)
 
-        if src == "zh" and tgt == "my" and not sys_hint and not user_hint:
-            res_a = self.translate_zh_to_my(clean, glossary=glossary, beam_size=beam_size)
-            tgt_text = post_rule_fn(res_a.tgt_my) if post_rule_fn is not None else res_a.tgt_my
-            return TranslationResult(
-                src_lang="zh",
-                tgt_lang="my",
-                src_text=res_a.src_zh,
-                tgt_text=tgt_text,
-                en_pivot=res_a.en_pivot,
-                glossary_hits=list(res_a.glossary_hits),
-                latency_ms=res_a.latency_ms,
-            )
-        if src == "my" and tgt == "zh" and not sys_hint and not user_hint:
-            res_b = self.translate_my_to_zh(clean, glossary=glossary, beam_size=beam_size)
-            tgt_text = post_rule_fn(res_b.tgt_zh) if post_rule_fn is not None else res_b.tgt_zh
-            return TranslationResult(
-                src_lang="my",
-                tgt_lang="zh",
-                src_text=res_b.src_my_merged,
-                tgt_text=tgt_text,
-                glossary_hits=list(res_b.glossary_hits),
-                latency_ms=res_b.latency_ms,
-            )
+        if src == "zh" and tgt == "my" and not sys_hint and not user_hint and _split_depth == 0:
+            try:
+                res_a = self.translate_zh_to_my(clean, glossary=glossary, beam_size=beam_size)
+                tgt_text = post_rule_fn(res_a.tgt_my) if post_rule_fn is not None else res_a.tgt_my
+                return TranslationResult(
+                    src_lang="zh",
+                    tgt_lang="my",
+                    src_text=res_a.src_zh,
+                    tgt_text=tgt_text,
+                    en_pivot=res_a.en_pivot,
+                    glossary_hits=list(res_a.glossary_hits),
+                    latency_ms=res_a.latency_ms,
+                )
+            except Exception as exc:
+                if not _is_context_overflow_error(exc) or len(clean) < 24:
+                    raise
+                left, right = _split_text_midpoint_safe(clean, src)
+                if not left or not right:
+                    raise
+                r1 = self.translate(left, src, tgt, glossary=glossary, beam_size=beam_size, mt_rules=mt_rules, mt_prompt_hint=mt_prompt_hint, post_rule_fn=post_rule_fn, _split_depth=1)
+                r2 = self.translate(right, src, tgt, glossary=glossary, beam_size=beam_size, mt_rules=mt_rules, mt_prompt_hint=mt_prompt_hint, post_rule_fn=post_rule_fn, _split_depth=1)
+                return TranslationResult(
+                    src_lang="zh",
+                    tgt_lang="my",
+                    src_text=clean,
+                    tgt_text=" ".join(p for p in (r1.tgt_text, r2.tgt_text) if p).strip(),
+                    glossary_hits=list(dict.fromkeys([*r1.glossary_hits, *r2.glossary_hits])),
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                )
+        if src == "my" and tgt == "zh" and not sys_hint and not user_hint and _split_depth == 0:
+            try:
+                res_b = self.translate_my_to_zh(clean, glossary=glossary, beam_size=beam_size)
+                tgt_text = post_rule_fn(res_b.tgt_zh) if post_rule_fn is not None else res_b.tgt_zh
+                return TranslationResult(
+                    src_lang="my",
+                    tgt_lang="zh",
+                    src_text=res_b.src_my_merged,
+                    tgt_text=tgt_text,
+                    glossary_hits=list(res_b.glossary_hits),
+                    latency_ms=res_b.latency_ms,
+                )
+            except Exception as exc:
+                if not _is_context_overflow_error(exc) or len(clean) < 24:
+                    raise
+                left, right = _split_text_midpoint_safe(clean, src)
+                if not left or not right:
+                    raise
+                r1 = self.translate(left, src, tgt, glossary=glossary, beam_size=beam_size, mt_rules=mt_rules, mt_prompt_hint=mt_prompt_hint, post_rule_fn=post_rule_fn, _split_depth=1)
+                r2 = self.translate(right, src, tgt, glossary=glossary, beam_size=beam_size, mt_rules=mt_rules, mt_prompt_hint=mt_prompt_hint, post_rule_fn=post_rule_fn, _split_depth=1)
+                return TranslationResult(
+                    src_lang="my",
+                    tgt_lang="zh",
+                    src_text=clean,
+                    tgt_text="".join(p for p in (r1.tgt_text, r2.tgt_text) if p).strip(),
+                    glossary_hits=list(dict.fromkeys([*r1.glossary_hits, *r2.glossary_hits])),
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                )
         if src == tgt:
             return TranslationResult(src_lang=src, tgt_lang=tgt, src_text=clean, tgt_text=clean, latency_ms=0.0)
 
@@ -1240,11 +1400,47 @@ class HyMT2Translator:
                     f"{hint_prefix}Translate the following segment into {tgt_en_name}, without additional explanation.\n\n{working_src}"
                 )
 
-        raw_out = self._invoke_call(
-            prompt,
-            max_tokens=self._estimate_max_tokens(working_src, tgt, src),
-            system_prompt=sys_hint,
-        )
+        try:
+            raw_out = self._invoke_call(
+                prompt,
+                max_tokens=self._estimate_max_tokens(working_src, tgt, src),
+                system_prompt=sys_hint,
+            )
+        except Exception as exc:
+            if _is_context_overflow_error(exc) and _split_depth < 2 and len(working_src) >= 24:
+                left, right = _split_text_midpoint_safe(working_src, src)
+                if left and right:
+                    r1 = self.translate(
+                        left,
+                        src_lang=src,
+                        tgt_lang=tgt,
+                        glossary=glossary,
+                        mt_rules=mt_rules,
+                        mt_prompt_hint=mt_prompt_hint,
+                        post_rule_fn=post_rule_fn,
+                        _split_depth=_split_depth + 1,
+                    )
+                    r2 = self.translate(
+                        right,
+                        src_lang=src,
+                        tgt_lang=tgt,
+                        glossary=glossary,
+                        mt_rules=mt_rules,
+                        mt_prompt_hint=mt_prompt_hint,
+                        post_rule_fn=post_rule_fn,
+                        _split_depth=_split_depth + 1,
+                    )
+                    joiner = "" if tgt in _UNSPACED_LANGS else " "
+                    merged_tgt = joiner.join(p for p in (r1.tgt_text, r2.tgt_text) if p).strip()
+                    return TranslationResult(
+                        src_lang=src,
+                        tgt_lang=tgt,
+                        src_text=working_src,
+                        tgt_text=merged_tgt,
+                        glossary_hits=list(dict.fromkeys([*hits, *r1.glossary_hits, *r2.glossary_hits])),
+                        latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    )
+            raise
         out_text = _clean_hymt_general(raw_out, tgt_lang=tgt)
 
         for entry in matched_rules:
@@ -1398,11 +1594,26 @@ class HyMT2Translator:
             )
 
         ref_src = cand_a if len(cand_a) >= len(cand_b) else cand_b
-        raw_out = self._invoke_call(
-            prompt,
-            max_tokens=self._estimate_max_tokens(ref_src, tgt, src),
-            system_prompt=sys_hint,
-        )
+        try:
+            raw_out = self._invoke_call(
+                prompt,
+                max_tokens=self._estimate_max_tokens(ref_src, tgt, src),
+                system_prompt=sys_hint,
+            )
+        except Exception as exc:
+            if _is_context_overflow_error(exc):
+                # Safe context-overflow fallback: halve prompt size via single-ASR (which also midpoint-splits if needed)
+                primary_cand = cand_a if len(cand_a) >= len(cand_b) else cand_b
+                return self.translate(
+                    primary_cand,
+                    src_lang=src,
+                    tgt_lang=tgt,
+                    glossary=glossary,
+                    mt_rules=mt_rules,
+                    mt_prompt_hint=mt_prompt_hint,
+                    post_rule_fn=post_rule_fn,
+                )
+            raise
         out_text = _clean_hymt_general(raw_out, tgt_lang=tgt)
 
         for src_term, tgt_term in hint_pairs:
@@ -1427,6 +1638,181 @@ class HyMT2Translator:
             glossary_hits=list(dict.fromkeys(hits)),
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )
+
+    def translate_context_refine(
+        self,
+        group_a: list[str],
+        group_b: list[str],
+        pass1_outputs: list[str],
+        src_lang: str,
+        tgt_lang: str,
+        glossary: GlossaryStore | None = None,
+        *,
+        mt_rules: Any | None = None,
+        post_rule_fn: Callable[[str], str] | None = None,
+    ) -> tuple[TranslationResult | None, bool, str]:
+        """Pass-2 opportunistic cross-turn context refinement with strict completeness guard.
+
+        Uses Hy-MT3's official P2a Personalization template with an explicit zero-omission rule,
+        dynamic max_tokens proportional to Pass-1 outputs, and `check_refinement_completeness(...)`.
+        Returns `(result_or_none, accepted, reason)` — never raises on overflow/timeout.
+        """
+        t0 = time.perf_counter()
+        src = (src_lang or "").strip().lower()
+        tgt = (tgt_lang or "").strip().lower()
+        if src == tgt:
+            return None, False, "same_language"
+
+        sep = "" if src in _UNSPACED_LANGS else " "
+        norm_a_parts: list[str] = []
+        norm_b_parts: list[str] = []
+        hits: list[str] = []
+        for a in group_a or []:
+            na, ha = self._normalize_src_text(a, src, glossary)
+            if na:
+                norm_a_parts.append(na)
+                hits.extend(ha)
+        for b in group_b or []:
+            nb, hb = self._normalize_src_text(b, src, glossary)
+            if nb:
+                norm_b_parts.append(nb)
+                hits.extend(hb)
+
+        joined_a = sep.join(norm_a_parts).strip()
+        joined_b = sep.join(norm_b_parts).strip()
+        if not joined_a and not joined_b:
+            return None, False, "empty_source"
+
+        n_turns = max(len([x for x in (group_a or []) if (x or "").strip()]), len([x for x in (pass1_outputs or []) if (x or "").strip()]), 1)
+        src_zh_name, src_en_name = _resolve_hy_mt2_lang_names(src, mt_rules=mt_rules)
+        tgt_zh_name, tgt_en_name = _resolve_hy_mt2_lang_names(tgt, mt_rules=None if tgt == "zh" else mt_rules)
+        sys_hint, user_hint = self._extract_prompt_hints(mt_rules, None)
+
+        direction = make_glossary_direction(src, tgt)
+        combined_scan = f"{joined_a}\n{joined_b}"
+        p1_joined = "".join((x or "").strip() for x in (pass1_outputs or []))
+        hint_pairs: list[tuple[str, str]] = []
+        seen_src_terms: set[str] = set()
+        required_glossary_terms: list[str] = []
+        if glossary is not None:
+            for entry in sorted(
+                glossary.list_entries(direction, enabled_only=True),
+                key=lambda e: len(e.src_term),
+                reverse=True,
+            ):
+                if entry.src_term in combined_scan or entry.src_term.lower() in combined_scan.lower():
+                    if entry.src_term not in seen_src_terms:
+                        hint_pairs.append((entry.src_term, entry.tgt_term))
+                        seen_src_terms.add(entry.src_term)
+                    if entry.tgt_term and (entry.tgt_term in p1_joined or entry.tgt_term.lower() in p1_joined.lower()):
+                        required_glossary_terms.append(entry.tgt_term)
+            if src == "my" and tgt == "zh":
+                for entry in glossary.list_entries(GlossaryDirection.ZH_TO_MY, enabled_only=True):
+                    if entry.tgt_term in combined_scan and entry.tgt_term not in seen_src_terms:
+                        hint_pairs.append((entry.tgt_term, entry.src_term))
+                        seen_src_terms.add(entry.tgt_term)
+                        if entry.src_term and entry.src_term in p1_joined:
+                            required_glossary_terms.append(entry.src_term)
+
+        has_dual = bool(joined_a and joined_b and re.sub(r"\s+", "", joined_a) != re.sub(r"\s+", "", joined_b))
+        if tgt == "zh":
+            if has_dual:
+                task_lines = [
+                    f"1、以上为同一位说话人连续说出的{n_turns}句{src_zh_name}口语的两份自动语音识别候选，可能存在同音错字、漏字或误听。",
+                    "2、请结合前后句完整语境互相校对两份候选，统一称谓与术语并隐式纠正语音识别错误，避免对明显错词生硬直译。",
+                    "3、请完整翻译全部内容，绝不可遗漏、省略或跳过任何一句或细节，译文须自然流畅、忠实原意。",
+                ]
+                src_block = f"【待翻译文本】\n识别A：{joined_a}\n识别B：{joined_b}"
+                tail_instr = "将【待翻译文本】合并翻译为简体中文，只需要输出最终翻译后的结果，不要输出识别A、识别B或任何额外解释。"
+            else:
+                single_src = joined_a or joined_b
+                task_lines = [
+                    f"1、以上为同一位说话人连续说出的{n_turns}句{src_zh_name}口语语音识别文本。",
+                    "2、请结合前后句完整语境统一指代与术语，完整翻译全部内容，绝不可遗漏、省略或跳过任何一句或细节。",
+                ]
+                src_block = f"【待翻译文本】\n{single_src}"
+                tail_instr = "将【待翻译文本】翻译为简体中文，只需要输出最终翻译后的结果，不要额外解释。"
+            next_idx = len(task_lines) + 1
+            if user_hint:
+                task_lines.append(f"{next_idx}、{user_hint}")
+                next_idx += 1
+            if hint_pairs:
+                term_str = "；".join(f"{s} 翻译成 {t}" for s, t in hint_pairs[:12])
+                task_lines.append(f"{next_idx}、参考术语对照：{term_str}。")
+                next_idx += 1
+            task_lines.append(f"{next_idx}、{tail_instr}")
+            prompt = f"{src_block}\n\n【翻译任务】\n" + "\n".join(task_lines)
+        else:
+            if has_dual:
+                task_lines = [
+                    f"1. The above are two ASR transcripts of {n_turns} consecutive spoken {src_en_name} sentences from the same speaker, which may contain homophone errors or omissions.",
+                    "2. Cross-check both transcripts using full surrounding context, unify names/terminology, and implicitly repair ASR errors without literal mistranslation.",
+                    f"3. Translate ALL clauses completely into natural {tgt_en_name} without summarizing, omitting, or skipping any sentence or detail.",
+                ]
+                src_block = f"[Source Text]\nTranscript A: {joined_a}\nTranscript B: {joined_b}"
+                tail_instr = f"Merge and translate the [Source Text] into {tgt_en_name}. Output ONLY the final translation without Transcript A/B labels or extra explanation."
+            else:
+                single_src = joined_a or joined_b
+                task_lines = [
+                    f"1. The above are {n_turns} consecutive spoken {src_en_name} sentences from the same speaker.",
+                    f"2. Use full cross-sentence context to unify references and terminology, and translate ALL clauses completely into natural {tgt_en_name} without omitting any sentence or detail.",
+                ]
+                src_block = f"[Source Text]\n{single_src}"
+                tail_instr = f"Translate the [Source Text] into {tgt_en_name}. Output ONLY the final translation without extra explanation."
+            next_idx = len(task_lines) + 1
+            if user_hint:
+                task_lines.append(f"{next_idx}. {user_hint}")
+                next_idx += 1
+            if hint_pairs:
+                term_str = "; ".join(f"{s} -> {t}" for s, t in hint_pairs[:12])
+                task_lines.append(f"{next_idx}. Reference terminology: {term_str}.")
+                next_idx += 1
+            task_lines.append(f"{next_idx}. {tail_instr}")
+            prompt = f"{src_block}\n\n[Translation Tasks]\n" + "\n".join(task_lines)
+
+        p1_len_sum = sum(len((x or "").strip()) for x in (pass1_outputs or []))
+        max_tok = min(512, max(160, int(p1_len_sum * 1.6) + 64))
+        if tgt != "zh":
+            ref_src = joined_a if len(joined_a) >= len(joined_b) else joined_b
+            max_tok = min(512, max(max_tok, self._estimate_max_tokens(ref_src, tgt, src)))
+
+        try:
+            raw_out = self._invoke_call(prompt, max_tokens=max_tok, system_prompt=sys_hint)
+        except Exception as exc:
+            return None, False, f"error:{type(exc).__name__}"
+
+        out_text = _clean_hymt_general(raw_out, tgt_lang=tgt)
+        for src_term, tgt_term in hint_pairs:
+            if tgt == "my":
+                out_text = _repair_near_miss_glossary_term(out_text, tgt_term)
+            if tgt_term in out_text:
+                hits.append(f"{src_term}->{tgt_term}")
+
+        if glossary is not None:
+            out_text, boundary_hits = glossary.apply_boundary_replacements(out_text, direction)
+            hits.extend(boundary_hits)
+
+        final_text = _sanitize_anchors(out_text)
+        if post_rule_fn is not None:
+            final_text = post_rule_fn(final_text)
+
+        accepted, reason = check_refinement_completeness(
+            pass1_outputs,
+            final_text,
+            glossary_terms=list(dict.fromkeys(required_glossary_terms)),
+        )
+        if not accepted:
+            return None, False, reason
+
+        res = TranslationResult(
+            src_lang=src,
+            tgt_lang=tgt,
+            src_text=joined_a or joined_b,
+            tgt_text=final_text,
+            glossary_hits=list(dict.fromkeys(hits)),
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        )
+        return res, True, "ok"
 
     def back_translate(
         self,

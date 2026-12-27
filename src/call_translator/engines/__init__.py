@@ -39,6 +39,7 @@ if TYPE_CHECKING:
         TranslationResult,
         ZhToMyResult,
         can_use_hy_mt2,
+        check_refinement_completeness,
     )
     from .tts import (
         DEFAULT_F5_REF_TEXT,
@@ -78,6 +79,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "TranslationResult": (".translator", "TranslationResult"),
     "ZhToMyResult": (".translator", "ZhToMyResult"),
     "can_use_hy_mt2": (".translator", "can_use_hy_mt2"),
+    "check_refinement_completeness": (".translator", "check_refinement_completeness"),
     "DEFAULT_F5_REF_TEXT": (".tts", "DEFAULT_F5_REF_TEXT"),
     "F5MyanmarTtsEngine": (".tts", "F5MyanmarTtsEngine"),
     "MmsCpuTtsEngine": (".tts", "MmsCpuTtsEngine"),
@@ -115,6 +117,7 @@ __all__ = [
     "can_use_crisp_asr",
     "can_use_hy_mt2",
     "can_use_qwen3_asr",
+    "check_refinement_completeness",
     "clean_burmese_text",
     "clean_qwen3_asr_output",
     "create_tts_engine",
