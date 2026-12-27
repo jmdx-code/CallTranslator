@@ -22,8 +22,14 @@ from PySide6.QtWidgets import (
 
 from ..audio.devices import DeviceInventory, enumerate_devices, refresh_devices
 from ..core.config import AppConfig, load_config
-from ..core.model_paths import ALL_MODEL_SPECS, download_missing_models, inspect_required_models
-from ..core.types import SessionMode
+from ..core.model_paths import (
+    ALL_MODEL_SPECS,
+    download_missing_models,
+    inspect_required_models,
+    resolve_model_status,
+)
+from ..core.types import USAGE_SCENARIO_LABELS_ZH, SessionMode, UsageScenario, normalize_usage_scenario
+from ..languages.planner import plan_scenario
 from ..languages.registry import get_language_profile
 from .model_manager_dialog import ModelManagerDialog
 
@@ -31,12 +37,16 @@ _TIER_ZH_MAP: dict[str, str] = {
     "flagship": "旗舰档",
     "low_vram": "省显存档",
     "cpu_fallback": "CPU 备用",
+    "ultra": "旗舰极准",
+    "balanced": "均衡推荐",
+    "lite": "省显存轻快",
 }
 
 _SOURCE_ZH_MAP: dict[str, str] = {
     "app_models": "随包内置",
     "bundled": "随包内置",
     "bench_models": "本地目录",
+    "dev_local": "本机已缓存",
     "hf_cache": "本机缓存",
     "missing": "未下载",
 }
@@ -73,6 +83,7 @@ class SetupWizardDialog(QDialog):
         local_lang: str | None = None,
         remote_lang: str | None = None,
         listen_only: bool | None = None,
+        scenario: UsageScenario | SessionMode | str | None = None,
         can_reinit_audio: bool = True,
         parent: QWidget | None = None,
     ):
@@ -81,11 +92,13 @@ class SetupWizardDialog(QDialog):
         self._config = config or load_config()
         self._local_lang = (local_lang or self._config.local_lang or "zh").strip().lower() or "zh"
         self._remote_lang = (remote_lang or self._config.remote_lang or "my").strip().lower() or "my"
-        self._listen_only = (
-            (self._config.session_mode == SessionMode.LISTEN_ONLY)
-            if listen_only is None
-            else bool(listen_only)
-        )
+        if scenario is not None:
+            self._scenario = normalize_usage_scenario(scenario)
+        elif listen_only is not None:
+            self._scenario = UsageScenario.LISTEN_ONLY if listen_only else UsageScenario.BIDIRECTIONAL
+        else:
+            self._scenario = self._config.effective_scenario
+        self._listen_only = self._scenario == UsageScenario.LISTEN_ONLY
         loc_zh = _lang_zh_short(self._local_lang)
         rem_zh = _lang_zh_short(self._remote_lang)
         self.setWindowTitle(f"通话翻译助手 ({loc_zh} ↔ {rem_zh}) — 新手声卡与环境 4 步向导")
@@ -102,12 +115,21 @@ class SetupWizardDialog(QDialog):
         self.refresh_status(force_audio_reinit=False)
 
     def _inspect_active_models(self):
-        return inspect_required_models(
-            self._local_lang,
-            self._remote_lang,
-            listen_only=self._listen_only,
-            tier=self._config.model_tier,
-        )
+        try:
+            plan = plan_scenario(
+                self._remote_lang,
+                self._scenario,
+                requested_tier=self._config.quality_tier,
+                local_lang=self._local_lang,
+            )
+            return [resolve_model_status(k) for k in plan.required_model_keys]
+        except Exception:
+            return inspect_required_models(
+                self._local_lang,
+                self._remote_lang,
+                listen_only=self._listen_only,
+                tier=self._config.model_tier,
+            )
 
     def _build_ui(self) -> None:
         loc_zh = _lang_zh_short(self._local_lang)
@@ -331,7 +353,8 @@ class SetupWizardDialog(QDialog):
             config=self._config,
             local_lang=self._local_lang,
             remote_lang=self._remote_lang,
-            listen_only=self._listen_only,
+            scenario=self._scenario,
+            quality_tier=self._config.quality_tier,
             parent=self,
         )
         dlg.models_updated.connect(self.refresh_model_table)

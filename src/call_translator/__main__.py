@@ -20,8 +20,10 @@ bootstrap_portable_env()
 from .core.compliance import audit_environment, configure_offline_env, ensure_std_streams, install_f5_stubs
 from .core.config import load_config
 from .core.model_paths import all_required_models_cached, inspect_all_models, inspect_required_models
-from .core.types import ModelTier, SessionMode
+from .core.types import ModelTier, SessionMode, UsageScenario
 from .core.updater import check_pending_rollback_on_direct_launch, confirm_update_healthy
+from .core.vram import probe_gpu_vram
+from .languages.planner import plan_scenario
 
 
 def run_preflight_check() -> int:
@@ -56,6 +58,25 @@ def run_preflight_check() -> int:
     inv = enumerate_devices(force_refresh=False)
     rec = inv.recommended_defaults()
     total_vram, used_vram, _ = query_gpu_vram_mib()
+    gpu_info = probe_gpu_vram()
+    scen = cfg.effective_scenario
+    try:
+        plan = plan_scenario(
+            cfg.remote_lang,
+            scen,
+            available_vram_mib=gpu_info.free_mib,
+            requested_tier=cfg.quality_tier,
+            local_lang=cfg.local_lang,
+        )
+        plan_summary = {
+            "selected_tier": plan.selected_tier,
+            "recipe": plan.recipe_display_zh,
+            "uses_dual_asr": plan.uses_dual_asr,
+            "estimated_vram_mib": plan.estimated_vram_mib,
+            "required_model_keys": list(plan.required_model_keys),
+        }
+    except Exception:
+        plan_summary = None
 
     summary = {
         "version": __version__,
@@ -68,8 +89,11 @@ def run_preflight_check() -> int:
         "stub_issues": audit.stub_issues,
         "local_lang": cfg.local_lang,
         "remote_lang": cfg.remote_lang,
-        "session_mode": cfg.session_mode.value,
+        "usage_scenario": scen.value,
+        "session_mode": scen.value,
+        "quality_tier": cfg.quality_tier,
         "model_tier": cfg.model_tier.value,
+        "execution_plan": plan_summary,
         "required_models_cached": f"{req_cached_count}/{len(req_models)}",
         "required_models": [
             {
@@ -99,7 +123,13 @@ def run_preflight_check() -> int:
             "recommended_loopback": rec["loopback"].name if rec["loopback"] else None,
             "recommended_monitor": rec["monitor"].name if rec["monitor"] else None,
         },
-        "gpu_vram_mib": {"total": total_vram, "used": used_vram},
+        "gpu_vram_mib": {
+            "gpu_name": gpu_info.gpu_name,
+            "total": total_vram if total_vram > 0 else gpu_info.total_mib,
+            "used": used_vram if used_vram >= 0 else gpu_info.used_mib,
+            "free": gpu_info.free_mib,
+            "safe_budget": gpu_info.safe_budget_mib,
+        },
     }
     _safe_print_json(summary)
     return 0 if audit.ok else 1

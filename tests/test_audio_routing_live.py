@@ -424,8 +424,7 @@ def test_translation_session_e2e_injection_echo_confirm_and_export(tmp_path: Pat
     finally:
         session.close()
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        clear_torch_cache_if_loaded()
 
     time.sleep(0.3)
     vram_after_close = _query_gpu_used_mib()

@@ -530,7 +530,9 @@ def test_dialogs_setup_diagnostics_and_glossary_walkthrough(
         wizard.show()
         _pump_events(qt_app, 0.05)
         assert "Voicemod" in wizard.lbl_cable_status.text() or "虚拟声卡" in wizard.lbl_cable_status.text()
-        expected_keys = get_required_models_for_pair("zh", "my", listen_only=False, tier=ModelTier.FLAGSHIP)
+        from call_translator.languages.planner import plan_scenario
+
+        expected_keys = plan_scenario("my", "bidirectional").required_model_keys
         assert wizard.tbl_models.rowCount() == len(expected_keys)
         has_local_models = (get_app_root() / "bench" / "models").is_dir()
         if has_local_models:
@@ -913,16 +915,16 @@ def test_dynamic_language_switching_overlay_glossary_model_manager_and_updater(
         assert pair_g_path.name == "glossary_en_zh.json"
         assert not (portable_root / "data" / "glossary.json").exists()
 
-        # Dynamic set_language_pair on GlossaryEditorDialog
-        g_dlg2 = GlossaryEditorDialog(GlossaryStore.for_pair("zh", "en"), local_lang="zh", remote_lang="en")
+        # Dynamic set_language_pair on GlossaryEditorDialog (v0.4.0 isolates glossaries per language: glossaries/<lang>.json)
+        g_dlg2 = GlossaryEditorDialog(GlossaryStore.for_language("en"), local_lang="zh", remote_lang="en")
         try:
             g_dlg2.set_language_pair("ja", "ko")
             assert "日语" in g_dlg2.windowTitle() and "韩语" in g_dlg2.windowTitle()
-            assert "glossary_ja_ko.json" in g_dlg2.lbl_path.text()
+            assert "ko.json" in g_dlg2.lbl_path.text()
         finally:
             g_dlg2.close()
 
-        # 4. btn_model_manager opens ModelManagerDialog showing active-pair minimal models
+        # 4. btn_model_manager opens ModelManagerDialog showing active-pair scenario plan models
         opened_mm: list[tuple[str, ...]] = []
         orig_mm_exec = ModelManagerDialog.exec
 
@@ -933,7 +935,10 @@ def test_dynamic_language_switching_overlay_glossary_model_manager_and_updater(
         monkeypatch.setattr(ModelManagerDialog, "exec", _capture_mm_exec)
         win.btn_model_manager.click()
         _pump_events(qt_app, 0.03)
-        assert opened_mm == [("qwen3_asr_0_6b_gguf", "hy_mt2_1_8b_gguf", "piper_en_us_onnx")]
+        assert len(opened_mm) == 1
+        assert "qwen3_asr_0_6b_gguf" in opened_mm[0]
+        assert "piper_en_us_onnx" in opened_mm[0]
+        assert any(k in opened_mm[0] for k in ("hy_mt2_7b_iq3_gguf", "hy_mt2_1_8b_gguf"))
         monkeypatch.setattr(ModelManagerDialog, "exec", orig_mm_exec)
 
         # 5. btn_check_update -> local HTTP manifest -> confirm -> download -> SHA-256 -> stage

@@ -9,7 +9,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import soundfile as sf
@@ -287,11 +287,14 @@ class MyanmarTTSEngine:
         speed: float = 1.0,
         model_dir: Path | str | None = None,
         vocos_dir: Path | str | None = None,
+        text_preprocessor: Callable[[str], str] | None = None,
+        preprocessor: Callable[[str], str] | None = None,
     ):
         chosen = str(backend).strip().lower()
         if chosen not in ("f5", "mms"):
             raise ValueError(f"Unsupported TTS backend: {backend!r}. Expected 'f5' or 'mms'.")
         self.backend = chosen
+        self._text_preprocessor = text_preprocessor or preprocessor
 
         if chosen == "f5":
             if can_use_f5_onnx(model_dir):
@@ -303,24 +306,36 @@ class MyanmarTTSEngine:
                     model_dir=model_dir,
                 )
             else:
-                self._impl = F5MyanmarTtsEngine(
-                    device=device,
-                    steps=steps,
-                    cfg_strength=cfg_strength,
-                    speed=speed,
-                    model_dir=model_dir,
-                    vocos_dir=vocos_dir,
-                )
+                try:
+                    self._impl = F5MyanmarTtsEngine(
+                        device=device,
+                        steps=steps,
+                        cfg_strength=cfg_strength,
+                        speed=speed,
+                        model_dir=model_dir,
+                        vocos_dir=vocos_dir,
+                    )
+                except ModuleNotFoundError as exc:
+                    raise FileNotFoundError(
+                        "F5-Myanmar ONNX 模型未就绪（当前零 PyTorch 运行环境仅支持 ONNX TTS 模型）。"
+                    ) from exc
             self.device = self._impl.device
         else:
             if can_use_mms_onnx("my", model_dir):
                 self._impl = MmsOnnxTtsEngine(lang_code="my", model_dir=model_dir)
             else:
-                self._impl = MmsCpuTtsEngine(model_dir=model_dir)
+                try:
+                    self._impl = MmsCpuTtsEngine(model_dir=model_dir)
+                except ModuleNotFoundError as exc:
+                    raise FileNotFoundError(
+                        "MMS-Myanmar ONNX 模型未就绪（当前零 PyTorch 运行环境仅支持 ONNX TTS 模型）。"
+                    ) from exc
             self.device = "cpu"
 
     def synthesize(self, my_text: str, steps: int | None = None) -> TTSResult:
-        return self._impl.synthesize(my_text, steps=steps)
+        prep = getattr(self, "_text_preprocessor", None)
+        text_in = prep(my_text) if prep is not None else my_text
+        return self._impl.synthesize(text_in, steps=steps)
 
     def close(self) -> None:
         self._impl.close()

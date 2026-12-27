@@ -5,6 +5,9 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import tempfile
+import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -12,7 +15,7 @@ from typing import Any, Callable, Iterable
 from .compliance import configure_offline_env
 from .config import get_app_root, load_config
 from .portable import get_cache_dir, get_models_dir, is_strict_portable_mode
-from .types import ModelArtifactStatus, ModelTier
+from .types import ModelArtifactStatus, ModelTier, UsageScenario, normalize_usage_scenario
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +30,7 @@ class ModelSpec:
     is_custom_repo: bool = False
     hf_subpath: str = ""
     zh_name: str = ""
+    direct_archive_url: str = ""
 
 
 MODEL_SPECS: tuple[ModelSpec, ...] = (
@@ -318,6 +322,272 @@ _EXTRA_SPEC_LIST: tuple[ModelSpec, ...] = (
         size_hint_mb=140,
         zh_name="俄语备用发音模型 (MMS-TTS)",
     ),
+    ModelSpec(
+        key="hy_mt2_7b_iq3_gguf",
+        repo_id="unsloth/Hy-MT2-7B-GGUF",
+        description="Flagship Direct Multilingual Translator (Hy-MT2-7B UD-IQ3_XXS GGUF)",
+        required_files=("Hy-MT2-7B-UD-IQ3_XXS.gguf",),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value),
+        aliases=("hy_mt2_7b", "hy_mt2_7b_iq3", "hymt2_7b"),
+        size_hint_mb=2982,
+        zh_name="旗舰多语种翻译模型 (Hy-MT2 7B IQ3_XXS)",
+    ),
+    ModelSpec(
+        key="crispasr_runtime",
+        repo_id="CrispStrobe/CrispASR",
+        description="CrispASR Vulkan Runtime (Windows x86_64, MIT)",
+        required_files=(
+            "crispasr.exe",
+            "crispasr.dll",
+            "ggml.dll",
+            "ggml-base.dll",
+            "ggml-cpu.dll",
+            "ggml-vulkan.dll",
+            "whisper.dll",
+        ),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value),
+        aliases=("crispasr", "crispasr_vulkan", "crispasr-windows-x86_64-vulkan"),
+        size_hint_mb=40,
+        zh_name="CrispASR Vulkan 推理引擎 (OmniASR 专用)",
+        direct_archive_url="https://github.com/CrispStrobe/CrispASR/releases/latest/download/crispasr-windows-x86_64-vulkan.zip",
+    ),
+    ModelSpec(
+        key="omniasr_llm_1b_gguf",
+        repo_id="cstr/omniasr-llm-1b-GGUF",
+        description="Secondary High-Accuracy Multilingual ASR (OmniASR-LLM-1B Q4_K GGUF)",
+        required_files=("omniasr-llm-1b-q4_k.gguf",),
+        required_tiers=(ModelTier.FLAGSHIP.value,),
+        aliases=("omniasr_1b", "omniasr_llm_1b"),
+        size_hint_mb=1375,
+        zh_name="第二路语音识别旗舰模型 (OmniASR-LLM 1B)",
+    ),
+    ModelSpec(
+        key="omniasr_llm_300m_gguf",
+        repo_id="cstr/omniasr-llm-300m-v2-GGUF",
+        description="Secondary Balanced Multilingual ASR (OmniASR-LLM-300M-v2 Q4_K GGUF)",
+        required_files=("omniasr-llm-300m-v2-q4_k.gguf",),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value),
+        aliases=("omniasr_300m", "omniasr_llm_300m_v2", "omniasr_llm_300m_v2_gguf"),
+        size_hint_mb=1018,
+        zh_name="第二路语音识别均衡模型 (OmniASR-LLM 300M)",
+    ),
+    # ------------------------------------------------------------------
+    # Phase 2 Verified Piper ONNX CPU Voices (rhasspy/piper-voices, 0 VRAM)
+    # ------------------------------------------------------------------
+    ModelSpec(
+        key="piper_fr_fr_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="French CPU TTS (Piper ONNX)",
+        required_files=("fr_FR-siwis-medium.onnx", "fr_FR-siwis-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_fr",),
+        size_hint_mb=65,
+        hf_subpath="fr/fr_FR/siwis/medium",
+        zh_name="法语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_de_de_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="German CPU TTS (Piper ONNX)",
+        required_files=("de_DE-thorsten-high.onnx", "de_DE-thorsten-high.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_de",),
+        size_hint_mb=110,
+        hf_subpath="de/de_DE/thorsten/high",
+        zh_name="德语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_es_es_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Spanish CPU TTS (Piper ONNX)",
+        required_files=("es_ES-davefx-medium.onnx", "es_ES-davefx-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_es",),
+        size_hint_mb=65,
+        hf_subpath="es/es_ES/davefx/medium",
+        zh_name="西班牙语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_pt_br_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Portuguese BR CPU TTS (Piper ONNX)",
+        required_files=("pt_BR-faber-medium.onnx", "pt_BR-faber-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_pt",),
+        size_hint_mb=65,
+        hf_subpath="pt/pt_BR/faber/medium",
+        zh_name="葡萄牙语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_it_it_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Italian CPU TTS (Piper ONNX)",
+        required_files=("it_IT-paola-medium.onnx", "it_IT-paola-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_it",),
+        size_hint_mb=65,
+        hf_subpath="it/it_IT/paola/medium",
+        zh_name="意大利语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_nl_nl_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Dutch CPU TTS (Piper ONNX)",
+        required_files=("nl_NL-pim-medium.onnx", "nl_NL-pim-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_nl",),
+        size_hint_mb=65,
+        hf_subpath="nl/nl_NL/pim/medium",
+        zh_name="荷兰语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_pl_pl_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Polish CPU TTS (Piper ONNX)",
+        required_files=("pl_PL-gosia-medium.onnx", "pl_PL-gosia-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_pl",),
+        size_hint_mb=65,
+        hf_subpath="pl/pl_PL/gosia/medium",
+        zh_name="波兰语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_cs_cz_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Czech CPU TTS (Piper ONNX)",
+        required_files=("cs_CZ-jirka-medium.onnx", "cs_CZ-jirka-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_cs",),
+        size_hint_mb=65,
+        hf_subpath="cs/cs_CZ/jirka/medium",
+        zh_name="捷克语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_tr_tr_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Turkish CPU TTS (Piper ONNX)",
+        required_files=("tr_TR-dfki-medium.onnx", "tr_TR-dfki-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_tr",),
+        size_hint_mb=65,
+        hf_subpath="tr/tr_TR/dfki/medium",
+        zh_name="土耳其语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_ar_jo_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Arabic CPU TTS (Piper ONNX)",
+        required_files=("ar_JO-kareem-medium.onnx", "ar_JO-kareem-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_ar",),
+        size_hint_mb=65,
+        hf_subpath="ar/ar_JO/kareem/medium",
+        zh_name="阿拉伯语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_hi_in_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Hindi CPU TTS (Piper ONNX)",
+        required_files=("hi_IN-pratham-medium.onnx", "hi_IN-pratham-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_hi",),
+        size_hint_mb=65,
+        hf_subpath="hi/hi_IN/pratham/medium",
+        zh_name="印地语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_fa_ir_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Persian CPU TTS (Piper ONNX)",
+        required_files=("fa_IR-amir-medium.onnx", "fa_IR-amir-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_fa",),
+        size_hint_mb=65,
+        hf_subpath="fa/fa_IR/amir/medium",
+        zh_name="波斯语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_uk_ua_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Ukrainian CPU TTS (Piper ONNX)",
+        required_files=("uk_UA-mykyta-high.onnx", "uk_UA-mykyta-high.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_uk",),
+        size_hint_mb=110,
+        hf_subpath="uk/uk_UA/mykyta/high",
+        zh_name="乌克兰语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_he_il_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Hebrew CPU TTS (Piper ONNX)",
+        required_files=("he_IL-saspeech-medium.onnx", "he_IL-saspeech-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_he",),
+        size_hint_mb=65,
+        hf_subpath="he/he_IL/saspeech/medium",
+        zh_name="希伯来语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_bn_bd_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Bengali CPU TTS (Piper ONNX)",
+        required_files=("bn_BD-google-medium.onnx", "bn_BD-google-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_bn",),
+        size_hint_mb=65,
+        hf_subpath="bn/bn_BD/google/medium",
+        zh_name="孟加拉语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_ur_pk_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Urdu CPU TTS (Piper ONNX)",
+        required_files=("ur_PK-fasih-medium.onnx", "ur_PK-fasih-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_ur",),
+        size_hint_mb=65,
+        hf_subpath="ur/ur_PK/fasih/medium",
+        zh_name="乌尔都语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_ta_in_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Tamil CPU TTS (Piper ONNX)",
+        required_files=("ta_IN-google-medium.onnx", "ta_IN-google-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_ta",),
+        size_hint_mb=65,
+        hf_subpath="ta/ta_IN/google/medium",
+        zh_name="泰米尔语自然人声 (Piper ONNX 0显存)",
+    ),
+    # ------------------------------------------------------------------
+    # Phase 2C SEA MMS-TTS ONNX CPU Voices (dagiaelgag/CallTranslator-Models, 0 VRAM)
+    # ------------------------------------------------------------------
+    ModelSpec(
+        key="mms_tts_zlm_onnx",
+        repo_id="dagiaelgag/CallTranslator-Models",
+        description="MMS-TTS Malay (Pure ONNX CPU)",
+        required_files=("model.onnx", "vocab.json", "config.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("mms_ms_onnx", "mms_zlm_onnx"),
+        size_hint_mb=114,
+        is_custom_repo=True,
+        hf_subpath="tts/mms_tts_zlm_onnx",
+        zh_name="马来语发音模型 (MMS ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="mms_tts_tgl_onnx",
+        repo_id="dagiaelgag/CallTranslator-Models",
+        description="MMS-TTS Filipino / Tagalog (Pure ONNX CPU)",
+        required_files=("model.onnx", "vocab.json", "config.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("mms_tl_onnx", "mms_fil_onnx"),
+        size_hint_mb=114,
+        is_custom_repo=True,
+        hf_subpath="tts/mms_tts_tgl_onnx",
+        zh_name="菲律宾语发音模型 (MMS ONNX 0显存)",
+    ),
 )
 
 EXTRA_MODEL_SPECS: dict[str, ModelSpec] = {spec.key: spec for spec in _EXTRA_SPEC_LIST}
@@ -450,6 +720,26 @@ def _candidate_local_dirs(app_root: Path | None, spec: ModelSpec) -> list[tuple[
         for br in bench_roots:
             for n in names:
                 out.append(("bench_models", br / n))
+
+        # 3. Optional dev-only local artifact directories (never used when frozen, strict portable, or explicit app_root)
+        if app_root is None:
+            dev_roots: list[Path] = []
+            env_dev = os.environ.get("CALL_TRANSLATOR_DEV_MODEL_DIRS", "").strip()
+            if env_dev:
+                for piece in env_dev.split(os.pathsep):
+                    if piece.strip():
+                        dev_roots.append(Path(piece.strip()))
+            forensics_root = Path(
+                r"C:\Users\jj\.gemini\antigravity\brain\3efdd658-6738-4ba8-bf6e-e137e5d98856\scratch\test3_forensics"
+            )
+            if forensics_root.is_dir():
+                dev_roots.append(forensics_root / "models")
+                dev_roots.append(forensics_root / "crispasr")
+            for dr in dev_roots:
+                if not dr.is_dir():
+                    continue
+                for n in names:
+                    out.append(("dev_local", dr / n))
     return out
 
 
@@ -663,19 +953,80 @@ def _copy_and_verify_files(
             raise FileNotFoundError(f"模型文件校验失败（缺失或为空）: {final_file}")
 
 
+def get_required_models_for_scenario(
+    remote_lang: str,
+    scenario: UsageScenario | str,
+    *,
+    available_vram_mib: int | None = None,
+    requested_tier: str | None = None,
+    local_lang: str = "zh",
+) -> tuple[str, ...]:
+    """Return exact deduplicated model keys required by plan_scenario(remote_lang, scenario, ...)."""
+    from ..languages.planner import plan_scenario
+
+    plan = plan_scenario(
+        remote_lang,
+        normalize_usage_scenario(scenario),
+        available_vram_mib=available_vram_mib,
+        requested_tier=requested_tier,
+        local_lang=local_lang,
+    )
+    return plan.required_model_keys
+
+
 def download_model(
     key: str,
     hf_model_repo: str | None = None,
     app_root: Path | None = None,
     progress_cb: Callable[..., Any] | None = None,
 ) -> ModelArtifactStatus:
-    """Resumable HuggingFace download materialized into <models_dir>/<key>/."""
-    import huggingface_hub
-    import huggingface_hub.constants as hf_constants
-
+    """Resumable HuggingFace or direct-archive download materialized into <models_dir>/<key>/."""
     spec = get_model_spec(key)
     models_root = _get_models_root(app_root)
     target_dir = models_root / spec.key
+
+    if spec.direct_archive_url:
+        cache_root = (Path(app_root) / "cache") if app_root is not None else get_cache_dir()
+        dl_dir = cache_root / "downloads"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        archive_path = dl_dir / f"{spec.key}.zip"
+        _emit_progress(progress_cb, spec.key, f"正在下载运行库压缩包 {spec.zh_name or spec.key}...")
+        req = urllib.request.Request(
+            spec.direct_archive_url,
+            headers={"User-Agent": "CallTranslator/0.4"},
+        )
+        tmp_zip = dl_dir / f".{spec.key}.zip.part"
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp, tmp_zip.open("wb") as fh:
+                shutil.copyfileobj(resp, fh)
+            os.replace(tmp_zip, archive_path)
+            _emit_progress(progress_cb, spec.key, f"正在解压并校验 {spec.zh_name or spec.key}...")
+            tmp_extract_root = cache_root / "tmp"
+            tmp_extract_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=str(tmp_extract_root)) as ext_dir_str:
+                ext_dir = Path(ext_dir_str)
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    zf.extractall(ext_dir)
+                file_map: dict[str, Path] = {}
+                missing: list[str] = []
+                for fname in spec.required_files:
+                    found = _find_file_in_source(ext_dir, fname)
+                    if found is None:
+                        missing.append(fname)
+                    else:
+                        file_map[fname] = found
+                if missing:
+                    raise FileNotFoundError(
+                        f"压缩包解压完成但缺少必要文件: {', '.join(missing)}"
+                    )
+                _copy_and_verify_files(file_map, target_dir, spec.required_files)
+            _emit_progress(progress_cb, spec.key, f"已完成 {spec.zh_name or spec.key}")
+        finally:
+            tmp_zip.unlink(missing_ok=True)
+        return resolve_model_status(spec.key, app_root=app_root)
+
+    import huggingface_hub
+    import huggingface_hub.constants as hf_constants
 
     if app_root is not None:
         hf_hub_cache = Path(app_root) / "cache" / "huggingface" / "hub"

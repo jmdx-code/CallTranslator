@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.types import Direction, SubtitleRecord
+from ..core.types import Direction, SubtitleRecord, UsageScenario, normalize_usage_scenario
 from .theme import get_app_icon, make_bilingual_font
 
 _DEFAULT_CALLER_SRC = "对方 [缅语]：等待对方说话..."
@@ -163,6 +163,7 @@ class SubtitleOverlay(QWidget):
     opacity_changed = Signal(float)
     overlay_hidden = Signal()
     pause_caller_toggled = Signal(bool)
+    pause_self_toggled = Signal(bool)
     show_source_changed = Signal(bool)
     font_size_changed = Signal(int)
     click_through_changed = Signal(bool)
@@ -179,6 +180,7 @@ class SubtitleOverlay(QWidget):
         font_size: int = 15,
         show_source: bool = True,
         listen_only: bool = False,
+        scenario: UsageScenario | str | None = None,
         local_name: str = "中文",
         remote_name: str = "缅语",
         parent: QWidget | None = None,
@@ -203,8 +205,14 @@ class SubtitleOverlay(QWidget):
         self._opacity = max(0.35, min(1.0, float(opacity)))
         self._font_size = max(self._MIN_FONT_SIZE, min(self._MAX_FONT_SIZE, int(font_size)))
         self._show_source = bool(show_source)
-        self._listen_only = bool(listen_only)
+        self._scenario: UsageScenario = (
+            normalize_usage_scenario(scenario)
+            if scenario is not None
+            else (UsageScenario.LISTEN_ONLY if listen_only else UsageScenario.BIDIRECTIONAL)
+        )
+        self._listen_only = self._scenario == UsageScenario.LISTEN_ONLY
         self._caller_paused = False
+        self._self_paused = False
         self._running = False
         self._busy = False
         self._click_through = False
@@ -220,7 +228,7 @@ class SubtitleOverlay(QWidget):
         self._apply_typography()
         self._apply_source_visibility()
         self.set_bg_opacity(self._opacity)
-        self.set_listen_only(self._listen_only)
+        self.set_scenario(self._scenario)
         self._update_status_indicator()
 
     # ------------------------------------------------------------------
@@ -265,7 +273,7 @@ class SubtitleOverlay(QWidget):
             "QPushButton:hover { background: rgba(51, 65, 85, 235); border-color: rgba(148, 163, 184, 210); }"
         )
 
-        # Pause Caller button
+        # Pause Caller button (visible in bidirectional & listen_only)
         self.btn_pause_caller = QPushButton("⏸ 暂停对方", self._container)
         self.btn_pause_caller.setObjectName("overlay_btn_pause_caller")
         self.btn_pause_caller.setCheckable(True)
@@ -278,6 +286,21 @@ class SubtitleOverlay(QWidget):
         )
         self.btn_pause_caller.toggled.connect(self._on_pause_caller_toggled)
         top_row.addWidget(self.btn_pause_caller)
+
+        # Pause Self / Mute Mic button (visible in speak_only)
+        self.btn_pause_self = QPushButton("🎤 暂停我说", self._container)
+        self.btn_pause_self.setObjectName("overlay_btn_pause_self")
+        self.btn_pause_self.setCheckable(True)
+        self.btn_pause_self.setFixedHeight(23)
+        self.btn_pause_self.setToolTip("暂停或恢复麦克风识别与翻译我说的话（与主窗口同步）")
+        self.btn_pause_self.setStyleSheet(
+            pill_base
+            + "QPushButton:checked { background: rgba(153, 27, 27, 230); "
+            "border-color: #F87171; color: #FEE2E2; }"
+        )
+        self.btn_pause_self.toggled.connect(self._on_pause_self_toggled)
+        self.btn_pause_self.setVisible(False)
+        top_row.addWidget(self.btn_pause_self)
 
         # Bilingual / Translation-only toggle
         self.btn_bilingual = QPushButton("双语", self._container)
@@ -493,9 +516,13 @@ class SubtitleOverlay(QWidget):
         self.btn_bilingual.setText("双语" if self._show_source else "仅译文")
 
     def _idle_src_text(self) -> str:
+        if self._scenario == UsageScenario.SPEAK_ONLY:
+            return f"我 [{self._local_name}]：等待我对着麦克风说话..."
         return f"对方 [{self._remote_name}]：等待对方说话..."
 
     def _idle_tgt_text(self) -> str:
+        if self._scenario == UsageScenario.SPEAK_ONLY:
+            return f"拉高窗口可查看多行{self._remote_name}译文与回译核对"
         return _DEFAULT_CALLER_TGT
 
     def _idle_you_src_text(self) -> str:
@@ -526,18 +553,32 @@ class SubtitleOverlay(QWidget):
             self._lbl_status_dot.setStyleSheet("color: #A78BFA; font-size: 10px; background: transparent;")
             self._lbl_footer_hint.setText("🔒 已穿透 · 鼠标移到「🔓 解锁」按钮直接点击，或按 Ctrl+Alt+L 解锁")
             self._lbl_footer_hint.setStyleSheet("color: #DDD6FE; font-size: 10px; font-weight: 600; background: transparent;")
-        elif self._caller_paused:
+        elif self._scenario == UsageScenario.SPEAK_ONLY and self._self_paused:
+            self._lbl_status_dot.setStyleSheet("color: #F59E0B; font-size: 10px; background: transparent;")
+            self._lbl_footer_hint.setText("⏸ 已静音麦克风 · 点击顶部「恢复我说」继续")
+            self._lbl_footer_hint.setStyleSheet("color: #FDE68A; font-size: 10px; background: transparent;")
+        elif self._scenario != UsageScenario.SPEAK_ONLY and self._caller_paused:
             self._lbl_status_dot.setStyleSheet("color: #F59E0B; font-size: 10px; background: transparent;")
             self._lbl_footer_hint.setText("⏸ 已暂停翻译对方 · 点击顶部「恢复对方」继续")
             self._lbl_footer_hint.setStyleSheet("color: #FDE68A; font-size: 10px; background: transparent;")
         elif self._running:
             self._lbl_status_dot.setStyleSheet("color: #34D399; font-size: 10px; background: transparent;")
-            mode_tag = "仅译对方·省显存" if self._listen_only else f"双向通话中 ({self._local_name}↔{self._remote_name})"
+            if self._scenario == UsageScenario.LISTEN_ONLY:
+                mode_tag = f"仅译对方 ({self._remote_name}→{self._local_name})"
+            elif self._scenario == UsageScenario.SPEAK_ONLY:
+                mode_tag = f"仅译我说的话 ({self._local_name}→{self._remote_name})"
+            else:
+                mode_tag = f"双向通话中 ({self._local_name}↔{self._remote_name})"
             self._lbl_footer_hint.setText(f"{mode_tag} · 拖右下角拉高可显示更多行 · Ctrl+Alt+L 切换穿透")
             self._lbl_footer_hint.setStyleSheet("color: rgba(148, 163, 184, 150); font-size: 10px; background: transparent;")
         else:
             self._lbl_status_dot.setStyleSheet("color: #38BDF8; font-size: 10px; background: transparent;")
-            mode_tag = "仅译对方·省显存" if self._listen_only else f"双向待机 ({self._local_name}↔{self._remote_name})"
+            if self._scenario == UsageScenario.LISTEN_ONLY:
+                mode_tag = f"仅译对方待机 ({self._remote_name}→{self._local_name})"
+            elif self._scenario == UsageScenario.SPEAK_ONLY:
+                mode_tag = f"仅译我说的话待机 ({self._local_name}→{self._remote_name})"
+            else:
+                mode_tag = f"双向待机 ({self._local_name}↔{self._remote_name})"
             self._lbl_footer_hint.setText(f"{mode_tag} · 点左上角「▶ 开始」即可启动 · Ctrl+Alt+L 切换穿透")
             self._lbl_footer_hint.setStyleSheet("color: rgba(148, 163, 184, 150); font-size: 10px; background: transparent;")
 
@@ -600,6 +641,12 @@ class SubtitleOverlay(QWidget):
         self._update_status_indicator()
         self.pause_caller_toggled.emit(self._caller_paused)
 
+    def _on_pause_self_toggled(self, checked: bool) -> None:
+        self._self_paused = bool(checked)
+        self.btn_pause_self.setText("▶ 恢复我说" if checked else "🎤 暂停我说")
+        self._update_status_indicator()
+        self.pause_self_toggled.emit(self._self_paused)
+
     def _on_bilingual_toggled(self, checked: bool) -> None:
         self._show_source = bool(checked)
         self._apply_source_visibility()
@@ -657,14 +704,42 @@ class SubtitleOverlay(QWidget):
         self.btn_pause_caller.setText("▶ 恢复对方" if val else "⏸ 暂停对方")
         self._update_status_indicator()
 
-    def set_listen_only(self, listen_only: bool) -> None:
-        val = bool(listen_only)
-        self._listen_only = val
-        self._you_box.setVisible(not val)
-        for row in self._rows:
-            if row.direction == Direction.DIR_A_ZH_TO_MY:
-                row.setVisible(not val)
+    def set_self_paused(self, paused: bool) -> None:
+        val = bool(paused)
+        self._self_paused = val
+        if self.btn_pause_self.isChecked() != val:
+            self.btn_pause_self.blockSignals(True)
+            self.btn_pause_self.setChecked(val)
+            self.btn_pause_self.blockSignals(False)
+        self.btn_pause_self.setText("▶ 恢复我说" if val else "🎤 暂停我说")
         self._update_status_indicator()
+
+    def set_scenario(self, scenario: UsageScenario | str) -> None:
+        scen = normalize_usage_scenario(scenario)
+        self._scenario = scen
+        self._listen_only = scen == UsageScenario.LISTEN_ONLY
+        is_speak_only = scen == UsageScenario.SPEAK_ONLY
+
+        self._you_box.setVisible(not self._listen_only)
+        self.btn_pause_caller.setVisible(not is_speak_only)
+        self.btn_pause_self.setVisible(is_speak_only)
+
+        accent = "#10B981" if is_speak_only else "#38BDF8"
+        self._idle_holder.setStyleSheet(f"background: transparent; border-left: 3px solid {accent};")
+        self._idle_src.setText(self._idle_src_text())
+        self._idle_tgt.setText(self._idle_tgt_text())
+
+        for row in self._rows:
+            if self._listen_only:
+                row.setVisible(row.direction == Direction.DIR_B_MY_TO_ZH)
+            elif is_speak_only:
+                row.setVisible(row.direction == Direction.DIR_A_ZH_TO_MY)
+            else:
+                row.setVisible(True)
+        self._update_status_indicator()
+
+    def set_listen_only(self, listen_only: bool) -> None:
+        self.set_scenario(UsageScenario.LISTEN_ONLY if listen_only else UsageScenario.BIDIRECTIONAL)
 
     def set_click_through(self, enabled: bool, *, emit_signal: bool = True) -> None:
         val = bool(enabled)
@@ -719,7 +794,9 @@ class SubtitleOverlay(QWidget):
             remote_name=self._remote_name,
             parent=self._stream_canvas,
         )
-        if self._listen_only and rec.direction == Direction.DIR_A_ZH_TO_MY:
+        if self._scenario == UsageScenario.LISTEN_ONLY and rec.direction == Direction.DIR_A_ZH_TO_MY:
+            row.setVisible(False)
+        elif self._scenario == UsageScenario.SPEAK_ONLY and rec.direction == Direction.DIR_B_MY_TO_ZH:
             row.setVisible(False)
 
         insert_idx = max(0, self._stream_layout.count() - 1)

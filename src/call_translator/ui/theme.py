@@ -87,6 +87,12 @@ QFrame#audio_quick_bar {
     border-radius: 10px;
 }
 
+QFrame#plan_info_bar {
+    background-color: #111A24;
+    border: 1px solid #24364B;
+    border-radius: 9px;
+}
+
 QPushButton#btn_quick_auto_audio {
     background-color: #1D4ED8;
     border-color: #3B82F6;

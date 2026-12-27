@@ -51,4 +51,5 @@ jobs:
             tests/test_updater_and_packaging.py `
             tests/test_challenger_edge_cases.py `
             tests/test_ui_walkthrough.py `
+            tests/test_v040_scenarios_vram_isolation.py `
             -v

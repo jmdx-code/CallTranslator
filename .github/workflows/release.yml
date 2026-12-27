@@ -145,13 +145,14 @@ jobs:
 
           $llamaTag = "${{ steps.llama.outputs.tag }}"
           $notesLines = @(
-            "## 通话翻译（CallTranslator）$tag — 纯 ONNX 轻外壳自动构建版",
+            "## 通话翻译（CallTranslator）$tag — 三场景隔离架构 · 28 语种独立包 · 纯 ONNX 轻外壳",
             "",
-            "### 本版亮点",
-            "- **彻底告别 2.8 GB PyTorch**：便携壳体积从 v0.2.0 的 ~2.43 GB 暴降 **93%** 至 **约 $portableMB MB**，直接由 GitHub Releases 高速下载，无需任何外站中转！",
-            "- **全显卡 DirectML + Vulkan 硬件加速**：NVIDIA / AMD / Intel 显卡均支持本地 GPU 推理（ONNX Runtime DirectML + llama.cpp Vulkan ``$llamaTag``），内置纯 ONNX 版的缅甸语 ASR、F5-Myanmar-TTS v2 及泰/韩/缅 MMS-TTS。",
-            "- **启动秒开优化**：次级弹窗延迟加载 + 合规自检后台异步执行，实测冷启动 ~1 秒内开窗。",
-            "- **绝对绿色便携 + 按需模型下载 + 增量热更新**：解压即用，不写 ``%APPDATA%`` 或 ``~/.cache``，首次打开在「📦 模型中心」仅下载你所选语言对所需的最小模型集。",
+            "### 本版亮点（v0.4.0）",
+            "- **三大固定使用场景，按需加载零浪费**：新增 **「仅译我说的话」**，与 **「双向通话」**、**「仅译对方」** 组成完整三场景，自动跳过无需加载的 ASR/TTS 与声卡采集。",
+            "- **28 个严格隔离的独立语言包（27 种外语 + 中文）**：在原有 8 语种（缅/英/泰/越/日/韩/印尼/俄）基础上，全面扩展并真机实测通过 **19 个新语种**（法/德/西/葡/意/荷/波/捷/土/阿/印地/波斯/乌/希伯来/孟加拉/乌尔都/泰米尔/马来/菲律宾），每语种独立 VAD 语序保护、术语表与文本规则互不干扰。",
+            "- **Qwen3-ASR 纯 CPU 0 显存 + 双路互补识别 + Hy-MT2-7B 旗舰翻译**：将中文/多语种主 ASR 迁至纯 CPU（0 MiB 显存、~380ms 热响应），释放 1.6 GB 显存；配合 `CrispASR` Vulkan（`OmniASR-LLM-1B`）与 `Hy-MT2-7B-UD-IQ3_XXS`，6~8 GB 显卡即可流畅跑满全 GPU (`ngl=99`) 旗舰档！",
+            "- **自动显存感知档位规划 & 严格防爆显存锁定**：实时探测显卡可用显存，自动选择最高安全档位并锁定超显存档位；双向通话与仅译我话严禁慢速半卸载，确保全链路低延迟。",
+            "- **自适应语速 & 动态底噪 VAD + 绝对绿色便携**：自动跟踪背景音乐底噪与语速节奏，零 PyTorch、零国产云端/依赖、严禁 `fireredpunc`，配置与模型全锁在本地目录（ONNX Runtime DirectML + llama.cpp Vulkan ``$llamaTag``，便携壳约 **$portableMB MB**）。",
             "",
             "### 下载说明",
             "1. **首次使用**：下载下方的 **``CallTranslator-v$ver-portable-nomodel.zip``**，解压后双击 ``Launch_CallTranslator.bat`` 即可。",

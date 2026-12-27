@@ -46,6 +46,16 @@ _ALPHABETIC_WORD_RE = re.compile(r"^[A-Za-z0-9_\u00C0-\u024F\u1E00-\u1EFF\u0400-
 _WORD_CHAR_CLASS = r"A-Za-z0-9_\u00C0-\u024F\u1E00-\u1EFF\u0400-\u04FF"
 
 
+def get_glossary_path_for_lang(
+    lang_code: str,
+    data_dir: Path | None = None,
+) -> Path:
+    """Return strictly per-language isolated glossary JSON path: ``<data_dir>/glossaries/<lang>.json``."""
+    code = (lang_code or "my").strip().lower() or "my"
+    base_dir = Path(data_dir) if data_dir is not None else get_user_data_dir()
+    return base_dir / "glossaries" / f"{code}.json"
+
+
 def get_glossary_path_for_pair(
     local_lang: str,
     remote_lang: str,
@@ -59,6 +69,23 @@ def get_glossary_path_for_pair(
         return base_dir / "glossary.json"
     pair_key = "_".join(sorted((loc, rem)))
     return base_dir / "glossaries" / f"glossary_{pair_key}.json"
+
+
+def _default_entries_for_lang(lang_code: str) -> list[GlossaryEntry]:
+    """Load isolated default glossary entries strictly from the target LanguagePack."""
+    code = (lang_code or "").strip().lower()
+    if not code:
+        return []
+    try:
+        from ..languages.registry import get_language_pack
+
+        pack = get_language_pack(code)
+        return [
+            GlossaryEntry(src, tgt, direction, enabled, note)
+            for src, tgt, direction, enabled, note in pack.default_glossary_entries
+        ]
+    except KeyError:
+        return []
 
 
 def _is_boundary_word_term(term: str) -> bool:
@@ -89,22 +116,61 @@ class GlossaryStore:
             self._entries = list(entries)
 
     @classmethod
+    def for_language(
+        cls,
+        lang_code: str,
+        *,
+        local_lang: str = "zh",
+        data_dir: Path | None = None,
+    ) -> "GlossaryStore":
+        """Load the strictly per-language isolated glossary ``data/glossaries/<lang>.json``.
+
+        - Never leaks another language's entries or Burmese defaults into non-Burmese languages.
+        - For Burmese (``my``) only, falls back to legacy ``data/glossary.json`` if ``glossaries/my.json``
+          does not yet exist so existing user terms migrate seamlessly.
+        """
+        code = (lang_code or "my").strip().lower() or "my"
+        loc = (local_lang or "zh").strip().lower() or "zh"
+        lang_path = get_glossary_path_for_lang(code, data_dir=data_dir)
+        if lang_path.exists():
+            return cls.load_json(lang_path, default_if_missing_or_corrupt=False)
+
+        # Clean one-way legacy fallback (read-only) for pre-v0.4.0 pair files
+        legacy_pair_path = get_glossary_path_for_pair(loc, code, data_dir=data_dir)
+        if legacy_pair_path.exists():
+            return cls.load_json(legacy_pair_path, default_if_missing_or_corrupt=False)
+
+        defaults = _default_entries_for_lang(code)
+        return cls(entries=defaults)
+
+    @classmethod
     def for_pair(
         cls,
         local_lang: str,
         remote_lang: str,
         data_dir: Path | None = None,
     ) -> "GlossaryStore":
-        """Load the pair-isolated glossary; uses zh<->my defaults only for zh<->my."""
+        """Load the isolated glossary for a language pair.
+
+        Checks the per-language file ``data/glossaries/<remote>.json`` first, then legacy
+        pair file (`glossary.json` for zh<->my or `glossaries/glossary_<a>_<b>.json`), and
+        finally defaults from the remote LanguagePack (so non-Burmese languages never inherit
+        Burmese defaults).
+        """
         loc = (local_lang or "zh").strip().lower() or "zh"
         rem = (remote_lang or "my").strip().lower() or "my"
         is_zh_my = {loc, rem} == {"zh", "my"}
+
+        lang_path = get_glossary_path_for_lang(rem, data_dir=data_dir)
+        if lang_path.exists():
+            return cls.load_json(lang_path, default_if_missing_or_corrupt=False)
+
         path = get_glossary_path_for_pair(loc, rem, data_dir=data_dir)
         if path.exists():
             return cls.load_json(path, default_if_missing_or_corrupt=is_zh_my)
         if is_zh_my:
-            return cls()
-        return cls(entries=[])
+            return cls(entries=_default_entries_for_lang("my") or list(DEFAULT_GLOSSARY_ENTRIES))
+        return cls(entries=_default_entries_for_lang(rem))
 
     def list_entries(self, direction: GlossaryDirection | str | None = None, enabled_only: bool = False) -> list[GlossaryEntry]:
         dir_val = normalize_glossary_direction(direction) if direction else None
@@ -144,12 +210,15 @@ class GlossaryStore:
                 )
             )
 
-    def reset_defaults(self) -> None:
+    def reset_defaults(self, lang_code: str | None = None) -> None:
         with self._lock:
-            self._entries = [
-                GlossaryEntry(e.src_term, e.tgt_term, e.direction, e.enabled, e.note)
-                for e in DEFAULT_GLOSSARY_ENTRIES
-            ]
+            if lang_code is not None:
+                self._entries = _default_entries_for_lang(lang_code)
+            else:
+                self._entries = [
+                    GlossaryEntry(e.src_term, e.tgt_term, e.direction, e.enabled, e.note)
+                    for e in DEFAULT_GLOSSARY_ENTRIES
+                ]
 
     def save_json(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -323,6 +392,16 @@ class GlossaryStore:
                 hits.append(f"{rule.src_term}->{rule.tgt_term}")
         out = strip_residual_anchors(out)
         return out, hits
+
+    def apply_asr_corrections(self, text: str, lang_code: str) -> tuple[str, list[str]]:
+        """Apply strictly per-language ``<lang>-><lang>`` ASR phonetic correction rules."""
+        code = (lang_code or "").strip().lower()
+        if not text or not code:
+            return text or "", []
+        if code == "my":
+            return self.apply_myanmar_asr_corrections(text)
+        direction_key = f"{code}->{code}"
+        return self.apply_boundary_replacements(text, direction_key)
 
     def apply_myanmar_asr_corrections(self, text: str) -> tuple[str, list[str]]:
         """Apply enabled my->my ASR phonetic correction rules across syllable-spaced or merged Burmese.

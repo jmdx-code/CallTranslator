@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .portable import get_app_dir, get_data_dir
-from .types import ModelTier, SessionMode
+from .types import ModelTier, QualityTier, SessionMode, UsageScenario, normalize_usage_scenario
 
 
 def get_app_root() -> Path:
@@ -35,6 +35,9 @@ class AppConfig:
 
     model_tier: ModelTier = ModelTier.FLAGSHIP
     session_mode: SessionMode = SessionMode.BIDIRECTIONAL
+    usage_scenario: UsageScenario = UsageScenario.BIDIRECTIONAL
+    quality_tier: str = "auto"  # "auto" | "ultra" | "balanced" | "lite"
+    vad_preset: str = "auto_adaptive"  # "auto_adaptive" | "fast_video" | "slow_call"
 
     # Persistent audio device names (re-bound by name across PortAudio re-inits)
     mic_device_name: str = ""
@@ -92,6 +95,43 @@ class AppConfig:
     hf_model_repo: str = "dagiaelgag/CallTranslator-Models"
     auto_check_updates: bool = False
 
+    def __post_init__(self) -> None:
+        # Keep usage_scenario and legacy session_mode synchronized regardless of which was set.
+        if not isinstance(self.usage_scenario, UsageScenario):
+            self.usage_scenario = normalize_usage_scenario(self.usage_scenario)
+        if not isinstance(self.session_mode, SessionMode):
+            self.session_mode = SessionMode(normalize_usage_scenario(self.session_mode).value)
+
+        if self.usage_scenario.value != self.session_mode.value:
+            if self.usage_scenario != UsageScenario.BIDIRECTIONAL:
+                self.session_mode = SessionMode(self.usage_scenario.value)
+            else:
+                self.usage_scenario = UsageScenario(self.session_mode.value)
+
+        qt = str(self.quality_tier or "auto").strip().lower()
+        if qt not in ("auto", QualityTier.ULTRA.value, QualityTier.BALANCED.value, QualityTier.LITE.value):
+            qt = "auto"
+        self.quality_tier = qt
+
+        vp = str(self.vad_preset or "auto_adaptive").strip().lower()
+        if vp not in ("auto_adaptive", "fast_video", "slow_call"):
+            vp = "auto_adaptive"
+        self.vad_preset = vp
+
+    @property
+    def effective_scenario(self) -> UsageScenario:
+        """Return canonical UsageScenario even if legacy session_mode was mutated directly."""
+        if self.session_mode.value != self.usage_scenario.value:
+            return UsageScenario(self.session_mode.value)
+        return self.usage_scenario
+
+    def set_scenario(self, scenario: UsageScenario | SessionMode | str) -> UsageScenario:
+        """Update both usage_scenario and session_mode atomically."""
+        norm = normalize_usage_scenario(scenario)
+        self.usage_scenario = norm
+        self.session_mode = SessionMode(norm.value)
+        return norm
+
     def effective_tts_steps(self) -> int:
         if self.model_tier == ModelTier.LOW_VRAM and self.tts_steps > 12:
             return 12
@@ -100,7 +140,11 @@ class AppConfig:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["model_tier"] = self.model_tier.value
-        data["session_mode"] = self.session_mode.value
+        scen = self.effective_scenario
+        data["usage_scenario"] = scen.value
+        data["session_mode"] = scen.value
+        data["quality_tier"] = self.quality_tier
+        data["vad_preset"] = self.vad_preset
         return data
 
     @classmethod
@@ -112,11 +156,21 @@ class AppConfig:
                 filtered["model_tier"] = ModelTier(str(filtered["model_tier"]))
             except ValueError:
                 filtered["model_tier"] = ModelTier.FLAGSHIP
-        if "session_mode" in filtered:
-            try:
-                filtered["session_mode"] = SessionMode(str(filtered["session_mode"]))
-            except ValueError:
-                filtered["session_mode"] = SessionMode.BIDIRECTIONAL
+
+        # Clean scenario migration priority: usage_scenario -> session_mode -> legacy listen_only bool
+        if "usage_scenario" in raw and raw.get("usage_scenario") is not None:
+            scen = normalize_usage_scenario(raw.get("usage_scenario"))
+            filtered["usage_scenario"] = scen
+            filtered["session_mode"] = SessionMode(scen.value)
+        elif "session_mode" in raw and raw.get("session_mode") is not None:
+            scen = normalize_usage_scenario(raw.get("session_mode"))
+            filtered["usage_scenario"] = scen
+            filtered["session_mode"] = SessionMode(scen.value)
+        elif "listen_only" in raw:
+            scen = UsageScenario.LISTEN_ONLY if bool(raw.get("listen_only")) else UsageScenario.BIDIRECTIONAL
+            filtered["usage_scenario"] = scen
+            filtered["session_mode"] = SessionMode(scen.value)
+
         cfg = cls(**filtered)
         cfg.local_monitor_gain = max(0.0, min(1.0, float(cfg.local_monitor_gain)))
         cfg.overlay_opacity = max(0.35, min(1.0, float(cfg.overlay_opacity)))

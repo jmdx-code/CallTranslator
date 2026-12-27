@@ -1,7 +1,22 @@
-"""Isolated per-language profile registry and text rule packs."""
+"""Isolated per-language packs, registry, and VRAM-aware scenario planner."""
 
-from .base import LanguageProfile, LanguageRulePack, ModelDownloadPlan
+from .base import (
+    LanguageAsrSpec,
+    LanguageMtRules,
+    LanguageMtSpec,
+    LanguagePack,
+    LanguageProfile,
+    LanguageRulePack,
+    LanguageTtsSpec,
+    LanguageVadProfile,
+    ModelDownloadPlan,
+    ScenarioExecutionPlan,
+    ScenarioTierRecipe,
+    TierEvaluation,
+)
+from .planner import plan_scenario
 from .registry import (
+    LANGUAGE_PACKS,
     LANGUAGE_PROFILES,
     BurmeseRulePack,
     ChineseRulePack,
@@ -14,9 +29,13 @@ from .registry import (
     ThaiRulePack,
     VietnameseRulePack,
     compute_required_models,
+    get_language_pack,
     get_language_profile,
     get_rule_pack,
+    list_language_packs,
     list_languages,
+    register_language_pack,
+    reload_language_packs,
 )
 
 __all__ = [
@@ -27,15 +46,30 @@ __all__ = [
     "IndonesianRulePack",
     "JapaneseRulePack",
     "KoreanRulePack",
+    "LANGUAGE_PACKS",
     "LANGUAGE_PROFILES",
+    "LanguageAsrSpec",
+    "LanguageMtRules",
+    "LanguageMtSpec",
+    "LanguagePack",
     "LanguageProfile",
     "LanguageRulePack",
+    "LanguageTtsSpec",
+    "LanguageVadProfile",
     "ModelDownloadPlan",
     "RussianRulePack",
+    "ScenarioExecutionPlan",
+    "ScenarioTierRecipe",
     "ThaiRulePack",
+    "TierEvaluation",
     "VietnameseRulePack",
     "compute_required_models",
+    "get_language_pack",
     "get_language_profile",
     "get_rule_pack",
+    "list_language_packs",
     "list_languages",
+    "plan_scenario",
+    "register_language_pack",
+    "reload_language_packs",
 ]

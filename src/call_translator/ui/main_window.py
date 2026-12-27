@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -37,19 +38,26 @@ from ..audio.playback import play_test_tone
 from ..core.compliance import audit_environment
 from ..core.config import AppConfig, load_config, save_config
 from ..core.types import (
+    USAGE_SCENARIO_LABELS_ZH,
     AudioDeviceInfo,
     Direction,
     ModelTier,
     PendingConfirmation,
     PipelineState,
+    QualityTier,
     SessionMode,
     SubtitleRecord,
     TelemetrySnapshot,
+    UsageScenario,
     UtteranceEvent,
+    normalize_usage_scenario,
 )
+from ..core.vram import GpuVramInfo, probe_gpu_vram
+from ..languages.base import ScenarioExecutionPlan
+from ..languages.planner import plan_scenario
 from ..languages.registry import LANGUAGE_PROFILES, get_language_profile
 from ..pipeline.session import TranslationSession
-from ..text.glossary import GlossaryStore, get_glossary_path_for_pair
+from ..text.glossary import GlossaryStore, get_glossary_path_for_lang, get_glossary_path_for_pair
 from .subtitle_overlay import SubtitleOverlay
 from .theme import get_app_icon, make_bilingual_font
 
@@ -129,7 +137,7 @@ class SessionSignalBridge(QObject):
     action_finished = Signal(str)
     action_failed = Signal(str, str)
     confirm_failed = Signal(str, str)
-    idle_vram_updated = Signal(int, int, int)
+    idle_vram_updated = Signal(int, int, int, object)
     quick_tone_done = Signal(bool, str)
     update_check_done = Signal(bool, object, str)
     update_stage_done = Signal(bool, object, str)
@@ -259,9 +267,16 @@ class MainWindow(QMainWindow):
         (ModelTier.CPU_FALLBACK, "极省CPU"),
     )
 
-    _MODE_ITEMS: tuple[tuple[SessionMode, str], ...] = (
-        (SessionMode.BIDIRECTIONAL, "双向通话"),
-        (SessionMode.LISTEN_ONLY, "仅译对方·省显存"),
+    _MODE_ITEMS: tuple[tuple[UsageScenario, str], ...] = (
+        (UsageScenario.BIDIRECTIONAL, "双向通话"),
+        (UsageScenario.LISTEN_ONLY, "仅译对方"),
+        (UsageScenario.SPEAK_ONLY, "仅译我说的话"),
+    )
+
+    _VAD_PRESET_ITEMS: tuple[tuple[str, str], ...] = (
+        ("auto_adaptive", "自适应断句"),
+        ("fast_video", "快语速视频"),
+        ("slow_call", "慢速通话"),
     )
 
     def __init__(
@@ -301,6 +316,8 @@ class MainWindow(QMainWindow):
         self._busy_action = False
         self._updating_app = False
         self._closing = False
+        self._gpu_info: GpuVramInfo | None = None
+        self._active_plan: ScenarioExecutionPlan | None = None
         self._pending_cards: dict[str, _PendingConfirmCard] = {}
         self._utterance_card_meta: dict[str, QLabel] = {}
         self._diag_dialog: object | None = None
@@ -311,13 +328,14 @@ class MainWindow(QMainWindow):
             opacity=self._config.overlay_opacity,
             font_size=self._config.overlay_font_size,
             show_source=self._config.overlay_show_source,
-            listen_only=(self._config.session_mode == SessionMode.LISTEN_ONLY),
+            scenario=self._session.usage_scenario,
             local_name=_lang_short_zh(self._session.local_lang),
             remote_name=_lang_short_zh(self._session.remote_lang),
         )
         self._overlay.opacity_changed.connect(self._on_overlay_opacity_changed)
         self._overlay.overlay_hidden.connect(self._on_overlay_hidden_by_user)
         self._overlay.pause_caller_toggled.connect(self._on_overlay_pause_caller_toggled)
+        self._overlay.pause_self_toggled.connect(self._on_overlay_pause_self_toggled)
         self._overlay.show_source_changed.connect(self._on_overlay_show_source_changed)
         self._overlay.font_size_changed.connect(self._on_overlay_font_size_changed)
         self._overlay.click_through_changed.connect(self._on_overlay_click_through_changed)
@@ -332,7 +350,7 @@ class MainWindow(QMainWindow):
         self._sync_language_labels()
         self._populate_quick_audio_bar()
         self._apply_session_mode_ui()
-        # Instant-open optimization: show optimistic local badge immediately, audit in background
+        # Instant-open optimization: render optimistic badges immediately; probe GPU/compliance async
         self.badge_compliance.setText("纯本地 · 离线")
         self.badge_compliance.setStyleSheet(
             "background: #064E3B; border: 1px solid #10B981; border-radius: 8px; "
@@ -347,7 +365,7 @@ class MainWindow(QMainWindow):
         self._idle_vram_timer.setInterval(2500)
         self._idle_vram_timer.timeout.connect(self._poll_idle_vram_async)
         self._idle_vram_timer.start()
-        QTimer.singleShot(120, self._poll_idle_vram_async)
+        QTimer.singleShot(60, self._poll_idle_vram_async)
 
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setSingleShot(True)
@@ -416,22 +434,21 @@ class MainWindow(QMainWindow):
         self.combo_mode = QComboBox(header)
         self.combo_mode.setObjectName("combo_mode")
         self.combo_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self.combo_mode.setToolTip(
-            "使用场景切换：\n"
-            "• 双向通话：同时翻译自己和对方（约 3.85 GiB 显存）\n"
-            "• 仅译对方·省显存：按需仅加载缅语识别+翻译模型（约 1.35 GiB 显存，无需麦克风和虚拟声卡）"
-        )
-        for mode, label in self._MODE_ITEMS:
-            self.combo_mode.addItem(label, mode.value)
+        for scen, label in self._MODE_ITEMS:
+            self.combo_mode.addItem(label, scen.value)
+            idx_m = self.combo_mode.count() - 1
+            self.combo_mode.setItemData(idx_m, USAGE_SCENARIO_LABELS_ZH[scen][1], Qt.ItemDataRole.ToolTipRole)
         self.combo_mode.currentIndexChanged.connect(self._on_mode_combo_changed)
         hdr_lay.addWidget(self.combo_mode)
 
         self.combo_tier = QComboBox(header)
         self.combo_tier.setObjectName("combo_tier")
         self.combo_tier.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self.combo_tier.setToolTip("模型档位：旗舰档（高准度推荐）/ 省显存档 / 极省CPU发音")
-        for tier, label in self._TIER_ITEMS:
-            self.combo_tier.addItem(label, tier.value)
+        self.combo_tier.setMinimumWidth(168)
+        self.combo_tier.setToolTip("根据显卡实时可用显存自动匹配最高安全档位，超出安全预算的档位会自动锁定以防爆显存")
+        self.combo_tier.addItem("旗舰极准 (检测中...)", QualityTier.ULTRA.value)
+        self.combo_tier.addItem("均衡推荐", QualityTier.BALANCED.value)
+        self.combo_tier.addItem("省显存轻快", QualityTier.LITE.value)
         self.combo_tier.currentIndexChanged.connect(self._on_tier_combo_changed)
         hdr_lay.addWidget(self.combo_tier)
 
@@ -480,6 +497,7 @@ class MainWindow(QMainWindow):
 
         self.combo_local_lang = QComboBox(lang_bar)
         self.combo_local_lang.setObjectName("combo_local_lang")
+        self.combo_local_lang.setMaxVisibleItems(14)
         self.combo_local_lang.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.combo_local_lang.setToolTip("选择您对着麦克风说的语言（我方母语）")
         for prof in LANGUAGE_PROFILES.values():
@@ -500,6 +518,7 @@ class MainWindow(QMainWindow):
 
         self.combo_remote_lang = QComboBox(lang_bar)
         self.combo_remote_lang.setObjectName("combo_remote_lang")
+        self.combo_remote_lang.setMaxVisibleItems(14)
         self.combo_remote_lang.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.combo_remote_lang.setToolTip("选择通话对方说的语言（标有 [待验证] 表示第一批待实测扩展语种）")
         for prof in LANGUAGE_PROFILES.values():
@@ -512,11 +531,29 @@ class MainWindow(QMainWindow):
         self.lbl_lang_pair_badge.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
         lang_lay.addWidget(self.lbl_lang_pair_badge)
 
+        lbl_vad = QLabel("⏱️ 断句:", lang_bar)
+        lbl_vad.setStyleSheet("color: #CBD5E1; font-size: 11px; font-weight: 600;")
+        lang_lay.addWidget(lbl_vad)
+
+        self.combo_vad_preset = QComboBox(lang_bar)
+        self.combo_vad_preset.setObjectName("combo_vad_preset")
+        self.combo_vad_preset.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.combo_vad_preset.setToolTip(
+            "自适应语音断句节奏：\n"
+            "• 自适应断句（推荐）：实时感知语速与背景音乐底噪，快语速自动收紧、慢语速保留停顿\n"
+            "• 快语速视频：针对新闻/短视频连贯口播优化防硬切\n"
+            "• 慢速通话：保留更长思考停顿，避免把一句话切碎"
+        )
+        for p_key, p_lbl in self._VAD_PRESET_ITEMS:
+            self.combo_vad_preset.addItem(p_lbl, p_key)
+        self.combo_vad_preset.currentIndexChanged.connect(self._on_vad_preset_changed)
+        lang_lay.addWidget(self.combo_vad_preset)
+
         lang_lay.addStretch(1)
 
         self.btn_model_manager = QPushButton("📦 模型中心", lang_bar)
         self.btn_model_manager.setObjectName("btn_model_manager")
-        self.btn_model_manager.setToolTip("打开模型管理中心：按当前语言对最小化下载、离线导入与清理未用模型")
+        self.btn_model_manager.setToolTip("打开模型管理中心：按当前语言、场景与显存档位最小化下载、离线导入与清理未用模型")
         self.btn_model_manager.clicked.connect(self._open_model_manager)
         lang_lay.addWidget(self.btn_model_manager)
 
@@ -527,6 +564,39 @@ class MainWindow(QMainWindow):
         lang_lay.addWidget(self.btn_check_update)
 
         root.addWidget(lang_bar)
+
+        # 1c. Real GPU Adapter + VRAM-Aware Execution Plan & Lock Status Strip (2 compact rows, zero clipping)
+        plan_bar = QFrame(central)
+        plan_bar.setObjectName("plan_info_bar")
+        plan_outer = QVBoxLayout(plan_bar)
+        plan_outer.setContentsMargins(12, 6, 12, 6)
+        plan_outer.setSpacing(3)
+
+        plan_row1 = QHBoxLayout()
+        plan_row1.setSpacing(10)
+
+        self.lbl_gpu_info = QLabel("🎮 正在检测本机显卡与可用显存...", plan_bar)
+        self.lbl_gpu_info.setObjectName("lbl_gpu_info")
+        self.lbl_gpu_info.setStyleSheet("color: #93C5FD; font-size: 11px; font-weight: 700;")
+        plan_row1.addWidget(self.lbl_gpu_info, 1)
+
+        self.lbl_vram_lock_notice = QLabel("", plan_bar)
+        self.lbl_vram_lock_notice.setObjectName("lbl_vram_lock_notice")
+        self.lbl_vram_lock_notice.setVisible(False)
+        self.lbl_vram_lock_notice.setStyleSheet(
+            "background: #422006; border: 1px solid #F59E0B; border-radius: 6px; "
+            "padding: 2px 8px; color: #FDE68A; font-size: 11px; font-weight: 700;"
+        )
+        plan_row1.addWidget(self.lbl_vram_lock_notice)
+        plan_outer.addLayout(plan_row1)
+
+        self.lbl_plan_recipe = QLabel("⚡ 正在根据当前语种与场景匹配最高安全档位...", plan_bar)
+        self.lbl_plan_recipe.setObjectName("lbl_plan_recipe")
+        self.lbl_plan_recipe.setWordWrap(True)
+        self.lbl_plan_recipe.setStyleSheet("color: #6EE7B7; font-size: 11px; font-weight: 600;")
+        plan_outer.addWidget(self.lbl_plan_recipe)
+
+        root.addWidget(plan_bar)
 
         # 2. 1-Glance Beginner Soundcard Quick-Setup Bar (3 slots + 1-click auto + call app hint)
         quick_audio = QFrame(central)
@@ -771,12 +841,11 @@ class MainWindow(QMainWindow):
         self.chk_record_subtitles.toggled.connect(self._on_record_subtitles_toggled)
         prv_lay.addWidget(self.chk_record_subtitles)
 
-        prv_lay.addStretch(1)
-
         self.lbl_status_msg = QLabel("准备就绪，点击左上角绿色按钮即可开始", privacy)
         self.lbl_status_msg.setObjectName("lbl_status_msg")
+        self.lbl_status_msg.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.lbl_status_msg.setStyleSheet("color: #94A3B8; font-size: 11px;")
-        prv_lay.addWidget(self.lbl_status_msg)
+        prv_lay.addWidget(self.lbl_status_msg, 1)
 
         self.btn_export_subtitles = QPushButton("💾 导出字幕", privacy)
         self.btn_export_subtitles.setObjectName("btn_export_subtitles")
@@ -829,10 +898,12 @@ class MainWindow(QMainWindow):
         inv = self._session.inventory
         lb_name = str(self.combo_quick_loopback.currentData() or "").replace(" [Loopback]", "")
         hp = lb_name or "您的耳机"
+        loc_short = _lang_short_zh(self._session.local_lang)
         rem_short = _lang_short_zh(self._session.remote_lang)
-        if self._session.config.session_mode == SessionMode.LISTEN_ONLY:
+        scen = self._session.usage_scenario
+        if scen == UsageScenario.LISTEN_ONLY:
             self.lbl_quick_call_hint.setText(
-                f"💡 仅翻译对方（省显存）模式：只需选好「② 听对方的耳机（{hp}）」，无需麦克风和虚拟声卡，按需仅加载{rem_short}识别+翻译模型！"
+                f"💡 仅译对方模式：只需选好「② 听对方的耳机（{hp}）」，无需麦克风和虚拟声卡，不加载己方识别与发音模型！"
             )
             return
         virt_in = [d for d in inv.inputs if d.is_virtual_cable]
@@ -845,8 +916,13 @@ class MainWindow(QMainWindow):
             call_mic = "CABLE Output (VB-Audio Virtual Cable)"
         else:
             call_mic = "请先安装 VB-Cable 或 Voicemod 虚拟声卡"
+        if scen == UsageScenario.SPEAK_ONLY:
+            self.lbl_quick_call_hint.setText(
+                f"💡 仅译我说的话模式：只需选好「① 我说话的麦」与「③ 虚拟麦」，通话软件麦克风选「{call_mic}」（播报{rem_short}），不加载对方识别模型、不捕获扬声器！"
+            )
+            return
         self.lbl_quick_call_hint.setText(
-            f"💡 通话软件（微信 / Teams / Zoom）只需改 2 处：① 麦克风选「{call_mic}」（播报{rem_short}）  ② 扬声器选「{hp}」，戴上耳机即可直接开聊！"
+            f"💡 通话软件（微信 / Teams / Zoom）只需改 2 处：① 麦克风选「{call_mic}」（播报{rem_short}）  ② 扬声器选「{hp}」，说{loc_short}译{rem_short}、听{rem_short}译{loc_short}！"
         )
 
     def _on_quick_audio_changed(self) -> None:
@@ -908,17 +984,18 @@ class MainWindow(QMainWindow):
 
     def _sync_ui_from_config(self) -> None:
         cfg = self._session.config
-        mode_idx = self.combo_mode.findData(cfg.session_mode.value)
+        scen = self._session.usage_scenario
+        mode_idx = self.combo_mode.findData(scen.value)
         if mode_idx >= 0:
             self.combo_mode.blockSignals(True)
             self.combo_mode.setCurrentIndex(mode_idx)
             self.combo_mode.blockSignals(False)
 
-        idx = self.combo_tier.findData(cfg.model_tier.value)
-        if idx >= 0:
-            self.combo_tier.blockSignals(True)
-            self.combo_tier.setCurrentIndex(idx)
-            self.combo_tier.blockSignals(False)
+        vad_idx = self.combo_vad_preset.findData(cfg.vad_preset)
+        if vad_idx >= 0:
+            self.combo_vad_preset.blockSignals(True)
+            self.combo_vad_preset.setCurrentIndex(vad_idx)
+            self.combo_vad_preset.blockSignals(False)
 
         loc_idx = self.combo_local_lang.findData(self._session.local_lang)
         if loc_idx >= 0:
@@ -936,6 +1013,7 @@ class MainWindow(QMainWindow):
         self.btn_mute_mic.setChecked(cfg.mic_muted)
         self.btn_mute_mic.setText("🔇 已静音麦" if cfg.mic_muted else "🎤 静音麦")
         self.btn_mute_mic.blockSignals(False)
+        self._overlay.set_self_paused(cfg.mic_muted)
 
         self.btn_mute_loopback.blockSignals(True)
         self.btn_mute_loopback.setChecked(cfg.loopback_muted)
@@ -1007,9 +1085,15 @@ class MainWindow(QMainWindow):
             )
 
     def _refresh_monitor_conflict_ui(self) -> None:
-        if self._session.config.session_mode == SessionMode.LISTEN_ONLY:
+        scen = self._session.usage_scenario
+        if scen == UsageScenario.LISTEN_ONLY:
             self.chk_local_monitor.setEnabled(False)
             self.slider_monitor_gain.setEnabled(False)
+            self.lbl_monitor_warn.setText("")
+            return
+        if scen == UsageScenario.SPEAK_ONLY:
+            self.chk_local_monitor.setEnabled(True)
+            self.slider_monitor_gain.setEnabled(True)
             self.lbl_monitor_warn.setText("")
             return
         inv = self._session.inventory
@@ -1031,17 +1115,147 @@ class MainWindow(QMainWindow):
             self.lbl_monitor_warn.setText("")
 
     # ------------------------------------------------------------------
+    # VRAM-Aware Tier Auto-Selection & Recipe Banner
+    # ------------------------------------------------------------------
+
+    @property
+    def active_execution_plan(self) -> ScenarioExecutionPlan | None:
+        return self._active_plan
+
+    def _refresh_execution_plan_ui(
+        self,
+        *,
+        auto_select_highest_safe: bool = False,
+        available_vram_mib: int | None = None,
+    ) -> ScenarioExecutionPlan | None:
+        """Re-evaluate plan_scenario(...) for active (Language, Scenario, VRAM) and update combo_tier + locks."""
+        cfg = self._session.config
+        scen = self._session.usage_scenario
+        rem_lang = self._session.remote_lang
+        loc_lang = self._session.local_lang
+
+        if available_vram_mib is not None:
+            avail_mib: int | None = available_vram_mib
+        elif self._gpu_info is not None:
+            avail_mib = self._gpu_info.free_mib
+        else:
+            # Avoid blocking cold GUI startup on synchronous nvidia-smi; async probe fills this in ~60ms
+            return self._active_plan
+
+        req_tier: str | None = None if auto_select_highest_safe else cfg.quality_tier
+        try:
+            plan = plan_scenario(
+                rem_lang,
+                scen,
+                available_vram_mib=avail_mib,
+                requested_tier=req_tier,
+                local_lang=loc_lang,
+            )
+        except Exception:
+            return None
+
+        self._active_plan = plan
+        if auto_select_highest_safe:
+            cfg.quality_tier = "auto"
+        elif plan.was_downgraded:
+            cfg.quality_tier = plan.selected_tier
+
+        if plan.selected_tier == QualityTier.ULTRA.value:
+            cfg.model_tier = ModelTier.FLAGSHIP
+        elif plan.selected_tier == QualityTier.LITE.value and plan.estimated_vram_mib == 0:
+            cfg.model_tier = ModelTier.CPU_FALLBACK
+        else:
+            cfg.model_tier = ModelTier.LOW_VRAM
+
+        self.combo_tier.blockSignals(True)
+        self.combo_tier.clear()
+        model = self.combo_tier.model()
+        locked_reasons: list[str] = []
+        selected_tier_zh = plan.selected_tier
+        selected_note = ""
+
+        for ev in plan.tiers:
+            est_gib = ev.recipe.estimated_vram_gib
+            vram_str = "纯CPU" if est_gib <= 0 else f"约 {est_gib:.1f} GB"
+            if ev.tier == plan.selected_tier:
+                selected_tier_zh = ev.tier_name_zh
+                selected_note = ev.note_zh
+            if ev.allowed:
+                label = f"{ev.tier_name_zh} ({vram_str})"
+                if ev.tier == plan.selected_tier and cfg.quality_tier == "auto":
+                    label = f"{label} ★最高安全"
+            else:
+                label = f"🔒 {ev.tier_name_zh} ({vram_str} · 显存不足)"
+                locked_reasons.append(f"• {ev.tier_name_zh}：{ev.block_reason}")
+            self.combo_tier.addItem(label, ev.tier)
+            row_i = self.combo_tier.count() - 1
+            tip = ev.block_reason if not ev.allowed else f"{ev.recipe.display_zh}\n{ev.recipe.description_zh}"
+            if ev.note_zh:
+                tip = f"{tip}\n说明：{ev.note_zh}"
+            self.combo_tier.setItemData(row_i, tip, Qt.ItemDataRole.ToolTipRole)
+            if isinstance(model, QStandardItemModel):
+                item = model.item(row_i)
+                if item is not None:
+                    item.setEnabled(ev.allowed)
+
+        sel_idx = self.combo_tier.findData(plan.selected_tier)
+        if sel_idx >= 0:
+            self.combo_tier.setCurrentIndex(sel_idx)
+        self.combo_tier.blockSignals(False)
+
+        # Update recipe & lock banners
+        dual_badge = " [双路ASR融合]" if plan.uses_dual_asr else ""
+        self.lbl_plan_recipe.setText(f"⚡ 方案 [{selected_tier_zh}{dual_badge}]：{plan.recipe_display_zh}")
+        recipe_tip = (
+            f"当前语种：{_lang_short_zh(loc_lang)} ↔ {_lang_short_zh(rem_lang)}\n"
+            f"当前场景：{USAGE_SCENARIO_LABELS_ZH[scen][0]}\n"
+            f"选用档位：{selected_tier_zh}\n"
+            f"模型组合：{plan.recipe_display_zh}\n"
+            f"说明：{plan.selected_recipe.description_zh}"
+        )
+        if selected_note:
+            recipe_tip = f"{recipe_tip}\n自适应优化：{selected_note}"
+        self.lbl_plan_recipe.setToolTip(recipe_tip)
+
+        if locked_reasons or plan.was_downgraded:
+            self.lbl_vram_lock_notice.setText("🛡️ 当前可用显存不足，已自动锁定最高安全档位以防爆显存")
+            tip_lines = []
+            if plan.downgrade_reason:
+                tip_lines.append(plan.downgrade_reason)
+            tip_lines.extend(locked_reasons)
+            self.lbl_vram_lock_notice.setToolTip("\n".join(tip_lines))
+            self.lbl_vram_lock_notice.setVisible(True)
+        elif selected_note:
+            self.lbl_vram_lock_notice.setText(f"ℹ️ {selected_note}")
+            self.lbl_vram_lock_notice.setToolTip(selected_note)
+            self.lbl_vram_lock_notice.setVisible(True)
+        else:
+            self.lbl_vram_lock_notice.setVisible(False)
+            self.lbl_vram_lock_notice.setText("")
+
+        # Sync combo_tier overall tooltip with current lock status
+        tier_tip = f"当前方案：{plan.recipe_display_zh}\n" + (
+            "\n".join(locked_reasons) if locked_reasons else "所有档位均在当前显卡安全预算内"
+        )
+        self.combo_tier.setToolTip(tier_tip)
+        return plan
+
+    # ------------------------------------------------------------------
     # Async Session Controls
     # ------------------------------------------------------------------
 
     def _start_stop_label(self, running: bool) -> str:
-        if self._session.config.session_mode == SessionMode.LISTEN_ONLY:
+        scen = self._session.usage_scenario
+        if scen == UsageScenario.LISTEN_ONLY:
             return "⏹ 停止听译" if running else "▶ 开始听译对方"
+        if scen == UsageScenario.SPEAK_ONLY:
+            return "⏹ 停止说译" if running else "▶ 开始译我说的话"
         return "⏹ 停止翻译" if running else "▶ 开始通话翻译"
 
     def _apply_session_mode_ui(self) -> None:
-        is_listen_only = self._session.config.session_mode == SessionMode.LISTEN_ONLY
-        dir_a_enabled = not is_listen_only
+        scen = self._session.usage_scenario
+        dir_a_enabled = scen in (UsageScenario.BIDIRECTIONAL, UsageScenario.SPEAK_ONLY)
+        dir_b_enabled = scen in (UsageScenario.BIDIRECTIONAL, UsageScenario.LISTEN_ONLY)
 
         self.btn_mute_mic.setEnabled(dir_a_enabled)
         self.btn_mute_tts.setEnabled(dir_a_enabled)
@@ -1051,7 +1265,10 @@ class MainWindow(QMainWindow):
         self.combo_quick_virtual_cable.setEnabled(dir_a_enabled)
         self.btn_quick_test_tone.setEnabled(dir_a_enabled)
 
-        if is_listen_only:
+        self.btn_mute_loopback.setEnabled(dir_b_enabled)
+        self.combo_quick_loopback.setEnabled(dir_b_enabled)
+
+        if not dir_a_enabled:
             self.lbl_dir_a_latency.setText("我说→对方: 已关闭")
             self.lbl_dir_a_latency.setStyleSheet(
                 "background: #161E28; border: 1px solid #2A3544; border-radius: 7px; "
@@ -1065,6 +1282,20 @@ class MainWindow(QMainWindow):
                 "padding: 4px 8px; color: #6EE7B7; font-size: 11px; font-weight: 600;"
             )
 
+        if not dir_b_enabled:
+            self.lbl_dir_b_latency.setText("对方→我看: 已关闭")
+            self.lbl_dir_b_latency.setStyleSheet(
+                "background: #161E28; border: 1px solid #2A3544; border-radius: 7px; "
+                "padding: 4px 8px; color: #64748B; font-size: 11px; font-weight: 600;"
+            )
+        else:
+            if "关闭" in self.lbl_dir_b_latency.text():
+                self.lbl_dir_b_latency.setText("对方→我看: -- ms")
+            self.lbl_dir_b_latency.setStyleSheet(
+                "background: #142236; border: 1px solid #264D78; border-radius: 7px; "
+                "padding: 4px 8px; color: #93C5FD; font-size: 11px; font-weight: 600;"
+            )
+
         if not self._busy_action:
             running = self._session.is_running
             self.btn_start_stop.setText(self._start_stop_label(running))
@@ -1073,9 +1304,10 @@ class MainWindow(QMainWindow):
             self.btn_start_stop.style().polish(self.btn_start_stop)
             self._overlay.set_running_state(running, busy=False)
 
-        self._overlay.set_listen_only(is_listen_only)
+        self._overlay.set_scenario(scen)
         self._update_quick_call_hint()
         self._refresh_monitor_conflict_ui()
+        self._refresh_execution_plan_ui(auto_select_highest_safe=False)
 
     def _set_busy(self, busy: bool) -> None:
         self._busy_action = busy
@@ -1084,6 +1316,7 @@ class MainWindow(QMainWindow):
         self.combo_mode.setEnabled(not busy)
         self.combo_local_lang.setEnabled(not busy)
         self.combo_remote_lang.setEnabled(not busy)
+        self.combo_vad_preset.setEnabled(not busy)
         self.btn_swap_langs.setEnabled(not busy)
         self._overlay.set_running_state(self._session.is_running, busy=busy)
 
@@ -1095,51 +1328,94 @@ class MainWindow(QMainWindow):
             self.btn_start_stop.setText("⏳ 正在停止...")
             self._run_worker("stop", self._session.stop)
         else:
-            self.btn_start_stop.setText(
-                "⏳ 按需加载听译模型..."
-                if self._session.config.session_mode == SessionMode.LISTEN_ONLY
-                else "⏳ 正在加载模型..."
-            )
+            scen = self._session.usage_scenario
+            if scen == UsageScenario.LISTEN_ONLY:
+                self.btn_start_stop.setText("⏳ 按需加载听译模型...")
+            elif scen == UsageScenario.SPEAK_ONLY:
+                self.btn_start_stop.setText("⏳ 按需加载说译模型...")
+            else:
+                self.btn_start_stop.setText("⏳ 正在加载双向模型...")
             self._run_worker("start", lambda: self._session.start(with_audio_io=True))
 
     def _on_mode_combo_changed(self, _index: int) -> None:
         if self._busy_action:
             return
-        mode_val = str(self.combo_mode.currentData() or SessionMode.BIDIRECTIONAL.value)
-        target = SessionMode(mode_val)
-        if target == self._session.config.session_mode and (
-            self._session._loaded_mode is None or self._session._loaded_mode == target
+        mode_val = str(self.combo_mode.currentData() or UsageScenario.BIDIRECTIONAL.value)
+        target = normalize_usage_scenario(mode_val)
+        if target == self._session.usage_scenario and (
+            self._session._loaded_scenario is None or self._session._loaded_scenario == target
         ):
+            self._refresh_execution_plan_ui(auto_select_highest_safe=True)
             self._apply_session_mode_ui()
             return
 
+        loc_short = _lang_short_zh(self._session.local_lang)
         rem_short = _lang_short_zh(self._session.remote_lang)
         # Fast path when completely idle and no models loaded yet
-        if not self._session.is_running and self._session._loaded_mode is None:
-            self._session.config.session_mode = target
+        if not self._session.is_running and self._session._loaded_mode is None and self._session._loaded_scenario is None:
+            self._session.config.set_scenario(target)
+            plan = self._refresh_execution_plan_ui(auto_select_highest_safe=True)
             self._apply_session_mode_ui()
-            msg = (
-                f"已切换为「仅翻译对方 · 省显存」模式（点击开始后仅加载{rem_short}识别+翻译模型）"
-                if target == SessionMode.LISTEN_ONLY
-                else "已切换为「双向通话」模式（点击开始后加载完整双向模型）"
+            tier_zh = (
+                next((ev.tier_name_zh for ev in plan.tiers if ev.tier == plan.selected_tier), plan.selected_tier)
+                if plan
+                else ""
             )
+            recipe_hint = f"（已自动锁定最高安全档位：{tier_zh}）" if tier_zh else ""
+            if target == UsageScenario.LISTEN_ONLY:
+                msg = f"已切换「仅译对方」：仅加载{rem_short}识别+翻译{recipe_hint}"
+            elif target == UsageScenario.SPEAK_ONLY:
+                msg = f"已切换「仅译我说的话」：仅加载{loc_short}识别+翻译+{rem_short}发音{recipe_hint}"
+            else:
+                msg = f"已切换「双向通话」{recipe_hint}"
             self.lbl_status_msg.setText(msg)
+            if self._model_manager_dialog is not None and self._model_manager_dialog.isVisible():
+                self._model_manager_dialog.set_language_pair(
+                    self._session.local_lang,
+                    self._session.remote_lang,
+                    scenario=target,
+                    quality_tier="auto",
+                )
             return
 
+        self._session.config.quality_tier = "auto"
         self._set_busy(True)
         self.lbl_status_msg.setText(f"正在切换使用场景：{self.combo_mode.currentText()}...")
-        self._run_worker(f"switch_mode:{target.value}", lambda: self._session.switch_mode(target))
+        self._run_worker(f"switch_mode:{target.value}", lambda: self._session.switch_scenario(target))
 
     def _on_tier_combo_changed(self, _index: int) -> None:
         if self._busy_action:
             return
-        tier_val = str(self.combo_tier.currentData() or ModelTier.FLAGSHIP.value)
-        target = ModelTier(tier_val)
-        if target == self._session.config.model_tier and self._session._loaded_tier == target:
+        tier_val = str(self.combo_tier.currentData() or "").strip().lower()
+        if not tier_val:
             return
+        # Guard against programmatically or manually selecting a locked tier
+        if self._active_plan is not None:
+            ev = self._active_plan.get_tier_evaluation(tier_val)
+            if ev is not None and not ev.allowed:
+                self.lbl_status_msg.setText(f"🛡️ {ev.block_reason}")
+                self._refresh_execution_plan_ui(auto_select_highest_safe=False)
+                return
+
+        if (
+            not self._session.is_running
+            and self._session._loaded_mode is None
+            and self._session._loaded_scenario is None
+        ):
+            self._session.config.quality_tier = tier_val
+            plan = self._refresh_execution_plan_ui(auto_select_highest_safe=False)
+            if plan is not None:
+                self.lbl_status_msg.setText(f"✅ 已切换质量档位：{plan.recipe_display_zh}")
+            return
+
         self._set_busy(True)
         self.lbl_status_msg.setText(f"正在切换模型档位：{self.combo_tier.currentText()}...")
-        self._run_worker(f"switch_tier:{target.value}", lambda: self._session.switch_tier(target))
+        self._run_worker(f"switch_tier:{tier_val}", lambda: self._session.switch_quality_tier(tier_val))
+
+    def _on_vad_preset_changed(self, _index: int) -> None:
+        preset = str(self.combo_vad_preset.currentData() or "auto_adaptive").strip().lower()
+        self._session.set_vad_preset(preset)
+        self.lbl_status_msg.setText(f"⏱️ 已切换断句节奏：{self.combo_vad_preset.currentText()}")
 
     def _on_local_lang_changed(self, _index: int) -> None:
         if self._busy_action:
@@ -1209,14 +1485,24 @@ class MainWindow(QMainWindow):
         rem_short = _lang_short_zh(new_rem)
 
         # Fast path when completely idle and no models loaded yet
-        if not self._session.is_running and self._session._loaded_mode is None:
+        if not self._session.is_running and self._session._loaded_mode is None and self._session._loaded_scenario is None:
             self._session.switch_languages(new_loc, new_rem)
-            self._after_language_pair_switched()
-            self.lbl_status_msg.setText(f"✅ 已切换语言对为：{loc_short} ↔ {rem_short}")
+            self._after_language_pair_switched(auto_select_tier=True)
+            tier_zh = (
+                next(
+                    (ev.tier_name_zh for ev in self._active_plan.tiers if ev.tier == self._active_plan.selected_tier),
+                    self._active_plan.selected_tier,
+                )
+                if self._active_plan
+                else ""
+            )
+            tier_suffix = f"（已匹配：{tier_zh}）" if tier_zh else ""
+            self.lbl_status_msg.setText(f"✅ 已切换语言对：{loc_short} ↔ {rem_short}{tier_suffix}")
             return
 
+        self._session.config.quality_tier = "auto"
         self._set_busy(True)
-        self.lbl_status_msg.setText(f"⏳ 正在切换语言对为 {loc_short} ↔ {rem_short} 并按需加载模型...")
+        self.lbl_status_msg.setText(f"⏳ 正在切换语言对为 {loc_short} ↔ {rem_short} 并按显存匹配最优模型...")
         self._run_worker(
             f"switch_lang:{new_loc}->{new_rem}",
             lambda: self._session.switch_languages(new_loc, new_rem),
@@ -1238,9 +1524,10 @@ class MainWindow(QMainWindow):
         self.combo_quick_loopback.setToolTip(f"选择您戴着听对方声音的耳机，软件会自动从这里抓对方说的{rem_short}来翻译")
         self.combo_quick_virtual_cable.setToolTip(f"软件会把翻译好的{rem_short}播到这里；请在微信/Teams/Zoom里把麦克风选成这个虚拟声卡")
         self.combo_mode.setToolTip(
-            "使用场景切换：\n"
+            "使用场景切换（自动按显卡安全显存匹配最高安全档位）：\n"
             f"• 双向通话：同时翻译{loc_short} ↔ {rem_short}\n"
-            f"• 仅译对方·省显存：按需仅加载{rem_short}识别+翻译模型（无需麦克风和虚拟声卡）"
+            f"• 仅译对方：仅听对方{rem_short}译为{loc_short}，不加载己方识别与发音模型\n"
+            f"• 仅译我说的话：仅听麦克风{loc_short}译为{rem_short}并发音，不加载对方识别、不捕获扬声器"
         )
 
         if loc_prof.status == "production" and rem_prof.status == "production":
@@ -1258,10 +1545,11 @@ class MainWindow(QMainWindow):
         self._overlay.set_language_pair(loc_short, rem_short)
         self._update_quick_call_hint()
 
-    def _after_language_pair_switched(self) -> None:
+    def _after_language_pair_switched(self, *, auto_select_tier: bool = True) -> None:
         self._glossary = self._session.glossary
         self._sync_ui_from_config()
         self._sync_language_labels()
+        self._refresh_execution_plan_ui(auto_select_highest_safe=auto_select_tier)
         loc_code = self._session.local_lang
         rem_code = self._session.remote_lang
         if self._glossary_dialog is not None and self._glossary_dialog.isVisible():
@@ -1269,13 +1557,14 @@ class MainWindow(QMainWindow):
                 loc_code,
                 rem_code,
                 glossary=self._session.glossary,
-                glossary_path=get_glossary_path_for_pair(loc_code, rem_code),
+                glossary_path=get_glossary_path_for_lang(rem_code),
             )
         if self._model_manager_dialog is not None and self._model_manager_dialog.isVisible():
             self._model_manager_dialog.set_language_pair(
                 loc_code,
                 rem_code,
-                listen_only=(self._session.config.session_mode == SessionMode.LISTEN_ONLY),
+                scenario=self._session.usage_scenario,
+                quality_tier=self._session.config.quality_tier,
             )
 
     def _run_worker(self, label: str, fn) -> None:
@@ -1291,10 +1580,14 @@ class MainWindow(QMainWindow):
     def _on_async_action_finished(self, label: str) -> None:
         self._set_busy(False)
         if label.startswith("switch_lang:"):
-            self._after_language_pair_switched()
+            self._after_language_pair_switched(auto_select_tier=True)
             loc_short = _lang_short_zh(self._session.local_lang)
             rem_short = _lang_short_zh(self._session.remote_lang)
             self.lbl_status_msg.setText(f"✅ 已切换语言对为：{loc_short} ↔ {rem_short}")
+        elif label.startswith("switch_mode:"):
+            self._refresh_execution_plan_ui(auto_select_highest_safe=True)
+        elif label.startswith("switch_tier:"):
+            self._refresh_execution_plan_ui(auto_select_highest_safe=False)
         self._apply_session_mode_ui()
         if label.startswith("switch_tier") or label.startswith("switch_mode") or label.startswith("switch_lang"):
             self._poll_idle_vram_async()
@@ -1302,13 +1595,9 @@ class MainWindow(QMainWindow):
     def _on_async_action_failed(self, label: str, err: str) -> None:
         self._set_busy(False)
         if label.startswith("switch_tier:"):
-            idx = self.combo_tier.findData(self._session.config.model_tier.value)
-            if idx >= 0:
-                self.combo_tier.blockSignals(True)
-                self.combo_tier.setCurrentIndex(idx)
-                self.combo_tier.blockSignals(False)
+            self._refresh_execution_plan_ui(auto_select_highest_safe=False)
         elif label.startswith("switch_mode:"):
-            mode_idx = self.combo_mode.findData(self._session.config.session_mode.value)
+            mode_idx = self.combo_mode.findData(self._session.usage_scenario.value)
             if mode_idx >= 0:
                 self.combo_mode.blockSignals(True)
                 self.combo_mode.setCurrentIndex(mode_idx)
@@ -1324,6 +1613,13 @@ class MainWindow(QMainWindow):
     def _on_mute_mic_toggled(self, checked: bool) -> None:
         self._session.set_mic_muted(checked)
         self.btn_mute_mic.setText("🔇 已静音麦" if checked else "🎤 静音麦")
+        self._overlay.set_self_paused(checked)
+
+    def _on_overlay_pause_self_toggled(self, paused: bool) -> None:
+        if self.btn_mute_mic.isChecked() != paused:
+            self.btn_mute_mic.setChecked(paused)
+        else:
+            self._session.set_mic_muted(paused)
 
     def _on_mute_loopback_toggled(self, checked: bool) -> None:
         self._session.set_loopback_muted(checked)
@@ -1436,7 +1732,10 @@ class MainWindow(QMainWindow):
 
     def _on_state_changed(self, state: PipelineState, message: str) -> None:
         self._apply_state_badge_style(state)
-        self.lbl_status_msg.setText(message or self.badge_state.text())
+        if message and not message.startswith(("Languages set to ", "Scenario set to ", "Mode set to ")):
+            self.lbl_status_msg.setText(message)
+        elif not message:
+            self.lbl_status_msg.setText(self.badge_state.text())
         running = state == PipelineState.RUNNING
         if not self._busy_action:
             self.btn_start_stop.setText(self._start_stop_label(running))
@@ -1634,6 +1933,13 @@ class MainWindow(QMainWindow):
 
     def _on_telemetry_received(self, snap: TelemetrySnapshot) -> None:
         self._update_vram_bar(snap.gpu_total_mib, snap.gpu_used_mib, snap.gpu_process_mib, snap.gpu_budget_mib)
+        if snap.gpu_name and snap.gpu_total_mib > 0 and snap.gpu_free_mib >= 0:
+            free_gib = snap.gpu_free_mib / 1024.0
+            total_gib = snap.gpu_total_mib / 1024.0
+            budget_gib = max(0, snap.gpu_safe_budget_mib) / 1024.0
+            self.lbl_gpu_info.setText(
+                f"🎮 {snap.gpu_name} · 可用 {free_gib:.1f} / {total_gib:.1f} GB（安全预算 {budget_gib:.1f} GB）"
+            )
         if snap.dir_a_e2e_ms > 0:
             self.lbl_dir_a_latency.setText(f"我说→对方: {snap.dir_a_e2e_ms:.0f} ms")
         if snap.dir_b_e2e_ms > 0:
@@ -1645,25 +1951,45 @@ class MainWindow(QMainWindow):
             return
 
         def _worker() -> None:
+            gpu_info = probe_gpu_vram()
             total_mib, used_mib, proc_mib = query_gpu_vram_mib()
-            self._bridge.idle_vram_updated.emit(total_mib, used_mib, proc_mib)
+            if total_mib <= 0 and gpu_info.total_mib > 0:
+                total_mib = gpu_info.total_mib
+                used_mib = gpu_info.used_mib
+            self._bridge.idle_vram_updated.emit(total_mib, used_mib, proc_mib, gpu_info)
 
         threading.Thread(target=_worker, name="IdleVramProbe", daemon=True).start()
 
-    def _on_idle_vram_updated(self, total_mib: int, used_mib: int, proc_mib: int) -> None:
-        self._update_vram_bar(total_mib, used_mib, proc_mib, 4915)
+    def _on_idle_vram_updated(self, total_mib: int, used_mib: int, proc_mib: int, gpu_info: object) -> None:
+        first_probe = self._gpu_info is None
+        if isinstance(gpu_info, GpuVramInfo):
+            self._gpu_info = gpu_info
+            self.lbl_gpu_info.setText(f"🎮 {gpu_info.summary_zh}")
+            self.lbl_gpu_info.setToolTip(
+                f"显卡：{gpu_info.gpu_name}\n"
+                f"总显存：{gpu_info.total_mib} MiB ({gpu_info.total_gib:.2f} GB)\n"
+                f"实时空闲：{gpu_info.free_mib} MiB ({gpu_info.free_gib:.2f} GB)\n"
+                f"预留系统缓冲：{gpu_info.reserved_headroom_mib} MiB\n"
+                f"安全可用预算：{gpu_info.safe_budget_mib} MiB ({gpu_info.safe_budget_gib:.2f} GB)"
+            )
+            budget = gpu_info.safe_budget_mib if gpu_info.safe_budget_mib > 0 else 4915
+        else:
+            budget = 4915
+        self._update_vram_bar(total_mib, used_mib, proc_mib, budget)
+        if first_probe or self._active_plan is None:
+            self._refresh_execution_plan_ui(auto_select_highest_safe=(self._session.config.quality_tier == "auto"))
 
     def _update_vram_bar(self, total_mib: int, used_mib: int, proc_mib: int, budget_mib: int) -> None:
         if total_mib <= 0 or used_mib < 0:
             self.bar_vram.setRange(0, 100)
             self.bar_vram.setValue(0)
-            self.bar_vram.setFormat("显存: CPU 模式 (6G 预算)")
+            self.bar_vram.setFormat("显存: CPU 模式 (0 GB 显存)")
             return
 
         self.bar_vram.setRange(0, max(total_mib, budget_mib))
         self.bar_vram.setValue(min(used_mib, max(total_mib, budget_mib)))
         proc_str = f" | 本软件 {proc_mib} MiB" if proc_mib >= 0 else ""
-        over = proc_mib > budget_mib
+        over = proc_mib > budget_mib if budget_mib > 0 else False
         self.bar_vram.setProperty("over_budget", "true" if over else "false")
         self.bar_vram.style().unpolish(self.bar_vram)
         self.bar_vram.style().polish(self.bar_vram)
@@ -1733,7 +2059,7 @@ class MainWindow(QMainWindow):
             config=self._session.config,
             local_lang=self._session.local_lang,
             remote_lang=self._session.remote_lang,
-            listen_only=(self._session.config.session_mode == SessionMode.LISTEN_ONLY),
+            scenario=self._session.usage_scenario,
             can_reinit_audio=not self._session.is_running,
             parent=self,
         )
@@ -1764,11 +2090,11 @@ class MainWindow(QMainWindow):
 
         loc_code = self._session.local_lang
         rem_code = self._session.remote_lang
-        pair_path = get_glossary_path_for_pair(loc_code, rem_code)
+        lang_path = get_glossary_path_for_lang(rem_code)
         g_path = (
             Path(self._session.config.glossary_path)
             if self._session.config.glossary_path and {loc_code, rem_code} == {"zh", "my"}
-            else pair_path
+            else lang_path
         )
         dlg = GlossaryEditorDialog(
             self._session.glossary,
@@ -1795,7 +2121,9 @@ class MainWindow(QMainWindow):
             config=self._session.config,
             local_lang=self._session.local_lang,
             remote_lang=self._session.remote_lang,
-            listen_only=(self._session.config.session_mode == SessionMode.LISTEN_ONLY),
+            scenario=self._session.usage_scenario,
+            quality_tier=self._session.config.quality_tier,
+            available_vram_mib=self._gpu_info.free_mib if self._gpu_info is not None else None,
             parent=self,
         )
         self._model_manager_dialog = dlg

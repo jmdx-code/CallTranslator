@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,21 @@ def _pick_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _normalize_flash_attn(val: str | bool | None) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return "on" if val else "off"
+    cleaned = str(val).strip().lower()
+    if cleaned in ("on", "off", "auto"):
+        return cleaned
+    if cleaned in ("1", "true", "yes"):
+        return "on"
+    if cleaned in ("0", "false", "no"):
+        return "off"
+    return None
+
+
 class ManagedLlamaServer:
     """Thread-safe local llama-server.exe process bound strictly to 127.0.0.1 (no proxy, no console)."""
 
@@ -63,10 +79,16 @@ class ManagedLlamaServer:
         *,
         mmproj_path: Path | str | None = None,
         device: str = "cuda",
+        n_gpu_layers: int | None = None,
         ctx_size: int = 1024,
         threads: int = 4,
+        parallel: int = 1,
+        cache_type_k: str | None = None,
+        cache_type_v: str | None = None,
+        flash_attn: str | bool | None = None,
+        reasoning_budget: int | None = None,
         server_exe: Path | str | None = None,
-        startup_timeout_s: float = 45.0,
+        startup_timeout_s: float = 60.0,
     ):
         exe = Path(server_exe) if server_exe is not None else resolve_llama_server_path()
         if exe is None or not exe.is_file():
@@ -80,24 +102,50 @@ class ManagedLlamaServer:
             raise FileNotFoundError(f"GGUF mmproj file not found: {self.mmproj_path}")
 
         self.device = str(device).lower()
+        if self.device == "cpu":
+            self.n_gpu_layers = 0
+        elif n_gpu_layers is not None:
+            self.n_gpu_layers = max(0, int(n_gpu_layers))
+        else:
+            self.n_gpu_layers = 99
+
+        self.ctx_size = max(512, int(ctx_size))
+        self.threads = max(1, int(threads))
+        self.parallel = max(1, int(parallel))
+        self.cache_type_k = (cache_type_k or "").strip() or None
+        self.cache_type_v = (cache_type_v or "").strip() or None
+        self.flash_attn = _normalize_flash_attn(flash_attn)
+        self.reasoning_budget = int(reasoning_budget) if reasoning_budget is not None else None
+
         self.port = _pick_free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         self._lock = threading.Lock()
         self._closed = False
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=40)
         # Strictly bypass any OS/VPN HTTP proxy for local 127.0.0.1 IPC
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-        ngl = "99" if self.device != "cpu" else "0"
+        with _ACTIVE_SERVERS_LOCK:
+            _ACTIVE_SERVERS.add(self)
+
+        try:
+            self._launch_with_fallback(startup_timeout_s=startup_timeout_s)
+        except Exception:
+            self.close()
+            raise
+
+    def _build_cmd(self, *, include_optional_flags: bool = True) -> list[str]:
         cmd = [
             str(self.server_exe),
             "-m",
             str(self.model_path),
             "-ngl",
-            ngl,
+            str(self.n_gpu_layers),
             "-c",
-            str(max(512, int(ctx_size))),
+            str(self.ctx_size),
             "-t",
-            str(max(1, int(threads))),
+            str(self.threads),
             "--host",
             "127.0.0.1",
             "--port",
@@ -107,36 +155,132 @@ class ManagedLlamaServer:
         if self.mmproj_path is not None:
             cmd.extend(["--mmproj", str(self.mmproj_path)])
 
+        if include_optional_flags:
+            if self.device == "cpu" or self.n_gpu_layers == 0:
+                # Strictly prevent Vulkan/GPU offload of both LLM layers and multimodal projector (0 MiB VRAM)
+                cmd.extend(["-dev", "none"])
+                if self.mmproj_path is not None:
+                    cmd.append("--no-mmproj-offload")
+            cmd.extend(["-np", str(self.parallel)])
+            if self.cache_type_k:
+                cmd.extend(["-ctk", self.cache_type_k])
+            if self.cache_type_v:
+                cmd.extend(["-ctv", self.cache_type_v])
+            if self.flash_attn is not None:
+                cmd.extend(["--flash-attn", self.flash_attn])
+            if self.reasoning_budget is not None:
+                if self.reasoning_budget == 0:
+                    cmd.extend(["--reasoning", "off"])
+                cmd.extend(["--reasoning-budget", str(self.reasoning_budget)])
+        return cmd
+
+    def _has_optional_flags(self) -> bool:
+        return bool(
+            self.device == "cpu"
+            or self.n_gpu_layers == 0
+            or self.parallel != 1
+            or self.cache_type_k
+            or self.cache_type_v
+            or self.flash_attn is not None
+            or self.reasoning_budget is not None
+        )
+
+    def _drain_stderr(self, pipe: Any) -> None:
+        try:
+            for raw_line in iter(pipe.readline, b""):
+                if not raw_line:
+                    break
+                self._stderr_tail.append(raw_line.decode("utf-8", errors="replace").rstrip())
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    def _spawn(self, cmd: list[str]) -> subprocess.Popen[bytes]:
         creationflags = 0
         if sys.platform == "win32":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-
-        self._proc: subprocess.Popen[bytes] | None = subprocess.Popen(
+        self._stderr_tail.clear()
+        proc = subprocess.Popen(
             cmd,
             cwd=str(self.server_exe.parent),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             creationflags=creationflags,
         )
-        with _ACTIVE_SERVERS_LOCK:
-            _ACTIVE_SERVERS.add(self)
+        if proc.stderr is not None:
+            t = threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True)
+            t.start()
+        return proc
 
+    def _terminate_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=4.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+    def _is_flag_error(self) -> bool:
+        joined = "\n".join(self._stderr_tail).lower()
+        return any(
+            pat in joined
+            for pat in (
+                "invalid argument",
+                "unknown argument",
+                "unrecognized",
+                "invalid option",
+                "--no-mmproj-offload",
+                "-dev",
+                "--reasoning",
+                "--reasoning-budget",
+                "--flash-attn",
+                "-ctk",
+                "-ctv",
+            )
+        )
+
+    def _launch_with_fallback(self, *, startup_timeout_s: float) -> None:
+        cmd_full = self._build_cmd(include_optional_flags=True)
+        self._proc = self._spawn(cmd_full)
         try:
             self._wait_healthy(timeout_s=startup_timeout_s)
-        except Exception:
-            self.close()
-            raise
+            return
+        except RuntimeError:
+            # If an older llama-server binary rejects newer flags (e.g. --reasoning-budget / -ctk / --flash-attn),
+            # cleanly retry with the minimal universal flag set.
+            if not self._has_optional_flags() and "-np" not in cmd_full:
+                raise
+            if not self._is_flag_error():
+                raise
+            self._terminate_proc(self._proc)
+            self._proc = None
 
-    def _wait_healthy(self, timeout_s: float = 45.0) -> None:
+        cmd_safe = self._build_cmd(include_optional_flags=False)
+        self._proc = self._spawn(cmd_safe)
+        self._wait_healthy(timeout_s=startup_timeout_s)
+
+    def _wait_healthy(self, timeout_s: float = 60.0) -> None:
         deadline = time.monotonic() + max(5.0, float(timeout_s))
         url = f"{self.base_url}/health"
         while time.monotonic() < deadline:
             proc = self._proc
             if proc is None or proc.poll() is not None:
                 rc = proc.returncode if proc is not None else -1
+                tail = " | ".join(list(self._stderr_tail)[-4:])
                 raise RuntimeError(
                     f"llama-server exited prematurely (code={rc}) for model {self.model_path.name}"
+                    + (f": {tail}" if tail else "")
                 )
             try:
                 with self._opener.open(url, timeout=2.0) as resp:
@@ -154,19 +298,31 @@ class ManagedLlamaServer:
         max_tokens: int = 256,
         temperature: float = 0.0,
         top_p: float = 0.6,
+        repeat_penalty: float | None = None,
         timeout_s: float = 45.0,
+        enable_thinking: bool | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> str:
         """Send a synchronous OpenAI-compatible chat completion request to local llama-server."""
-        payload = json.dumps(
-            {
-                "messages": messages,
-                "max_tokens": max(1, int(max_tokens)),
-                "temperature": float(temperature),
-                "top_p": float(top_p),
-                "stream": False,
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
+        body: dict[str, Any] = {
+            "messages": messages,
+            "max_tokens": max(1, int(max_tokens)),
+            "temperature": float(temperature),
+            "top_p": float(top_p),
+            "stream": False,
+        }
+        if repeat_penalty is not None:
+            body["repeat_penalty"] = float(repeat_penalty)
+        if enable_thinking is not None:
+            body["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
+        if extra_body:
+            for k, v in extra_body.items():
+                if k == "chat_template_kwargs" and isinstance(v, dict) and isinstance(body.get(k), dict):
+                    body[k].update(v)
+                else:
+                    body[k] = v
+
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
 
         with self._lock:
             if self._closed or self._proc is None or self._proc.poll() is not None:
@@ -194,17 +350,7 @@ class ManagedLlamaServer:
             self._proc = None
         with _ACTIVE_SERVERS_LOCK:
             _ACTIVE_SERVERS.discard(self)
-        if proc is not None:
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=4.0)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
-            except Exception:
-                pass
+        self._terminate_proc(proc)
 
     def __enter__(self) -> "ManagedLlamaServer":
         return self

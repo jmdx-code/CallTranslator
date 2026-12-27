@@ -78,11 +78,14 @@ for _dyn_pkg in (
     except Exception:
         pass
 
-# Hidden imports (exclude legacy PyTorch-only myanmar_asr module from forced collection)
+# Hidden imports (exclude legacy PyTorch-only myanmar_asr module; explicitly include all 28 isolated packs)
 hiddenimports = [
     m for m in collect_submodules("call_translator")
     if m != "call_translator.engines.myanmar_asr"
 ]
+for _pack_mod in collect_submodules("call_translator.languages.packs"):
+    if _pack_mod not in hiddenimports:
+        hiddenimports.append(_pack_mod)
 hiddenimports += [
     "_portaudiowpatch",
     "pyaudiowpatch",

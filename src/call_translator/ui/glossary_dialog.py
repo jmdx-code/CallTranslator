@@ -24,8 +24,13 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.types import GlossaryDirection, make_glossary_direction, normalize_glossary_direction
-from ..languages.registry import get_language_profile
-from ..text.glossary import GlossaryEntry, GlossaryStore, get_glossary_path_for_pair
+from ..languages.registry import get_language_pack, get_language_profile, list_language_packs
+from ..text.glossary import (
+    GlossaryEntry,
+    GlossaryStore,
+    get_glossary_path_for_lang,
+    get_glossary_path_for_pair,
+)
 from .theme import make_bilingual_font
 
 
@@ -67,13 +72,37 @@ class GlossaryEditorDialog(QDialog):
         self._local_lang = (local_lang or "zh").strip().lower() or "zh"
         self._remote_lang = (remote_lang or "my").strip().lower() or "my"
         self._glossary = glossary
-        self._glossary_path = glossary_path or get_glossary_path_for_pair(
-            self._local_lang, self._remote_lang
-        )
+        self._explicit_glossary_path = glossary_path is not None
+        self._glossary_path = glossary_path or get_glossary_path_for_lang(self._remote_lang)
         self._populating = False
         self._direction_items: list[tuple[str, str]] = []
 
         self._build_ui()
+        self._populate_lang_selector()
+        self._refresh_pair_chrome()
+        self._load_from_store(self._glossary)
+        self._update_test_preview()
+
+    def _populate_lang_selector(self) -> None:
+        self.combo_lang.blockSignals(True)
+        self.combo_lang.clear()
+        for pack in list_language_packs():
+            self.combo_lang.addItem(f"{pack.name_zh} ({pack.code})", pack.code)
+        idx = self.combo_lang.findData(self._remote_lang)
+        if idx >= 0:
+            self.combo_lang.setCurrentIndex(idx)
+        self.combo_lang.blockSignals(False)
+
+    def _on_lang_combo_changed(self, _index: int) -> None:
+        new_rem = str(self.combo_lang.currentData() or self._remote_lang).strip().lower()
+        if not new_rem or new_rem == self._remote_lang:
+            return
+        self._explicit_glossary_path = False
+        self._remote_lang = new_rem
+        if self._local_lang == self._remote_lang:
+            self._local_lang = "en" if new_rem == "zh" else "zh"
+        self._glossary_path = get_glossary_path_for_lang(self._remote_lang)
+        self._glossary = GlossaryStore.for_language(self._remote_lang, local_lang=self._local_lang)
         self._refresh_pair_chrome()
         self._load_from_store(self._glossary)
         self._update_test_preview()
@@ -95,11 +124,10 @@ class GlossaryEditorDialog(QDialog):
             if en_rem not in seen:
                 items.insert(1, (en_rem, f"英文 → {rem_zh}"))
                 seen.add(en_rem)
-        if "my" in (loc, rem):
-            my_fix = GlossaryDirection.MY_ASR_FIX.value
-            if my_fix not in seen:
-                items.append((my_fix, "缅语听错纠正（缅→缅）"))
-                seen.add(my_fix)
+        rem_fix = make_glossary_direction(rem, rem)
+        if rem_fix not in seen:
+            items.append((rem_fix, f"{rem_zh}听错纠正（{rem_zh}→{rem_zh}）"))
+            seen.add(rem_fix)
 
         for entry in extra_entries or ():
             d = entry.normalized_direction()
@@ -116,20 +144,44 @@ class GlossaryEditorDialog(QDialog):
     def _refresh_pair_chrome(self) -> None:
         loc_zh = _lang_short_zh(self._local_lang)
         rem_zh = _lang_short_zh(self._remote_lang)
-        self.setWindowTitle(f"通话翻译助手 — 专有名词与术语表 ({loc_zh} ↔ {rem_zh})")
+        self.setWindowTitle(f"通话翻译助手 — 独立语种术语与规则 ({loc_zh} ↔ {rem_zh})")
         self._direction_items = self._build_direction_items(self._glossary.list_entries())
-        self.lbl_path.setText(f"当前语言对：{loc_zh} ↔ {rem_zh} ｜ 保存路径：{self._glossary_path}")
+        self.lbl_path.setText(f"当前独立语种：{rem_zh} ({self._remote_lang}) ｜ 隔离路径：{self._glossary_path}")
+
+        # Sync language combo
+        c_idx = self.combo_lang.findData(self._remote_lang)
+        if c_idx >= 0 and self.combo_lang.currentIndex() != c_idx:
+            self.combo_lang.blockSignals(True)
+            self.combo_lang.setCurrentIndex(c_idx)
+            self.combo_lang.blockSignals(False)
+
+        # Populate isolated LanguagePack rule summary
+        try:
+            pack = get_language_pack(self._remote_lang)
+            vp = pack.vad_profile
+            mr = pack.mt_rules
+            sov_txt = "SOV 句尾防切断已开启" if vp.sov_clause_guard else "SVO 标准断句"
+            dual_txt = f"支持双路ASR融合 ({pack.crisp_lang_arg})" if mr.dual_asr_fusion_eligible else "单路高精度 ASR（省显存）"
+            hint_txt = mr.user_prompt_hint or mr.system_hint or "标准自然口语直译"
+            self.lbl_lang_rules_summary.setText(
+                f"🛡️ 语种隔离包 [{pack.name_zh} · {pack.code}]（修改本页绝不影响其他语种）：\n"
+                f"• 断句规则：{sov_txt} ｜ 停顿 {vp.base_hangover_ms}ms（快语速 {vp.fast_hangover_ms}ms / 慢速 {vp.slow_hangover_ms}ms）｜ 软切 {vp.soft_max_s:.1f}s\n"
+                f"• 识别与翻译：{dual_txt} ｜ 翻译策略：{hint_txt}"
+            )
+        except KeyError:
+            self.lbl_lang_rules_summary.setText(f"🛡️ 独立语种术语隔离：{rem_zh} ({self._remote_lang})")
+
         if {self._local_lang, self._remote_lang} == {"zh", "my"}:
             self.lbl_desc.setText(
-                "可固定地名/专词译法；若对方快速口语常把某缅语专词听错，可新增「缅语听错纠正（缅→缅）」词条，在翻译前自动纠回正确缅文。"
+                "可固定地名/专词译法；若对方快速口语常把某缅语专词听错，可新增「缅语听错纠正（缅语→缅语）」词条，在翻译前自动纠回正确缅文。"
             )
             self.edit_test_input.setPlaceholderText("输入一句中文、英文或缅文试试术语命中效果...")
             if not self.edit_test_input.text().strip():
                 self.edit_test_input.setText("请把仰光的型号A200确认单和清关费发过来")
         else:
             self.lbl_desc.setText(
-                f"当前正在编辑「{loc_zh} ↔ {rem_zh}」独立术语表（与其他语种完全隔离）。"
-                "添加专属名词或行业词汇后，翻译时会自动按指定译法锁定输出。"
+                f"当前正在编辑「{rem_zh} ({self._remote_lang})」独立术语表（与其他语种完全物理隔离，互不干扰）。"
+                f"可添加专属名词或「{rem_zh}听错纠正」词条，翻译时会自动锁定输出。"
             )
             self.edit_test_input.setPlaceholderText(f"输入一句{loc_zh}或{rem_zh}试试术语命中效果...")
             if self.edit_test_input.text().strip() == "请把仰光的型号A200确认单和清关费发过来":
@@ -152,14 +204,15 @@ class GlossaryEditorDialog(QDialog):
         glossary: GlossaryStore | None = None,
         glossary_path: Path | None = None,
     ) -> None:
-        """Switch active language pair and reload pair-isolated glossary rules."""
+        """Switch active language pair and reload isolated per-language glossary rules."""
         self._local_lang = (local_lang or "zh").strip().lower() or "zh"
         self._remote_lang = (remote_lang or "my").strip().lower() or "my"
-        self._glossary_path = glossary_path or get_glossary_path_for_pair(
-            self._local_lang, self._remote_lang
-        )
-        self._glossary = glossary if glossary is not None else GlossaryStore.for_pair(
-            self._local_lang, self._remote_lang
+        self._explicit_glossary_path = glossary_path is not None
+        self._glossary_path = glossary_path or get_glossary_path_for_lang(self._remote_lang)
+        self._glossary = (
+            glossary
+            if glossary is not None
+            else GlossaryStore.for_language(self._remote_lang, local_lang=self._local_lang)
         )
         self._refresh_pair_chrome()
         self._load_from_store(self._glossary)
@@ -170,9 +223,31 @@ class GlossaryEditorDialog(QDialog):
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(10)
 
-        header = QLabel("📖 专有名词与行业术语表（按语言对独立管理，不让 AI 乱翻）", self)
+        header_row = QHBoxLayout()
+        header = QLabel("📖 分语种独立术语与规则中心（各语种完全隔离，互不干扰）", self)
         header.setStyleSheet("font-size: 16px; font-weight: 700; color: #F8FAFC;")
-        root.addWidget(header)
+        header_row.addWidget(header, 1)
+
+        lbl_sw = QLabel("编辑语种：", self)
+        lbl_sw.setStyleSheet("color: #93C5FD; font-weight: 700; font-size: 12px;")
+        header_row.addWidget(lbl_sw)
+
+        self.combo_lang = QComboBox(self)
+        self.combo_lang.setObjectName("combo_glossary_lang")
+        self.combo_lang.setMaxVisibleItems(14)
+        self.combo_lang.setToolTip("切换要查看/编辑的独立语种术语表（仅修改该语种文件，绝不影响其他语种）")
+        self.combo_lang.currentIndexChanged.connect(self._on_lang_combo_changed)
+        header_row.addWidget(self.combo_lang)
+        root.addLayout(header_row)
+
+        self.lbl_lang_rules_summary = QLabel("", self)
+        self.lbl_lang_rules_summary.setObjectName("lbl_glossary_lang_rules")
+        self.lbl_lang_rules_summary.setWordWrap(True)
+        self.lbl_lang_rules_summary.setStyleSheet(
+            "background-color: #111D2B; border: 1px solid #264363; border-radius: 7px; "
+            "padding: 7px 10px; color: #BAE6FD; font-size: 11px;"
+        )
+        root.addWidget(self.lbl_lang_rules_summary)
 
         self.lbl_desc = QLabel("", self)
         self.lbl_desc.setWordWrap(True)
@@ -422,13 +497,17 @@ class GlossaryEditorDialog(QDialog):
         )
         dir_label = self.combo_test_dir.currentText() or direction
 
-        if direction == GlossaryDirection.MY_ASR_FIX.value:
-            fixed, hits = temp.apply_myanmar_asr_corrections(text)
+        rem_fix = make_glossary_direction(self._remote_lang, self._remote_lang)
+        if direction == GlossaryDirection.MY_ASR_FIX.value or direction == rem_fix:
+            if direction == GlossaryDirection.MY_ASR_FIX.value:
+                fixed, hits = temp.apply_myanmar_asr_corrections(text)
+            else:
+                fixed, hits = temp.apply_asr_corrections(text, self._remote_lang)
             if not hits:
-                self.lbl_test_output.setText("未命中「缅语听错纠正（缅→缅）」规则。")
+                self.lbl_test_output.setText(f"未命中「{dir_label}」规则。")
                 return
             self.lbl_test_output.setText(
-                f"纠错后缅文预览：{fixed}\n✅ 命中 ({len(hits)} 条)：{', '.join(hits)}"
+                f"纠错后预览：{fixed}\n✅ 命中 ({len(hits)} 条)：{', '.join(hits)}"
             )
             return
 

@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QStandardItemModel
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -37,12 +39,23 @@ from ..core.model_paths import (
     resolve_model_status,
 )
 from ..core.portable import get_models_dir
-from ..core.types import ModelArtifactStatus, SessionMode
+from ..core.types import (
+    USAGE_SCENARIO_LABELS_ZH,
+    ModelArtifactStatus,
+    QualityTier,
+    SessionMode,
+    UsageScenario,
+    normalize_usage_scenario,
+)
+from ..core.vram import probe_gpu_vram
+from ..languages.base import ScenarioExecutionPlan
+from ..languages.planner import plan_scenario
 from ..languages.registry import compute_required_models, get_language_profile
 
 _SOURCE_ZH_MAP: dict[str, str] = {
     "app_models": "便携包 models/",
     "bench_models": "本地 bench/models/",
+    "dev_local": "本机已缓存目录",
     "hf_cache": "HF 本地缓存",
     "missing": "未下载",
 }
@@ -68,25 +81,37 @@ class ModelManagerDialog(QDialog):
         local_lang: str | None = None,
         remote_lang: str | None = None,
         listen_only: bool | None = None,
+        scenario: UsageScenario | SessionMode | str | None = None,
+        quality_tier: QualityTier | str | None = None,
+        available_vram_mib: int | None = None,
         app_root: Path | None = None,
         config_path: Path | None = None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
         self.setObjectName("model_manager_dialog")
-        self.setWindowTitle("模型管理中心 — 按需模型下载、本地导入与热更新")
-        self.resize(900, 720)
+        self.setWindowTitle("模型管理中心 — 按场景与显存档位最小化下载、本地导入与热更新")
+        self.resize(960, 760)
 
         self._config: AppConfig = config if config is not None else load_config(config_path)
         self._config_path = config_path
         self._app_root = Path(app_root) if app_root is not None else None
         self._local_lang = (local_lang or self._config.local_lang or "zh").strip().lower()
         self._remote_lang = (remote_lang or self._config.remote_lang or "my").strip().lower()
-        self._listen_only = (
-            (self._config.session_mode == SessionMode.LISTEN_ONLY)
-            if listen_only is None
-            else bool(listen_only)
+        if scenario is not None:
+            self._scenario = normalize_usage_scenario(scenario)
+        elif listen_only is not None:
+            self._scenario = UsageScenario.LISTEN_ONLY if listen_only else UsageScenario.BIDIRECTIONAL
+        else:
+            self._scenario = self._config.effective_scenario
+        self._listen_only = self._scenario == UsageScenario.LISTEN_ONLY
+        self._quality_tier: str = (
+            quality_tier.value
+            if isinstance(quality_tier, QualityTier)
+            else str(quality_tier if quality_tier is not None else self._config.quality_tier or "auto").strip().lower()
         )
+        self._available_vram_mib = available_vram_mib
+        self._plan: ScenarioExecutionPlan | None = None
 
         self._downloading = False
         self._checking_update = False
@@ -113,6 +138,10 @@ class ModelManagerDialog(QDialog):
     @property
     def required_keys(self) -> tuple[str, ...]:
         return self._required_keys
+
+    @property
+    def execution_plan(self) -> ScenarioExecutionPlan | None:
+        return self._plan
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -149,6 +178,42 @@ class ModelManagerDialog(QDialog):
         self.lbl_models_dir.setStyleSheet("color: #94A3B8; font-size: 11px;")
         self.lbl_models_dir.setWordWrap(True)
         hdr_lay.addWidget(self.lbl_models_dir)
+
+        # Scenario + Tier interactive selector (inspect/download ONLY chosen recipe models)
+        plan_row = QHBoxLayout()
+        plan_row.setSpacing(8)
+
+        lbl_scen = QLabel("使用场景：", header)
+        lbl_scen.setStyleSheet("color: #CBD5E1; font-size: 12px; font-weight: 600;")
+        plan_row.addWidget(lbl_scen)
+
+        self.combo_scenario = QComboBox(header)
+        self.combo_scenario.setObjectName("combo_mm_scenario")
+        for scen in (UsageScenario.BIDIRECTIONAL, UsageScenario.LISTEN_ONLY, UsageScenario.SPEAK_ONLY):
+            lbl_zh, desc_zh = USAGE_SCENARIO_LABELS_ZH[scen]
+            self.combo_scenario.addItem(lbl_zh, scen.value)
+            idx_s = self.combo_scenario.count() - 1
+            self.combo_scenario.setItemData(idx_s, desc_zh, Qt.ItemDataRole.ToolTipRole)
+        self.combo_scenario.currentIndexChanged.connect(self._on_scenario_selector_changed)
+        plan_row.addWidget(self.combo_scenario)
+
+        lbl_tier = QLabel("质量档位：", header)
+        lbl_tier.setStyleSheet("color: #CBD5E1; font-size: 12px; font-weight: 600;")
+        plan_row.addWidget(lbl_tier)
+
+        self.combo_tier = QComboBox(header)
+        self.combo_tier.setObjectName("combo_mm_tier")
+        self.combo_tier.setMinimumWidth(220)
+        self.combo_tier.currentIndexChanged.connect(self._on_tier_selector_changed)
+        plan_row.addWidget(self.combo_tier)
+
+        self.lbl_recipe_summary = QLabel("", header)
+        self.lbl_recipe_summary.setObjectName("lbl_mm_recipe_summary")
+        self.lbl_recipe_summary.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 600;")
+        self.lbl_recipe_summary.setWordWrap(True)
+        plan_row.addWidget(self.lbl_recipe_summary, 1)
+
+        hdr_lay.addLayout(plan_row)
         root.addWidget(header)
 
         # Minimal required models table
@@ -286,11 +351,35 @@ class ModelManagerDialog(QDialog):
         remote_lang: str,
         *,
         listen_only: bool | None = None,
+        scenario: UsageScenario | SessionMode | str | None = None,
+        quality_tier: QualityTier | str | None = None,
     ) -> None:
         self._local_lang = (local_lang or "zh").strip().lower()
         self._remote_lang = (remote_lang or "my").strip().lower()
-        if listen_only is not None:
-            self._listen_only = bool(listen_only)
+        if scenario is not None:
+            self._scenario = normalize_usage_scenario(scenario)
+        elif listen_only is not None:
+            self._scenario = UsageScenario.LISTEN_ONLY if listen_only else UsageScenario.BIDIRECTIONAL
+        self._listen_only = self._scenario == UsageScenario.LISTEN_ONLY
+        if quality_tier is not None:
+            self._quality_tier = (
+                quality_tier.value
+                if isinstance(quality_tier, QualityTier)
+                else str(quality_tier or "auto").strip().lower()
+            )
+        self.refresh_models()
+
+    def _on_scenario_selector_changed(self, _index: int) -> None:
+        scen_val = str(self.combo_scenario.currentData() or UsageScenario.BIDIRECTIONAL.value)
+        self._scenario = normalize_usage_scenario(scen_val)
+        self._listen_only = self._scenario == UsageScenario.LISTEN_ONLY
+        # Auto-pick highest safe tier when switching scenario
+        self._quality_tier = "auto"
+        self.refresh_models()
+
+    def _on_tier_selector_changed(self, _index: int) -> None:
+        tier_val = str(self.combo_tier.currentData() or "auto")
+        self._quality_tier = tier_val
         self.refresh_models()
 
     def _lang_display_name(self, code: str) -> str:
@@ -300,22 +389,84 @@ class ModelManagerDialog(QDialog):
             return code
 
     def refresh_models(self) -> None:
-        plan = compute_required_models(
-            self._local_lang,
-            self._remote_lang,
-            listen_only=self._listen_only,
-        )
-        self._required_keys = plan.required_model_keys
+        vram_info = probe_gpu_vram()
+        avail_mib = self._available_vram_mib if self._available_vram_mib is not None else vram_info.free_mib
+        try:
+            plan = plan_scenario(
+                self._remote_lang,
+                self._scenario,
+                available_vram_mib=avail_mib,
+                requested_tier=self._quality_tier,
+                local_lang=self._local_lang,
+            )
+        except Exception:
+            plan = None
+        self._plan = plan
+
+        # Sync scenario & tier combos without recursive signal loops
+        self.combo_scenario.blockSignals(True)
+        s_idx = self.combo_scenario.findData(self._scenario.value)
+        if s_idx >= 0:
+            self.combo_scenario.setCurrentIndex(s_idx)
+        self.combo_scenario.blockSignals(False)
+
+        if plan is not None:
+            self.combo_tier.blockSignals(True)
+            self.combo_tier.clear()
+            model = self.combo_tier.model()
+            for ev in plan.tiers:
+                est_gib = ev.recipe.estimated_vram_gib
+                vram_txt = "纯CPU" if est_gib <= 0 else f"约 {est_gib:.1f} GB"
+                if ev.allowed:
+                    label = f"{ev.tier_name_zh} ({vram_txt})"
+                    if ev.tier == plan.selected_tier and self._quality_tier == "auto":
+                        label = f"★ {label} [自动推荐]"
+                else:
+                    label = f"🔒 {ev.tier_name_zh} ({vram_txt} · 显存不足)"
+                self.combo_tier.addItem(label, ev.tier)
+                row_i = self.combo_tier.count() - 1
+                tip = ev.block_reason if not ev.allowed else f"{ev.recipe.display_zh}\n{ev.recipe.description_zh}"
+                if ev.note_zh:
+                    tip = f"{tip}\n提示：{ev.note_zh}"
+                self.combo_tier.setItemData(row_i, tip, Qt.ItemDataRole.ToolTipRole)
+                if isinstance(model, QStandardItemModel):
+                    item = model.item(row_i)
+                    if item is not None:
+                        item.setEnabled(ev.allowed)
+            sel_idx = self.combo_tier.findData(plan.selected_tier)
+            if sel_idx >= 0:
+                self.combo_tier.setCurrentIndex(sel_idx)
+            self.combo_tier.blockSignals(False)
+
+            self._required_keys = plan.required_model_keys
+            budget_gib = plan.safe_budget_mib / 1024.0
+            self.lbl_recipe_summary.setText(f"⚡ {plan.recipe_display_zh}（安全预算 {budget_gib:.1f} GB）")
+            self.lbl_recipe_summary.setToolTip(vram_info.summary_zh)
+        else:
+            fallback_plan = compute_required_models(
+                self._local_lang,
+                self._remote_lang,
+                listen_only=self._listen_only,
+            )
+            self._required_keys = fallback_plan.required_model_keys
+            self.lbl_recipe_summary.setText("")
+
         self._statuses = [
             resolve_model_status(k, app_root=self._app_root) for k in self._required_keys
         ]
 
-        mode_zh = "仅译对方" if self._listen_only else "双向通话"
+        mode_zh = USAGE_SCENARIO_LABELS_ZH.get(self._scenario, ("双向通话", ""))[0]
+        tier_zh = (
+            next((ev.tier_name_zh for ev in plan.tiers if ev.tier == plan.selected_tier), plan.selected_tier)
+            if plan is not None
+            else ""
+        )
         loc_zh = self._lang_display_name(self._local_lang)
         rem_zh = self._lang_display_name(self._remote_lang)
-        self.badge_mode.setText(mode_zh)
+        self.badge_mode.setText(f"{mode_zh} · {tier_zh}" if tier_zh else mode_zh)
         self.lbl_pair_summary.setText(
-            f"当前语言对：{loc_zh} ({self._local_lang}) ↔ {rem_zh} ({self._remote_lang}) ｜ 模式：{mode_zh}"
+            f"当前语言对：{loc_zh} ({self._local_lang}) ↔ {rem_zh} ({self._remote_lang}) ｜ 场景：{mode_zh}"
+            + (f" ｜ 档位：{tier_zh}" if tier_zh else "")
         )
 
         self.tbl_models.setRowCount(len(self._statuses))

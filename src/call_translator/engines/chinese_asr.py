@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import gc
 import io
+import os
 import re
 import threading
 import time
@@ -276,6 +277,21 @@ _QWEN3_LANG_HINT_NAMES: dict[str, str] = {
     "ko": "Korean",
     "id": "Indonesian",
     "ru": "Russian",
+    "fr": "French",
+    "de": "German",
+    "es": "Spanish",
+    "pt": "Portuguese",
+    "it": "Italian",
+    "nl": "Dutch",
+    "pl": "Polish",
+    "cs": "Czech",
+    "tr": "Turkish",
+    "ar": "Arabic",
+    "hi": "Hindi",
+    "fa": "Persian",
+    "ms": "Malay",
+    "tl": "Filipino",
+    "fil": "Filipino",
 }
 
 
@@ -293,9 +309,10 @@ class Qwen3ASREngine:
     def __init__(
         self,
         model_dir: Path | str | None = None,
-        device: str = "cuda",
+        device: str = "cpu",
         initial_prompt: str = "",
         hotwords: str = "",
+        threads: int | None = None,
         warmup: bool = True,
     ):
         self.model_dir = Path(model_dir) if model_dir is not None else resolve_model_path("qwen3_asr_0_6b_gguf")
@@ -303,6 +320,12 @@ class Qwen3ASREngine:
         self.device = "cuda" if (requested_device == "cuda" and has_gpu_accelerator()) else "cpu"
         self.initial_prompt = initial_prompt
         self.hotwords = (hotwords or "").strip()
+        if threads is not None:
+            self.threads = max(1, int(threads))
+        elif self.device == "cpu":
+            self.threads = min(8, max(4, (os.cpu_count() or 8) // 2))
+        else:
+            self.threads = 4
         self._lock = threading.Lock()
         self._closed = False
 
@@ -312,8 +335,10 @@ class Qwen3ASREngine:
             model_path=gguf,
             mmproj_path=mmproj,
             device=self.device,
+            n_gpu_layers=0 if self.device == "cpu" else 99,
             ctx_size=2048,
-            threads=4,
+            threads=self.threads,
+            parallel=1,
         )
         if warmup:
             self._run_warmup()

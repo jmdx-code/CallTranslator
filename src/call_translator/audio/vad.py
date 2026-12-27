@@ -1,4 +1,4 @@
-"""Two-stage RMS + Silero ONNX VAD with 256ms pre-roll ring buffer and streaming feed_audio()."""
+"""Two-stage adaptive RMS + Silero ONNX VAD with dynamic noise-floor, speech-rate hangover & valley backtracking."""
 
 from __future__ import annotations
 
@@ -7,13 +7,85 @@ import sys
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import onnxruntime as ort
 
 from ..core.config import get_app_root
 from ..core.types import SpeechSegment
+
+
+@dataclass(frozen=True, slots=True)
+class VadPresetConfig:
+    """User-selectable VAD pacing preset."""
+
+    name: str
+    hangover_scale: float
+    min_hangover_ms: float
+    max_hangover_ms: float
+    soft_max_ms: float
+    backtrack_window_ms: float
+    dip_silence_ms: float
+    adaptive_rate: bool
+
+
+VAD_PRESETS: dict[str, VadPresetConfig] = {
+    "auto_adaptive": VadPresetConfig(
+        name="auto_adaptive",
+        hangover_scale=1.0,
+        min_hangover_ms=288.0,
+        max_hangover_ms=576.0,
+        soft_max_ms=5400.0,
+        backtrack_window_ms=2200.0,
+        dip_silence_ms=160.0,
+        adaptive_rate=True,
+    ),
+    "fast_video": VadPresetConfig(
+        name="fast_video",
+        hangover_scale=0.72,
+        min_hangover_ms=280.0,
+        max_hangover_ms=360.0,
+        soft_max_ms=4800.0,
+        backtrack_window_ms=2400.0,
+        dip_silence_ms=128.0,
+        adaptive_rate=True,
+    ),
+    "slow_call": VadPresetConfig(
+        name="slow_call",
+        hangover_scale=1.15,
+        min_hangover_ms=450.0,
+        max_hangover_ms=650.0,
+        soft_max_ms=7200.0,
+        backtrack_window_ms=1800.0,
+        dip_silence_ms=192.0,
+        adaptive_rate=False,
+    ),
+}
+
+
+def _normalize_preset(preset: str | None) -> str:
+    key = (preset or "auto_adaptive").strip().lower()
+    if key in VAD_PRESETS:
+        return key
+    return "auto_adaptive"
+
+
+def _get_profile_field(profile: Any, *names: str, default: Any = None) -> Any:
+    if profile is None:
+        return default
+    if isinstance(profile, dict):
+        for name in names:
+            if name in profile and profile[name] is not None:
+                return profile[name]
+        return default
+    for name in names:
+        val = getattr(profile, name, None)
+        if val is not None:
+            return val
+    return default
 
 
 def _find_silero_onnx_path() -> Path:
@@ -126,7 +198,7 @@ def _load_silero_onnx_cpu() -> _PureOnnxSileroVAD:
 
 
 class TwoStageSileroVAD:
-    """CPU-only two-stage VAD: fast float32 RMS gate -> Silero ONNX hysteresis state machine."""
+    """CPU-only two-stage adaptive VAD: fast RMS gate -> dynamic noise-floor + speech-rate Silero ONNX."""
 
     SAMPLE_RATE: int = 16000
     FRAME_SAMPLES: int = 512
@@ -145,6 +217,14 @@ class TwoStageSileroVAD:
         dip_silence_ms: int = 160,
         backtrack_window_ms: int = 1500,
         model=None,
+        *,
+        adaptive: bool = True,
+        preset: str = "auto_adaptive",
+        sov_clause_guard: bool = False,
+        noise_floor_margin: float = 1.6,
+        fast_hangover_ms: float | None = None,
+        slow_hangover_ms: float | None = None,
+        vad_profile: Any | None = None,
     ):
         self.rms_floor = float(rms_floor)
         self.speech_threshold = float(speech_threshold)
@@ -153,14 +233,21 @@ class TwoStageSileroVAD:
         self.min_speech_ms = float(min_speech_ms)
         self.hangover_silence_ms = float(hangover_silence_ms)
         self.max_utterance_ms = float(max_utterance_ms)
+
+        self._explicit_soft_max = soft_max_utterance_ms is not None
         if soft_max_utterance_ms is None:
-            # Gentle long-utterance guard: never chops normal sentences, only splits continuous
-            # monologues past ~83% of max_utterance_ms at natural breath valleys.
             self.soft_max_utterance_ms = min(7500.0, self.max_utterance_ms * 0.83)
         else:
             self.soft_max_utterance_ms = float(soft_max_utterance_ms)
         self.dip_silence_ms = max(64.0, float(dip_silence_ms))
         self.backtrack_window_ms = max(0.0, float(backtrack_window_ms))
+
+        self.adaptive = bool(adaptive)
+        self.preset = _normalize_preset(preset)
+        self.sov_clause_guard = bool(sov_clause_guard)
+        self.noise_floor_margin = max(1.1, float(noise_floor_margin))
+        self._fast_hangover_ms = float(fast_hangover_ms) if fast_hangover_ms is not None else 310.0
+        self._slow_hangover_ms = float(slow_hangover_ms) if slow_hangover_ms is not None else max(500.0, self.hangover_silence_ms)
 
         self._lock = threading.Lock()
         self._model = model if model is not None else _load_silero_onnx_cpu()
@@ -178,11 +265,128 @@ class TwoStageSileroVAD:
         self._low_rms_streak = 0
         self._idle_silent_frames = 0
         self._peak_rms = 0.0
+        self._internal_pause_count = 0
+        self._was_in_dip = False
+
+        # Dynamic noise-floor tracker (rolling non-speech RMS percentile + EMA)
+        self._bg_rms_window: deque[float] = deque(maxlen=125)
+        self._noise_floor_rms: float = self.rms_floor
+        self._noise_update_counter: int = 0
+
+        # Speech-rate cadence tracker across recent utterances
+        self._recent_densities: deque[float] = deque(maxlen=6)
+        self._recent_durations_ms: deque[float] = deque(maxlen=6)
+        self._speech_rate_index: float = 0.45
+
+        if vad_profile is not None:
+            self.apply_vad_profile(vad_profile, preset=self.preset)
+
+    @classmethod
+    def from_profile(
+        cls,
+        vad_profile: Any,
+        *,
+        preset: str = "auto_adaptive",
+        model=None,
+        **kwargs: Any,
+    ) -> "TwoStageSileroVAD":
+        """Construct a TwoStageSileroVAD configured from a LanguageVadProfile."""
+        return cls(vad_profile=vad_profile, preset=preset, model=model, **kwargs)
+
+    def apply_vad_profile(self, vad_profile: Any, *, preset: str | None = None) -> None:
+        """Apply per-language LanguageVadProfile parameters cleanly under lock."""
+        with self._lock:
+            if preset is not None:
+                self.preset = _normalize_preset(preset)
+            if vad_profile is None:
+                return
+
+            base_hang = _get_profile_field(vad_profile, "base_hangover_ms", "hangover_silence_ms")
+            if base_hang is not None:
+                self.hangover_silence_ms = max(160.0, float(base_hang))
+
+            fast_hang = _get_profile_field(vad_profile, "fast_hangover_ms")
+            if fast_hang is not None:
+                self._fast_hangover_ms = max(220.0, float(fast_hang))
+
+            slow_hang = _get_profile_field(vad_profile, "slow_hangover_ms")
+            if slow_hang is not None:
+                self._slow_hangover_ms = max(self.hangover_silence_ms, float(slow_hang))
+
+            hard_s = _get_profile_field(vad_profile, "hard_max_s")
+            hard_ms = _get_profile_field(vad_profile, "max_utterance_ms", "vad_max_utterance_ms")
+            if hard_s is not None:
+                self.max_utterance_ms = max(2500.0, float(hard_s) * 1000.0)
+            elif hard_ms is not None:
+                self.max_utterance_ms = max(2500.0, float(hard_ms))
+
+            soft_s = _get_profile_field(vad_profile, "soft_max_s")
+            soft_ms = _get_profile_field(vad_profile, "soft_max_utterance_ms")
+            if soft_s is not None:
+                self.soft_max_utterance_ms = max(2000.0, min(self.max_utterance_ms * 0.92, float(soft_s) * 1000.0))
+                self._explicit_soft_max = False
+            elif soft_ms is not None:
+                self.soft_max_utterance_ms = max(2000.0, min(self.max_utterance_ms * 0.92, float(soft_ms)))
+                self._explicit_soft_max = False
+
+            bt_s = _get_profile_field(vad_profile, "backtrack_window_s")
+            bt_ms = _get_profile_field(vad_profile, "backtrack_window_ms")
+            if bt_s is not None:
+                self.backtrack_window_ms = max(500.0, float(bt_s) * 1000.0)
+            elif bt_ms is not None:
+                self.backtrack_window_ms = max(500.0, float(bt_ms))
+
+            min_sp = _get_profile_field(vad_profile, "min_speech_ms")
+            if min_sp is not None:
+                self.min_speech_ms = max(128.0, float(min_sp))
+
+            dip_ms = _get_profile_field(vad_profile, "dip_silence_ms")
+            if dip_ms is not None:
+                self.dip_silence_ms = max(64.0, float(dip_ms))
+
+            sov = _get_profile_field(vad_profile, "sov_clause_guard")
+            if sov is not None:
+                self.sov_clause_guard = bool(sov)
+
+            nfm = _get_profile_field(vad_profile, "noise_floor_margin")
+            if nfm is not None:
+                self.noise_floor_margin = max(1.1, float(nfm))
+
+            st = _get_profile_field(vad_profile, "vad_speech_threshold", "speech_threshold")
+            if st is not None:
+                self.speech_threshold = float(st)
+
+            nt = _get_profile_field(vad_profile, "vad_neg_threshold", "neg_threshold")
+            if nt is not None:
+                self.neg_threshold = float(nt)
 
     @property
     def in_speech(self) -> bool:
         with self._lock:
             return self._in_speech
+
+    @property
+    def noise_floor_rms(self) -> float:
+        with self._lock:
+            return float(self._noise_floor_rms)
+
+    @property
+    def telemetry(self) -> dict[str, Any]:
+        """Diagnostic snapshot of adaptive VAD thresholds and speech-rate state."""
+        with self._lock:
+            eff_sp, eff_neg = self._effective_thresholds_locked()
+            return {
+                "preset": self.preset,
+                "adaptive": self.adaptive,
+                "sov_clause_guard": self.sov_clause_guard,
+                "noise_floor_rms": round(self._noise_floor_rms, 6),
+                "speech_rate_index": round(self._speech_rate_index, 3),
+                "effective_speech_threshold": round(eff_sp, 3),
+                "effective_neg_threshold": round(eff_neg, 3),
+                "effective_hangover_ms": round(self._effective_hangover_ms_locked(), 1),
+                "effective_soft_max_ms": round(self._effective_soft_max_ms_locked(), 1),
+                "effective_backtrack_ms": round(self._effective_backtrack_ms_locked(), 1),
+            }
 
     def reset(self) -> None:
         with self._lock:
@@ -190,6 +394,12 @@ class TwoStageSileroVAD:
             self._remainder = np.zeros(0, dtype=np.float32)
             self._clear_speech_locked()
             self._idle_silent_frames = 0
+            self._bg_rms_window.clear()
+            self._noise_floor_rms = self.rms_floor
+            self._noise_update_counter = 0
+            self._recent_densities.clear()
+            self._recent_durations_ms.clear()
+            self._speech_rate_index = 0.45
             self._reset_model_states_locked()
 
     def _reset_model_states_locked(self) -> None:
@@ -206,11 +416,129 @@ class TwoStageSileroVAD:
         self._trailing_silent_frames = 0
         self._low_rms_streak = 0
         self._peak_rms = 0.0
+        self._internal_pause_count = 0
+        self._was_in_dip = False
 
     def _infer_prob_locked(self, frame: np.ndarray) -> float:
         arr = np.asarray(frame, dtype=np.float32)
         prob = self._model(arr, self.SAMPLE_RATE)
         return float(prob.item() if hasattr(prob, "item") else prob)
+
+    def _update_noise_floor_locked(self, rms: float) -> None:
+        if not self.adaptive:
+            return
+        self._bg_rms_window.append(float(rms))
+        self._noise_update_counter += 1
+        if len(self._bg_rms_window) >= 8 and (self._noise_update_counter % 4 == 0 or len(self._bg_rms_window) == 8):
+            # 25th percentile tracks steady BGM/room noise bed without being pulled up by speech peaks
+            p25 = float(np.percentile(np.fromiter(self._bg_rms_window, dtype=np.float32), 25))
+            target = max(self.rms_floor, min(0.08, p25))
+            alpha = 0.22 if target < self._noise_floor_rms else 0.14
+            self._noise_floor_rms = (1.0 - alpha) * self._noise_floor_rms + alpha * target
+
+    def _effective_thresholds_locked(self) -> tuple[float, float]:
+        """Adapt Silero onset/offset hysteresis slightly when loud BGM/noise is present."""
+        if not self.adaptive:
+            return self.speech_threshold, self.neg_threshold
+        ratio = self._noise_floor_rms / max(self.rms_floor, 1e-6)
+        if ratio <= 2.2:
+            return self.speech_threshold, self.neg_threshold
+        # Smooth ramp up in loud BGM (e.g. ratio 3..10) so BGM melody doesn't trap VAD forever
+        bump = min(0.12, 0.022 * (ratio - 2.2))
+        eff_sp = min(0.64, self.speech_threshold + bump)
+        eff_neg = min(0.44, self.neg_threshold + bump * 0.75)
+        return eff_sp, eff_neg
+
+    def _compute_speech_rate_index_locked(self) -> float:
+        """Estimate live speech pace in [0.0=slow conversational, 1.0=fast continuous narration]."""
+        cur_frames = len(self._speech_frames)
+        cur_total_ms = cur_frames * self.FRAME_MS
+        if cur_frames >= 16:
+            cur_density = min(1.0, self._voiced_ms / max(self.FRAME_MS, cur_total_ms))
+            # Long utterances with very few internal pauses indicate fast continuous narration
+            dur_factor = min(1.0, max(0.0, (cur_total_ms - 1800.0) / 3600.0))
+            pause_penalty = min(0.35, 0.10 * self._internal_pause_count)
+            cur_idx = max(0.0, min(1.0, 0.65 * max(0.0, (cur_density - 0.50) / 0.45) + 0.35 * dur_factor - pause_penalty))
+        else:
+            cur_idx = self._speech_rate_index
+
+        if self._recent_densities:
+            hist_density = sum(self._recent_densities) / float(len(self._recent_densities))
+            hist_dur = sum(self._recent_durations_ms) / float(len(self._recent_durations_ms))
+            hist_idx = max(
+                0.0,
+                min(
+                    1.0,
+                    0.65 * max(0.0, (hist_density - 0.50) / 0.45)
+                    + 0.35 * min(1.0, max(0.0, (hist_dur - 2200.0) / 4000.0)),
+                ),
+            )
+            return 0.60 * cur_idx + 0.40 * hist_idx if cur_frames >= 16 else hist_idx
+        return cur_idx
+
+    def _effective_hangover_ms_locked(self) -> float:
+        p_cfg = VAD_PRESETS[self.preset]
+        if not self.adaptive:
+            return self.hangover_silence_ms
+
+        if self.preset == "slow_call":
+            base = max(self.hangover_silence_ms * p_cfg.hangover_scale, p_cfg.min_hangover_ms)
+            return min(p_cfg.max_hangover_ms, base + (40.0 if self.sov_clause_guard else 0.0))
+
+        rate = self._compute_speech_rate_index_locked()
+        self._speech_rate_index = rate
+
+        # Interpolate smoothly between slow conversational hangover and fast narration hangover
+        fast_h = max(p_cfg.min_hangover_ms, min(self._fast_hangover_ms, 340.0))
+        slow_h = min(p_cfg.max_hangover_ms, max(self._slow_hangover_ms, self.hangover_silence_ms))
+        if self.preset == "fast_video":
+            hang = fast_h + (1.0 - rate) * (p_cfg.max_hangover_ms - fast_h)
+        else:
+            # auto_adaptive: fast continuous speech -> ~288-340ms; slow calls -> ~450-550ms
+            hang = slow_h - rate * (slow_h - fast_h)
+
+        # SOV languages (my/ja/ko): small floor guard so clause-final negation/verbs stay attached
+        if self.sov_clause_guard:
+            hang = max(hang, min(self.hangover_silence_ms, 352.0))
+            if len(self._speech_frames) * self.FRAME_MS < 2400.0:
+                hang = max(hang, min(slow_h, self.hangover_silence_ms * 0.92))
+
+        return max(p_cfg.min_hangover_ms, min(p_cfg.max_hangover_ms, hang))
+
+    def _effective_soft_max_ms_locked(self) -> float:
+        if not self.adaptive or self._explicit_soft_max:
+            return self.soft_max_utterance_ms
+
+        p_cfg = VAD_PRESETS[self.preset]
+        if self.preset == "fast_video":
+            return min(self.max_utterance_ms * 0.85, p_cfg.soft_max_ms)
+        if self.preset == "slow_call":
+            return min(self.max_utterance_ms * 0.88, max(self.soft_max_utterance_ms, p_cfg.soft_max_ms))
+
+        # auto_adaptive: fast continuous narration pulls soft_max into ~4.8-5.5s for clean valley splitting;
+        # slow conversational turns keep comfortable ~6.5-7.5s.
+        rate = self._speech_rate_index
+        fast_soft = 4900.0 if not self.sov_clause_guard else 5300.0
+        slow_soft = min(7500.0, self.max_utterance_ms * 0.83)
+        soft = slow_soft - rate * max(0.0, slow_soft - fast_soft)
+        return max(3800.0, min(self.max_utterance_ms * 0.90, soft))
+
+    def _effective_backtrack_ms_locked(self) -> float:
+        if not self.adaptive:
+            return self.backtrack_window_ms
+        p_cfg = VAD_PRESETS[self.preset]
+        if self.preset == "fast_video" or self._speech_rate_index >= 0.60:
+            return max(self.backtrack_window_ms, min(2500.0, p_cfg.backtrack_window_ms))
+        return max(self.backtrack_window_ms, 1800.0)
+
+    def _effective_dip_ms_locked(self) -> float:
+        if not self.adaptive:
+            return self.dip_silence_ms
+        p_cfg = VAD_PRESETS[self.preset]
+        dip = min(self.dip_silence_ms, p_cfg.dip_silence_ms) if self.preset == "fast_video" else self.dip_silence_ms
+        if self.sov_clause_guard:
+            dip = max(dip, 160.0)
+        return dip
 
     def _finalize_segment_locked(
         self,
@@ -248,6 +576,10 @@ class TwoStageSileroVAD:
                 peak_rms=peak_rms,
                 timestamp=time.time(),
             )
+            # Record utterance cadence statistics for adaptive pacing
+            density = min(1.0, self._voiced_ms / max(self.FRAME_MS, n_total * self.FRAME_MS))
+            self._recent_densities.append(density)
+            self._recent_durations_ms.append(dur_ms)
 
         if carry_over and rem_frames:
             # Keep 2 frames (64 ms) acoustic onset overlap so no initial consonant is clipped
@@ -256,10 +588,13 @@ class TwoStageSileroVAD:
             self._frame_rms = self._frame_rms[split_at - ov : split_at] + rem_rms
             self._frame_prob = self._frame_prob[split_at - ov : split_at] + rem_prob
             self._in_speech = True
-            self._voiced_ms = sum(self.FRAME_MS for p in self._frame_prob if p >= self.neg_threshold)
+            _eff_sp, eff_neg = self._effective_thresholds_locked()
+            self._voiced_ms = sum(self.FRAME_MS for p in self._frame_prob if p >= eff_neg)
             self._silence_ms = 0.0
             self._trailing_silent_frames = 0
             self._low_rms_streak = 0
+            self._internal_pause_count = 0
+            self._was_in_dip = False
             self._peak_rms = max(self._frame_rms) if self._frame_rms else 0.0
         else:
             self._clear_speech_locked()
@@ -267,30 +602,37 @@ class TwoStageSileroVAD:
 
         return segment
 
-    def _find_energy_valley_locked(self) -> int:
-        """Backtrack over the trailing window to find the lowest RMS/prob breath valley."""
+    def _find_energy_valley_locked(self, backtrack_ms: float | None = None) -> int:
+        """Backtrack over the trailing window to find the cleanest noise-floor-adjusted breath valley."""
         n = len(self._speech_frames)
-        if self.backtrack_window_ms <= 0 or n < 12:
+        bt_ms = self._effective_backtrack_ms_locked() if backtrack_ms is None else float(backtrack_ms)
+        if bt_ms <= 0 or n < 12:
             return n
-        back_n = max(4, int(self.backtrack_window_ms / self.FRAME_MS))
+        back_n = max(4, int(bt_ms / self.FRAME_MS))
         min_keep = max(int(self.min_speech_ms / self.FRAME_MS) + 2, n - back_n)
         if min_keep >= n - 1:
             return n
+
+        # Subtract tracked BGM noise floor so music-floor valleys stand out clearly
+        floor_base = self._noise_floor_rms * 0.85 if self.adaptive else 0.0
+        excess_denom = max(1e-6, self._peak_rms - floor_base)
+
         best_idx = n
         best_score = float("inf")
         max_score = 0.0
-        denom = self._peak_rms + 1e-6
         for k in range(min_keep, n - 1):
             lo = max(0, k - 1)
             hi = min(n, k + 2)
             w_rms = sum(self._frame_rms[lo:hi]) / float(hi - lo)
             w_prob = sum(self._frame_prob[lo:hi]) / float(hi - lo)
-            score = (w_rms / denom) + 0.5 * w_prob
+            rel_rms = max(0.0, w_rms - floor_base) / excess_denom
+            score = rel_rms + 0.65 * w_prob
             if score > max_score:
                 max_score = score
             if score < best_score:
                 best_score = score
                 best_idx = k + 1
+
         # Only backtrack when a genuine breath/energy valley exists; on flat continuous energy, split at n.
         if max_score <= 0.0 or best_score >= max_score * 0.85:
             return n
@@ -299,9 +641,10 @@ class TwoStageSileroVAD:
     def _process_frame_locked(self, frame: np.ndarray) -> SpeechSegment | None:
         rms = float(np.sqrt(np.mean(frame * frame)))
 
-        # Stage 1: Fast RMS energy gate
+        # Stage 1: Fast RMS energy gate (never skips frames >= rms_floor so quiet syllables are preserved)
         if rms < self.rms_floor:
             prob = 0.0
+            self._update_noise_floor_locked(rms)
             if not self._in_speech:
                 self._idle_silent_frames += 1
                 if self._idle_silent_frames == 10:
@@ -311,8 +654,16 @@ class TwoStageSileroVAD:
             # Stage 2: Silero ONNX inference on CPU
             prob = self._infer_prob_locked(frame)
 
+        eff_speech_th, eff_neg_th = self._effective_thresholds_locked()
+
         if not self._in_speech:
-            if prob >= self.speech_threshold:
+            if prob < eff_neg_th:
+                self._update_noise_floor_locked(rms)
+            # In loud BGM, also require minimal acoustic presence above 0.85*noise_floor for onset
+            onset_energy_ok = True
+            if self.adaptive and self._noise_floor_rms > self.rms_floor * 3.0:
+                onset_energy_ok = rms >= self._noise_floor_rms * 0.90
+            if prob >= eff_speech_th and onset_energy_ok:
                 self._in_speech = True
                 pr = list(self._preroll)
                 self._speech_frames = pr + [frame]
@@ -323,6 +674,8 @@ class TwoStageSileroVAD:
                 self._silence_ms = 0.0
                 self._trailing_silent_frames = 0
                 self._low_rms_streak = 0
+                self._internal_pause_count = 0
+                self._was_in_dip = False
                 self._peak_rms = max(self._frame_rms)
             else:
                 if self.preroll_frames > 0:
@@ -336,26 +689,57 @@ class TwoStageSileroVAD:
         if rms > self._peak_rms:
             self._peak_rms = rms
 
-        if prob >= self.neg_threshold:
+        if prob >= eff_neg_th:
+            if self._was_in_dip:
+                self._internal_pause_count += 1
+                self._was_in_dip = False
             self._voiced_ms += self.FRAME_MS
             self._silence_ms = 0.0
             self._trailing_silent_frames = 0
         else:
             self._silence_ms += self.FRAME_MS
             self._trailing_silent_frames += 1
+            if self._silence_ms >= 64.0:
+                self._was_in_dip = True
+            if prob < eff_neg_th * 0.65:
+                self._update_noise_floor_locked(rms)
 
-        if rms < max(self.rms_floor * 1.5, self._peak_rms * 0.22):
+        # Noise-floor-adjusted low-energy valley detection (works cleanly even over loud BGM!)
+        floor_base = self._noise_floor_rms * 0.85 if self.adaptive else 0.0
+        excess_rms = max(0.0, rms - floor_base)
+        excess_peak = max(1e-6, self._peak_rms - floor_base)
+        bgm_valley = (
+            self.adaptive
+            and self._noise_floor_rms > self.rms_floor * 2.2
+            and rms <= self._noise_floor_rms * self.noise_floor_margin
+            and prob < eff_speech_th
+        )
+        if rms < max(self.rms_floor * 1.5, self._peak_rms * 0.22) or excess_rms < excess_peak * 0.22 or bgm_valley:
             self._low_rms_streak += 1
         else:
             self._low_rms_streak = 0
 
-        if self._silence_ms >= self.hangover_silence_ms:
+        eff_hangover_ms = self._effective_hangover_ms_locked()
+        if self._silence_ms >= eff_hangover_ms:
             return self._finalize_segment_locked(trim_hangover=True)
 
         total_ms = len(self._speech_frames) * self.FRAME_MS
-        if 0 < self.soft_max_utterance_ms <= total_ms < self.max_utterance_ms:
-            if self._silence_ms >= self.dip_silence_ms or self._low_rms_streak >= 3:
+        eff_soft_max_ms = self._effective_soft_max_ms_locked()
+        eff_dip_ms = self._effective_dip_ms_locked()
+
+        if 0 < eff_soft_max_ms <= total_ms < self.max_utterance_ms:
+            if self._silence_ms >= eff_dip_ms or self._low_rms_streak >= 3:
                 return self._finalize_segment_locked(trim_hangover=False)
+            # In fast continuous narration, if utterance runs well past soft_max with no trailing dip,
+            # backtrack to the best recent breath/energy valley (never cuts on flat synthetic energy).
+            if self.adaptive and not self._explicit_soft_max and total_ms >= eff_soft_max_ms + 1100.0:
+                cut_idx = self._find_energy_valley_locked()
+                if cut_idx < len(self._speech_frames):
+                    return self._finalize_segment_locked(
+                        trim_hangover=False,
+                        cut_idx=cut_idx,
+                        carry_over=True,
+                    )
 
         if total_ms >= self.max_utterance_ms:
             cut_idx = self._find_energy_valley_locked()

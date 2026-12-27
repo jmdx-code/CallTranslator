@@ -14,6 +14,15 @@ if TYPE_CHECKING:
         can_use_qwen3_asr,
         clean_qwen3_asr_output,
     )
+    from .crisp_asr import (
+        OMNIASR_FLORES_LANG_IDS,
+        CrispASRResult,
+        CrispOmniASREngine,
+        can_use_crisp_asr,
+        resolve_crisp_lang_arg,
+        resolve_crispasr_exe,
+        resolve_omniasr_model_path,
+    )
     from .multilingual_tts import (
         KokoroOnnxTtsEngine,
         MmsVitsTtsEngine,
@@ -22,6 +31,7 @@ if TYPE_CHECKING:
         create_tts_engine,
     )
     from .myanmar_asr import ConformerASR, MyanmarASREngine, MyanmarASRResult
+    from .myanmar_asr_onnx import MyanmarASROnnxEngine
     from .translator import (
         AsymmetricTranslator,
         HyMT2Translator,
@@ -46,6 +56,13 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "Qwen3ASREngine": (".chinese_asr", "Qwen3ASREngine"),
     "can_use_qwen3_asr": (".chinese_asr", "can_use_qwen3_asr"),
     "clean_qwen3_asr_output": (".chinese_asr", "clean_qwen3_asr_output"),
+    "CrispASRResult": (".crisp_asr", "CrispASRResult"),
+    "CrispOmniASREngine": (".crisp_asr", "CrispOmniASREngine"),
+    "OMNIASR_FLORES_LANG_IDS": (".crisp_asr", "OMNIASR_FLORES_LANG_IDS"),
+    "can_use_crisp_asr": (".crisp_asr", "can_use_crisp_asr"),
+    "resolve_crisp_lang_arg": (".crisp_asr", "resolve_crisp_lang_arg"),
+    "resolve_crispasr_exe": (".crisp_asr", "resolve_crispasr_exe"),
+    "resolve_omniasr_model_path": (".crisp_asr", "resolve_omniasr_model_path"),
     "KokoroOnnxTtsEngine": (".multilingual_tts", "KokoroOnnxTtsEngine"),
     "MmsVitsTtsEngine": (".multilingual_tts", "MmsVitsTtsEngine"),
     "MultilingualTTSEngine": (".multilingual_tts", "MultilingualTTSEngine"),
@@ -53,6 +70,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "create_tts_engine": (".multilingual_tts", "create_tts_engine"),
     "ConformerASR": (".myanmar_asr", "ConformerASR"),
     "MyanmarASREngine": (".myanmar_asr", "MyanmarASREngine"),
+    "MyanmarASROnnxEngine": (".myanmar_asr_onnx", "MyanmarASROnnxEngine"),
     "MyanmarASRResult": (".myanmar_asr", "MyanmarASRResult"),
     "AsymmetricTranslator": (".translator", "AsymmetricTranslator"),
     "HyMT2Translator": (".translator", "HyMT2Translator"),
@@ -73,6 +91,8 @@ __all__ = [
     "ChineseASREngine",
     "ChineseASRResult",
     "ConformerASR",
+    "CrispASRResult",
+    "CrispOmniASREngine",
     "DEFAULT_CHINESE_INITIAL_PROMPT",
     "DEFAULT_F5_REF_TEXT",
     "F5MyanmarTtsEngine",
@@ -83,18 +103,24 @@ __all__ = [
     "MultilingualTTSEngine",
     "MyToZhResult",
     "MyanmarASREngine",
+    "MyanmarASROnnxEngine",
     "MyanmarASRResult",
     "MyanmarTTSEngine",
+    "OMNIASR_FLORES_LANG_IDS",
     "PiperOnnxTtsEngine",
     "Qwen3ASREngine",
     "TTSResult",
     "TranslationResult",
     "ZhToMyResult",
+    "can_use_crisp_asr",
     "can_use_hy_mt2",
     "can_use_qwen3_asr",
     "clean_burmese_text",
     "clean_qwen3_asr_output",
     "create_tts_engine",
+    "resolve_crisp_lang_arg",
+    "resolve_crispasr_exe",
+    "resolve_omniasr_model_path",
 ]
 
 

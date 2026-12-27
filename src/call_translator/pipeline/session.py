@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import gc
 import json
 import queue
@@ -30,26 +31,33 @@ from ..audio.playback import PlaybackController
 from ..audio.vad import TwoStageSileroVAD
 from ..core.compliance import configure_offline_env, install_f5_stubs
 from ..core.config import AppConfig, get_user_data_dir
-from ..core.model_paths import all_required_models_cached
+from ..core.model_paths import all_required_models_cached, resolve_model_status
 from ..core.types import (
     AudioDeviceInfo,
     Direction,
     ModelTier,
     PendingConfirmation,
     PipelineState,
+    QualityTier,
     SessionMode,
     SpeechSegment,
     SubtitleRecord,
     TelemetrySnapshot,
+    UsageScenario,
     UtteranceEvent,
     make_glossary_direction,
+    normalize_usage_scenario,
 )
+from ..core.vram import GpuVramInfo, probe_gpu_vram
 from ..engines.chinese_asr import ChineseASREngine, Qwen3ASREngine, can_use_qwen3_asr
+from ..engines.crisp_asr import CrispOmniASREngine, can_use_crisp_asr
 from ..engines.multilingual_tts import MultilingualTTSEngine
 from ..engines.myanmar_asr_onnx import MyanmarASROnnxEngine, resolve_myanmar_asr_onnx_dir
 from ..engines.translator import AsymmetricTranslator, HyMT2Translator, ZhToMyResult, can_use_hy_mt2
 from ..engines.tts import MyanmarTTSEngine
-from ..languages.registry import get_language_profile, get_rule_pack
+from ..languages.base import LanguagePack, ScenarioExecutionPlan
+from ..languages.planner import plan_scenario
+from ..languages.registry import get_language_pack, get_language_profile, get_rule_pack
 from ..text.echo_guard import EchoGuard
 from ..text.glossary import GlossaryStore
 
@@ -124,6 +132,7 @@ class TranslationSession:
         vad_b: TwoStageSileroVAD | None = None,
         chinese_asr: Any | None = None,
         myanmar_asr: Any | None = None,
+        peer_asr_secondary: Any | None = None,
         translator: Any | None = None,
         tts: Any | None = None,
     ):
@@ -161,12 +170,18 @@ class TranslationSession:
         self._injected_vad_b = vad_b is not None
         self._chinese_asr = chinese_asr
         self._myanmar_asr = myanmar_asr
+        self._peer_asr_secondary = peer_asr_secondary
         self._translator = translator
         self._tts = tts
         self._loaded_tier: ModelTier | None = None
         self._loaded_mode: SessionMode | None = None
+        self._loaded_scenario: UsageScenario | None = None
+        self._loaded_quality_tier: str | None = None
         self._loaded_local_lang: str | None = None
         self._loaded_remote_lang: str | None = None
+        self._execution_plan: ScenarioExecutionPlan | None = None
+        self._dual_asr_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._last_gpu_info: GpuVramInfo | None = None
 
         # Audio devices & streams
         self._inventory: DeviceInventory | None = None
@@ -219,6 +234,14 @@ class TranslationSession:
         return str(self.config.remote_lang or "my").strip().lower() or "my"
 
     @property
+    def usage_scenario(self) -> UsageScenario:
+        return self.config.effective_scenario
+
+    @property
+    def execution_plan(self) -> ScenarioExecutionPlan | None:
+        return self._execution_plan
+
+    @property
     def state(self) -> PipelineState:
         return self._state
 
@@ -264,54 +287,117 @@ class TranslationSession:
                 pass
 
     # ------------------------------------------------------------------
-    # Model Lifecycle & VRAM-Safe Tier Switching
+    # Model Lifecycle, Scenario Planner & VRAM-Safe Tier Switching
     # ------------------------------------------------------------------
+
+    def _get_pack_safe(self, lang_code: str) -> LanguagePack | None:
+        try:
+            return get_language_pack(lang_code)
+        except KeyError:
+            return None
+
+    def compute_execution_plan(
+        self,
+        *,
+        lang_code: str | None = None,
+        local_lang: str | None = None,
+        scenario: UsageScenario | SessionMode | str | None = None,
+        available_vram_mib: int | None = None,
+        requested_tier: QualityTier | str | None = None,
+        budget_already_adjusted: bool = False,
+    ) -> ScenarioExecutionPlan:
+        """Compute VRAM-safe ScenarioExecutionPlan for the active or requested language & scenario."""
+        rem = (lang_code or self.remote_lang).strip().lower() or "my"
+        loc = (local_lang or self.local_lang).strip().lower() or "zh"
+        scen = normalize_usage_scenario(scenario if scenario is not None else self.usage_scenario)
+        req_tier = self.config.quality_tier if requested_tier is None else requested_tier
+        return plan_scenario(
+            rem,
+            scen,
+            available_vram_mib=available_vram_mib,
+            requested_tier=req_tier,
+            local_lang=loc,
+            budget_already_adjusted=budget_already_adjusted,
+        )
 
     def _ensure_vads(self) -> None:
         cfg = self.config
+        loc_pack = self._get_pack_safe(self.local_lang)
+        rem_pack = self._get_pack_safe(self.remote_lang)
         loc_prof = get_language_profile(self.local_lang)
         rem_prof = get_language_profile(self.remote_lang)
 
         if self._vad_a is None:
-            hang_a = (
-                cfg.vad_mic_hangover_silence_ms
-                if self.local_lang == "zh"
-                else loc_prof.vad_hangover_silence_ms
-            )
-            max_a = (
-                cfg.vad_max_utterance_ms
-                if self.local_lang in ("zh", "my")
-                else loc_prof.vad_max_utterance_ms
-            )
-            self._vad_a = TwoStageSileroVAD(
-                rms_floor=cfg.vad_rms_floor,
-                speech_threshold=cfg.vad_speech_threshold,
-                neg_threshold=cfg.vad_neg_threshold,
-                preroll_frames=cfg.vad_preroll_frames,
-                min_speech_ms=cfg.vad_min_speech_ms,
-                hangover_silence_ms=hang_a,
-                max_utterance_ms=max_a,
-            )
+            if loc_pack is not None:
+                self._vad_a = TwoStageSileroVAD.from_profile(
+                    loc_pack.vad_profile,
+                    preset=cfg.vad_preset,
+                    rms_floor=cfg.vad_rms_floor,
+                    preroll_frames=cfg.vad_preroll_frames,
+                )
+            else:
+                hang_a = (
+                    cfg.vad_mic_hangover_silence_ms
+                    if self.local_lang == "zh"
+                    else loc_prof.vad_hangover_silence_ms
+                )
+                max_a = (
+                    cfg.vad_max_utterance_ms
+                    if self.local_lang in ("zh", "my")
+                    else loc_prof.vad_max_utterance_ms
+                )
+                self._vad_a = TwoStageSileroVAD(
+                    rms_floor=cfg.vad_rms_floor,
+                    speech_threshold=cfg.vad_speech_threshold,
+                    neg_threshold=cfg.vad_neg_threshold,
+                    preroll_frames=cfg.vad_preroll_frames,
+                    min_speech_ms=cfg.vad_min_speech_ms,
+                    hangover_silence_ms=hang_a,
+                    max_utterance_ms=max_a,
+                    preset=cfg.vad_preset,
+                )
         if self._vad_b is None:
-            hang_b = (
-                cfg.vad_hangover_silence_ms
-                if self.remote_lang == "my"
-                else rem_prof.vad_hangover_silence_ms
-            )
-            max_b = (
-                cfg.vad_max_utterance_ms
-                if self.remote_lang in ("zh", "my")
-                else rem_prof.vad_max_utterance_ms
-            )
-            self._vad_b = TwoStageSileroVAD(
-                rms_floor=cfg.vad_rms_floor,
-                speech_threshold=cfg.vad_speech_threshold,
-                neg_threshold=cfg.vad_neg_threshold,
-                preroll_frames=cfg.vad_preroll_frames,
-                min_speech_ms=cfg.vad_min_speech_ms,
-                hangover_silence_ms=hang_b,
-                max_utterance_ms=max_b,
-            )
+            if rem_pack is not None:
+                self._vad_b = TwoStageSileroVAD.from_profile(
+                    rem_pack.vad_profile,
+                    preset=cfg.vad_preset,
+                    rms_floor=cfg.vad_rms_floor,
+                    preroll_frames=cfg.vad_preroll_frames,
+                )
+            else:
+                hang_b = (
+                    cfg.vad_hangover_silence_ms
+                    if self.remote_lang == "my"
+                    else rem_prof.vad_hangover_silence_ms
+                )
+                max_b = (
+                    cfg.vad_max_utterance_ms
+                    if self.remote_lang in ("zh", "my")
+                    else rem_prof.vad_max_utterance_ms
+                )
+                self._vad_b = TwoStageSileroVAD(
+                    rms_floor=cfg.vad_rms_floor,
+                    speech_threshold=cfg.vad_speech_threshold,
+                    neg_threshold=cfg.vad_neg_threshold,
+                    preroll_frames=cfg.vad_preroll_frames,
+                    min_speech_ms=cfg.vad_min_speech_ms,
+                    hangover_silence_ms=hang_b,
+                    max_utterance_ms=max_b,
+                    preset=cfg.vad_preset,
+                )
+
+    def set_vad_preset(self, preset: str) -> None:
+        """Update active VAD pacing preset ('auto_adaptive' | 'fast_video' | 'slow_call')."""
+        norm = str(preset or "auto_adaptive").strip().lower()
+        if norm not in ("auto_adaptive", "fast_video", "slow_call"):
+            norm = "auto_adaptive"
+        self.config.vad_preset = norm
+        loc_pack = self._get_pack_safe(self.local_lang)
+        rem_pack = self._get_pack_safe(self.remote_lang)
+        if self._vad_a is not None and not self._injected_vad_a and hasattr(self._vad_a, "apply_vad_profile"):
+            self._vad_a.apply_vad_profile(loc_pack.vad_profile if loc_pack else None, preset=norm)
+        if self._vad_b is not None and not self._injected_vad_b and hasattr(self._vad_b, "apply_vad_profile"):
+            self._vad_b.apply_vad_profile(rem_pack.vad_profile if rem_pack else None, preset=norm)
 
     def _unload_dir_a_only(self) -> None:
         """Unload Direction A models (local ASR if not shared + remote TTS) to reclaim VRAM."""
@@ -332,7 +418,41 @@ class TranslationSession:
         gc.collect()
         clear_torch_cache_if_loaded()
 
-    def _all_required_cached(self, tier: ModelTier, listen_only: bool) -> bool:
+    def _unload_dir_b_only(self) -> None:
+        """Unload Direction B models (peer primary ASR if not shared + secondary Dual-ASR) to reclaim VRAM."""
+        shared_asr = self._myanmar_asr is not None and self._myanmar_asr is self._chinese_asr
+        if self._myanmar_asr is not None:
+            if not shared_asr:
+                try:
+                    self._myanmar_asr.close()
+                except Exception:
+                    pass
+            self._myanmar_asr = None
+        if self._peer_asr_secondary is not None:
+            try:
+                self._peer_asr_secondary.close()
+            except Exception:
+                pass
+            self._peer_asr_secondary = None
+        gc.collect()
+        clear_torch_cache_if_loaded()
+
+    def _unload_secondary_peer_asr(self) -> None:
+        if self._peer_asr_secondary is not None:
+            try:
+                self._peer_asr_secondary.close()
+            except Exception:
+                pass
+            self._peer_asr_secondary = None
+            gc.collect()
+            clear_torch_cache_if_loaded()
+
+    def _all_required_cached(self, tier: ModelTier, listen_only: bool, plan: ScenarioExecutionPlan | None = None) -> bool:
+        if plan is not None and plan.required_model_keys:
+            try:
+                return all(resolve_model_status(k).is_ready for k in plan.required_model_keys)
+            except Exception:
+                pass
         try:
             return bool(
                 all_required_models_cached(
@@ -345,20 +465,53 @@ class TranslationSession:
         except TypeError:
             return bool(all_required_models_cached(tier))
 
-    def load_models(self, tier: ModelTier | None = None, mode: SessionMode | None = None) -> None:
-        """Load ML inference engines on demand for the active language pair, ModelTier, and SessionMode."""
+    def load_models(
+        self,
+        tier: ModelTier | None = None,
+        mode: SessionMode | UsageScenario | str | None = None,
+        *,
+        scenario: UsageScenario | SessionMode | str | None = None,
+        quality_tier: QualityTier | str | None = None,
+        available_vram_mib: int | None = None,
+    ) -> ScenarioExecutionPlan:
+        """Load ML inference engines on demand strictly matching the VRAM-safe ScenarioExecutionPlan."""
         target_tier = tier or self.config.model_tier
-        target_mode = mode or self.config.session_mode
+        target_scenario = normalize_usage_scenario(
+            scenario if scenario is not None else (mode if mode is not None else self.usage_scenario)
+        )
+        target_mode = SessionMode(target_scenario.value)
         self.config.model_tier = target_tier
-        self.config.session_mode = target_mode
-        listen_only = target_mode == SessionMode.LISTEN_ONLY
+        self.config.set_scenario(target_scenario)
+        listen_only = target_scenario == UsageScenario.LISTEN_ONLY
         loc_lang = self.local_lang
         rem_lang = self.remote_lang
         loc_prof = get_language_profile(loc_lang)
         rem_prof = get_language_profile(rem_lang)
+        rem_pack = self._get_pack_safe(rem_lang)
+
+        force_cpu = target_tier == ModelTier.CPU_FALLBACK
+        if quality_tier is not None:
+            req_qt: QualityTier | str | None = quality_tier
+        elif force_cpu:
+            req_qt = QualityTier.LITE.value
+        elif tier == ModelTier.LOW_VRAM and self.config.quality_tier == "auto":
+            req_qt = QualityTier.BALANCED.value
+        else:
+            req_qt = self.config.quality_tier
+
+        plan_avail_vram = 0 if force_cpu else available_vram_mib
+        plan = plan_scenario(
+            rem_lang,
+            target_scenario,
+            available_vram_mib=plan_avail_vram,
+            requested_tier=req_qt,
+            local_lang=loc_lang,
+        )
+        self._execution_plan = plan
+        recipe = plan.selected_recipe
 
         install_f5_stubs()
-        if self.config.offline_only and self._all_required_cached(target_tier, listen_only):
+        if self.config.offline_only and self._all_required_cached(target_tier, listen_only, plan=plan):
             configure_offline_env(True)
 
         self._ensure_vads()
@@ -366,136 +519,240 @@ class TranslationSession:
         if (
             (self._loaded_local_lang is not None and self._loaded_local_lang != loc_lang)
             or (self._loaded_remote_lang is not None and self._loaded_remote_lang != rem_lang)
+            or (
+                self._loaded_quality_tier is not None
+                and self._loaded_quality_tier != plan.selected_tier
+            )
         ):
             self.unload_models()
+            self._execution_plan = plan
 
-        if listen_only:
+        # Unload engines excluded by the active scenario so VRAM is never wasted
+        if not plan.load_user_asr and not plan.load_tts:
             if self._chinese_asr is not None or self._tts is not None:
                 self._unload_dir_a_only()
-            if (
-                self._loaded_tier == target_tier
-                and self._loaded_mode == target_mode
-                and self._loaded_local_lang == loc_lang
-                and self._loaded_remote_lang == rem_lang
-                and self._myanmar_asr is not None
-                and self._translator is not None
-            ):
-                return
-        else:
-            if (
-                self._loaded_tier == target_tier
-                and self._loaded_mode == target_mode
-                and self._loaded_local_lang == loc_lang
-                and self._loaded_remote_lang == rem_lang
-                and self._chinese_asr is not None
-                and self._myanmar_asr is not None
-                and self._translator is not None
-                and self._tts is not None
-            ):
-                return
+        if not plan.load_peer_asr:
+            if self._myanmar_asr is not None or self._peer_asr_secondary is not None:
+                self._unload_dir_b_only()
+        elif not plan.uses_dual_asr and self._peer_asr_secondary is not None:
+            self._unload_secondary_peer_asr()
 
-        use_cuda = (target_tier != ModelTier.CPU_FALLBACK) and has_gpu_accelerator()
-        device = "cuda" if use_cuda else "cpu"
+        scenario_matches = (
+            self._loaded_scenario == target_scenario
+            or (self._loaded_scenario is None and self._loaded_mode == target_mode)
+        )
+        tier_matches = (
+            self._loaded_quality_tier == plan.selected_tier
+            or (self._loaded_quality_tier is None and self._loaded_tier == target_tier)
+        )
+        langs_match = (
+            self._loaded_local_lang == loc_lang
+            and self._loaded_remote_lang == rem_lang
+        )
+        peer_ready = (not plan.load_peer_asr) or (self._myanmar_asr is not None)
+        user_ready = (not plan.load_user_asr) or (self._chinese_asr is not None)
+        tts_ready = (not plan.load_tts) or (self._tts is not None)
+        if scenario_matches and tier_matches and langs_match and peer_ready and user_ready and tts_ready and self._translator is not None:
+            self._loaded_scenario = target_scenario
+            self._loaded_mode = target_mode
+            self._loaded_quality_tier = plan.selected_tier
+            return plan
+
+        has_gpu = (not force_cpu) and has_gpu_accelerator()
+        default_device = "cuda" if has_gpu else "cpu"
         whisper_key = "turbo" if target_tier == ModelTier.FLAGSHIP else "small"
-        tts_backend = "f5" if target_tier != ModelTier.CPU_FALLBACK else "mms"
         tts_steps = self.config.effective_tts_steps()
 
         self._emit_diagnostic(
             "models",
-            f"Loading {target_tier.value} engines ({loc_lang}<->{rem_lang}, mode={target_mode.value}, device={device})...",
+            f"Loading [{target_scenario.value} / {plan.selected_tier}] "
+            f"({loc_lang}<->{rem_lang}): {plan.recipe_display_zh}",
         )
+        if plan.was_downgraded and plan.downgrade_reason:
+            self._emit_diagnostic("vram_guard", plan.downgrade_reason)
 
-        # 1. Remote ASR (Direction B)
-        if self._myanmar_asr is None:
-            if rem_prof.asr_backend == "myanmar_conformer_ctc":
+        # 1. Peer ASR Primary (Direction B: ONLY in bidirectional / listen_only)
+        if plan.load_peer_asr and self._myanmar_asr is None:
+            p_spec = recipe.peer_asr_primary
+            p_backend = p_spec.backend if p_spec is not None else rem_prof.asr_backend
+            if p_spec is not None:
+                p_dev = "cpu" if (not has_gpu or str(p_spec.device).lower() == "cpu") else "cuda"
+            else:
+                p_dev = "cpu" if (not has_gpu or p_backend == "qwen3_asr") else "cuda"
+            if p_backend in ("myanmar_asr_onnx", "myanmar_conformer_ctc"):
                 try:
                     onnx_dir = resolve_myanmar_asr_onnx_dir(None)
-                    self._myanmar_asr = MyanmarASROnnxEngine(model_dir=onnx_dir, device=device)
+                    self._myanmar_asr = MyanmarASROnnxEngine(model_dir=onnx_dir, device=p_dev)
                 except FileNotFoundError:
                     from ..engines.myanmar_asr import MyanmarASREngine
 
-                    self._myanmar_asr = MyanmarASREngine(device=device)
+                    self._myanmar_asr = MyanmarASREngine(device=p_dev)
+            elif p_backend == "crisp_omniasr" and p_spec is not None and can_use_crisp_asr(model_key=p_spec.model_key):
+                self._myanmar_asr = CrispOmniASREngine(
+                    model_key=p_spec.model_key,
+                    device=p_dev,
+                    default_lang=rem_lang,
+                    crisp_lang_arg=p_spec.crisp_lang_arg,
+                )
             elif self._chinese_asr is not None and isinstance(self._chinese_asr, Qwen3ASREngine):
                 self._myanmar_asr = self._chinese_asr
             elif can_use_qwen3_asr():
-                self._myanmar_asr = Qwen3ASREngine(device=device)
+                self._myanmar_asr = Qwen3ASREngine(device=p_dev)
             elif rem_lang == "zh":
                 self._myanmar_asr = ChineseASREngine(
                     tier_or_model=whisper_key,
-                    device=device,
+                    device=p_dev,
                     initial_prompt=self.config.chinese_asr_initial_prompt,
                     hotwords=self.config.chinese_asr_hotwords,
                 )
             else:
-                self._myanmar_asr = Qwen3ASREngine(device=device)
+                self._myanmar_asr = Qwen3ASREngine(device=p_dev)
 
-        # 2. Local ASR (Direction A; shared single Qwen3ASREngine instance when both sides use qwen3_asr)
-        if not listen_only and self._chinese_asr is None:
+        # 1b. Peer ASR Secondary for Dual-ASR Parallel Execution (e.g. CrispOmniASREngine on GPU)
+        if plan.load_peer_asr and plan.uses_dual_asr and self._peer_asr_secondary is None:
+            sec_spec = recipe.peer_asr_secondary
+            if sec_spec is not None and sec_spec.backend == "crisp_omniasr":
+                sec_dev = "cpu" if (not has_gpu or sec_spec.device == "cpu") else "cuda"
+                if can_use_crisp_asr(model_key=sec_spec.model_key):
+                    try:
+                        self._peer_asr_secondary = CrispOmniASREngine(
+                            model_key=sec_spec.model_key,
+                            device=sec_dev,
+                            default_lang=rem_lang,
+                            crisp_lang_arg=sec_spec.crisp_lang_arg,
+                        )
+                        self._emit_diagnostic(
+                            "models",
+                            f"Dual-ASR ready: secondary CrispOmniASR ({sec_spec.model_key}, {sec_spec.crisp_lang_arg})",
+                        )
+                    except Exception as sec_exc:
+                        self._emit_diagnostic(
+                            "warning",
+                            f"Dual-ASR secondary CrispOmniASR unavailable ({sec_exc}); continuing with primary ASR.",
+                        )
+                else:
+                    self._emit_diagnostic(
+                        "warning",
+                        f"Dual-ASR secondary artifact ({sec_spec.model_key}) not downloaded yet; using primary ASR only.",
+                    )
+
+        # 2. User ASR (Direction A: ONLY in bidirectional / speak_only; shares Qwen3 when both sides use it)
+        if plan.load_user_asr and self._chinese_asr is None:
+            u_spec = recipe.user_asr
+            if u_spec is not None:
+                u_dev = "cpu" if (not has_gpu or str(u_spec.device).lower() == "cpu") else "cuda"
+            else:
+                u_dev = "cpu" if (not has_gpu or loc_prof.asr_backend == "qwen3_asr") else "cuda"
             if loc_prof.asr_backend == "myanmar_conformer_ctc":
-                self._chinese_asr = MyanmarASREngine(device=device)
-            elif isinstance(self._myanmar_asr, Qwen3ASREngine) and loc_prof.asr_backend == "qwen3_asr":
+                try:
+                    onnx_dir = resolve_myanmar_asr_onnx_dir(None)
+                    self._chinese_asr = MyanmarASROnnxEngine(model_dir=onnx_dir, device=u_dev)
+                except FileNotFoundError:
+                    from ..engines.myanmar_asr import MyanmarASREngine
+
+                    self._chinese_asr = MyanmarASREngine(device=u_dev)
+            elif (
+                plan.load_peer_asr
+                and isinstance(self._myanmar_asr, Qwen3ASREngine)
+                and loc_prof.asr_backend == "qwen3_asr"
+            ):
                 self._emit_diagnostic("models", "Sharing single Qwen3-ASR-0.6B-Q8_0 instance across both directions.")
                 self._chinese_asr = self._myanmar_asr
             elif can_use_qwen3_asr():
-                self._emit_diagnostic("models", "Using Qwen3-ASR-0.6B-Q8_0 GGUF for Local ASR.")
+                self._emit_diagnostic("models", f"Using Qwen3-ASR-0.6B-Q8_0 GGUF (device={u_dev}) for User ASR ({loc_lang}).")
                 self._chinese_asr = Qwen3ASREngine(
-                    device=device,
+                    device=u_dev,
                     initial_prompt=self.config.chinese_asr_initial_prompt,
                     hotwords=self.config.chinese_asr_hotwords,
                 )
-                if rem_prof.asr_backend == "qwen3_asr" and self._myanmar_asr is None:
-                    self._myanmar_asr = self._chinese_asr
             else:
                 self._chinese_asr = ChineseASREngine(
                     tier_or_model=whisper_key,
-                    device=device,
+                    device=u_dev,
                     initial_prompt=self.config.chinese_asr_initial_prompt,
                     hotwords=self.config.chinese_asr_hotwords,
                 )
 
-        # 3. Translator
+        # 3. Translator (Hy-MT2-7B-IQ3 or Hy-MT2-1.8B with exact planner -ngl & KV Q8_0)
         if self._translator is None:
-            if can_use_hy_mt2():
-                self._emit_diagnostic("models", f"Using Hy-MT2-1.8B-Q4_K_M GGUF for direct {loc_lang}<->{rem_lang} MT.")
-                self._translator = HyMT2Translator(device=device)
-            else:
-                self._translator = AsymmetricTranslator(device=device)
+            mt_spec = recipe.mt
+            desired_mt_key = mt_spec.model_key
+            chosen_mt_key: str | None = None
+            if can_use_hy_mt2(model_key=desired_mt_key):
+                chosen_mt_key = desired_mt_key
+            elif desired_mt_key != "hy_mt2_1_8b_gguf" and can_use_hy_mt2(model_key="hy_mt2_1_8b_gguf"):
+                chosen_mt_key = "hy_mt2_1_8b_gguf"
+                self._emit_diagnostic(
+                    "warning",
+                    f"Planned MT '{desired_mt_key}' not cached yet; falling back to 'hy_mt2_1_8b_gguf'.",
+                )
 
-        # 4. Remote TTS (Direction A output)
-        if not listen_only and self._tts is None:
+            if chosen_mt_key is not None:
+                mt_ngl = 0 if (not has_gpu or mt_spec.n_gpu_layers == 0) else mt_spec.n_gpu_layers
+                mt_dev = "cpu" if mt_ngl == 0 else "cuda"
+                self._emit_diagnostic(
+                    "models",
+                    f"Using {chosen_mt_key} (ngl={mt_ngl}, kv={mt_spec.kv_cache_type}) for {loc_lang}<->{rem_lang} MT.",
+                )
+                self._translator = HyMT2Translator(
+                    device=mt_dev,
+                    model_key=chosen_mt_key,
+                    n_gpu_layers=mt_ngl,
+                    ctx_size=mt_spec.ctx_size,
+                    kv_cache_type=mt_spec.kv_cache_type,
+                )
+            else:
+                self._translator = AsymmetricTranslator(device=default_device)
+
+        # 4. Target TTS (Direction A output: ONLY in bidirectional / speak_only)
+        if plan.load_tts and self._tts is None:
+            tts_spec = recipe.tts
+            tts_prep = rem_pack.prepare_for_tts if rem_pack is not None else get_rule_pack(rem_lang).prepare_for_tts
             if rem_lang == "my":
+                use_mms = (
+                    force_cpu
+                    or not has_gpu
+                    or (tts_spec is not None and tts_spec.backend in ("mms_onnx", "mms", "mms_tts"))
+                )
+                tts_backend = "mms" if use_mms else "f5"
+                tts_dev = "cpu" if use_mms else "cuda"
                 self._tts = MyanmarTTSEngine(
                     backend=tts_backend,
-                    device=device,
+                    device=tts_dev,
                     steps=tts_steps,
                     cfg_strength=self.config.tts_cfg_strength,
                     speed=self.config.tts_speed,
                 )
                 if tts_backend == "f5":
-                    # Pre-warm CUDA kernels so first live Dir A utterance never hits cold JIT delay
                     try:
                         self._tts.synthesize("ပါ", steps=4)
                     except Exception:
                         pass
             else:
+                tts_dev = "cpu" if (not has_gpu or (tts_spec is not None and tts_spec.device == "cpu")) else "cuda"
                 self._tts = MultilingualTTSEngine(
                     lang_code=rem_lang,
                     tier=target_tier,
-                    device=device,
+                    device=tts_dev,
                     steps=tts_steps,
                     cfg_strength=self.config.tts_cfg_strength,
                     speed=self.config.tts_speed,
+                    tts_spec=tts_spec,
+                    text_preprocessor=tts_prep,
                 )
 
         self._loaded_tier = target_tier
         self._loaded_mode = target_mode
+        self._loaded_scenario = target_scenario
+        self._loaded_quality_tier = plan.selected_tier
         self._loaded_local_lang = loc_lang
         self._loaded_remote_lang = rem_lang
+        return plan
 
     def unload_models(self) -> None:
         """Release all GPU/CPU inference engines and reclaim CUDA memory."""
         closed_ids: set[int] = set()
-        for attr in ("_chinese_asr", "_myanmar_asr", "_translator", "_tts"):
+        for attr in ("_chinese_asr", "_myanmar_asr", "_peer_asr_secondary", "_translator", "_tts"):
             eng = getattr(self, attr, None)
             if eng is not None:
                 if id(eng) not in closed_ids:
@@ -507,8 +764,11 @@ class TranslationSession:
                 setattr(self, attr, None)
         self._loaded_tier = None
         self._loaded_mode = None
+        self._loaded_scenario = None
+        self._loaded_quality_tier = None
         self._loaded_local_lang = None
         self._loaded_remote_lang = None
+        self._execution_plan = None
         gc.collect()
         clear_torch_cache_if_loaded()
 
@@ -526,7 +786,7 @@ class TranslationSession:
                 return
             was_running = self._running
             was_audio_io = self._with_audio_io
-            had_models = self._loaded_mode is not None
+            had_models = self._loaded_mode is not None or self._loaded_scenario is not None
 
         if was_running:
             self.stop()
@@ -547,7 +807,7 @@ class TranslationSession:
         self._set_state(PipelineState.LOADING, f"Switching languages to {loc} <-> {rem}...")
         try:
             self.unload_models()
-            self.load_models(self.config.model_tier, mode=self.config.session_mode)
+            self.load_models(self.config.model_tier, scenario=self.usage_scenario)
             if was_running:
                 self.start(with_audio_io=was_audio_io)
             else:
@@ -557,50 +817,118 @@ class TranslationSession:
             self._emit_error(f"Language switch failed: {exc}", exc)
             raise
 
-    def switch_mode(self, new_mode: SessionMode) -> None:
-        """Switch between BIDIRECTIONAL and LISTEN_ONLY (reclaiming or loading Dir A models on demand)."""
-        if not isinstance(new_mode, SessionMode):
-            new_mode = SessionMode(str(new_mode))
+    def switch_scenario(self, new_scenario: UsageScenario | SessionMode | str) -> None:
+        """Switch between BIDIRECTIONAL, LISTEN_ONLY, and SPEAK_ONLY, unloading/loading engines on demand."""
+        target_scen = normalize_usage_scenario(new_scenario)
+        target_mode = SessionMode(target_scen.value)
         with self._lock:
-            if new_mode == self.config.session_mode and (self._loaded_mode in (None, new_mode)):
+            if target_scen == self.usage_scenario and (self._loaded_scenario in (None, target_scen)) and (
+                self._loaded_mode in (None, target_mode)
+            ):
                 return
             was_running = self._running
             was_audio_io = self._with_audio_io
-            had_models = self._loaded_mode is not None
+            had_models = self._loaded_mode is not None or self._loaded_scenario is not None
 
         if was_running:
             self.stop()
 
-        self.config.session_mode = new_mode
+        self.config.set_scenario(target_scen)
         if not had_models and not was_running:
-            self._set_state(PipelineState.IDLE, f"Mode set to {new_mode.value}")
+            self._set_state(PipelineState.IDLE, f"Scenario set to {target_scen.value}")
             return
 
-        self._set_state(PipelineState.LOADING, f"Switching mode to {new_mode.value}...")
+        self._set_state(PipelineState.LOADING, f"Switching scenario to {target_scen.value}...")
         try:
-            if new_mode == SessionMode.LISTEN_ONLY:
+            if target_scen == UsageScenario.LISTEN_ONLY:
                 self._unload_dir_a_only()
-            self.load_models(self.config.model_tier, mode=new_mode)
+            elif target_scen == UsageScenario.SPEAK_ONLY:
+                self._unload_dir_b_only()
+            self.load_models(self.config.model_tier, scenario=target_scen)
             if was_running:
                 self.start(with_audio_io=was_audio_io)
             else:
-                self._set_state(PipelineState.IDLE, f"Mode switched to {new_mode.value}")
+                self._set_state(PipelineState.IDLE, f"Scenario switched to {target_scen.value}")
         except Exception as exc:
-            self._set_state(PipelineState.ERROR, f"Mode switch failed: {exc}")
-            self._emit_error(f"Mode switch failed: {exc}", exc)
+            self._set_state(PipelineState.ERROR, f"Scenario switch failed: {exc}")
+            self._emit_error(f"Scenario switch failed: {exc}", exc)
             raise
 
+    def switch_mode(self, new_mode: SessionMode | UsageScenario | str) -> None:
+        """Backward-compatible alias for switch_scenario()."""
+        self.switch_scenario(new_mode)
+
+    def switch_quality_tier(self, new_quality_tier: QualityTier | str) -> ScenarioExecutionPlan:
+        """Safely switch VRAM-aware quality tier ('auto' | 'ultra' | 'balanced' | 'lite') without OOM."""
+        norm = new_quality_tier.value if isinstance(new_quality_tier, QualityTier) else str(new_quality_tier or "auto").strip().lower()
+        if norm not in ("auto", QualityTier.ULTRA.value, QualityTier.BALANCED.value, QualityTier.LITE.value):
+            norm = "auto"
+
+        plan = self.compute_execution_plan(requested_tier=norm)
+        self.config.quality_tier = norm
+        if plan.selected_tier == QualityTier.ULTRA.value:
+            self.config.model_tier = ModelTier.FLAGSHIP
+        elif plan.selected_tier == QualityTier.LITE.value and plan.estimated_vram_mib == 0:
+            self.config.model_tier = ModelTier.CPU_FALLBACK
+        else:
+            self.config.model_tier = ModelTier.LOW_VRAM
+
+        with self._lock:
+            had_models = self._loaded_mode is not None or self._loaded_scenario is not None
+            already_same = (
+                had_models
+                and self._loaded_quality_tier == plan.selected_tier
+                and self._loaded_scenario == self.usage_scenario
+            )
+            was_running = self._running
+            was_audio_io = self._with_audio_io
+
+        if already_same or (not had_models and not was_running):
+            self._execution_plan = plan
+            return plan
+
+        if was_running:
+            self.stop()
+
+        self._set_state(PipelineState.LOADING, f"Switching quality tier to {plan.selected_tier}...")
+        try:
+            self.unload_models()
+            plan = self.load_models(self.config.model_tier, scenario=self.usage_scenario, quality_tier=norm)
+        except Exception as exc:
+            self._set_state(PipelineState.ERROR, f"Tier switch failed: {exc}")
+            self._emit_error(f"Tier switch to {norm} failed: {exc}", exc)
+            raise
+
+        if was_running:
+            self.start(with_audio_io=was_audio_io)
+        else:
+            self._set_state(PipelineState.IDLE, f"Ready ({plan.selected_tier})")
+        return plan
+
     def switch_tier(self, new_tier: ModelTier) -> None:
-        """Safely switch ModelTier without transient 2x VRAM spikes."""
+        """Safely switch legacy ModelTier without transient 2x VRAM spikes."""
         if not isinstance(new_tier, ModelTier):
             new_tier = ModelTier(str(new_tier))
+        qt_map = {
+            ModelTier.FLAGSHIP: QualityTier.ULTRA.value,
+            ModelTier.LOW_VRAM: QualityTier.BALANCED.value,
+            ModelTier.CPU_FALLBACK: QualityTier.LITE.value,
+        }
+        self.config.quality_tier = qt_map.get(new_tier, "auto")
         with self._lock:
-            models_ready = (
-                (self._myanmar_asr is not None and self._translator is not None)
-                if self.config.session_mode == SessionMode.LISTEN_ONLY
-                else (self._chinese_asr is not None and self._tts is not None)
-            )
-            if new_tier == self._loaded_tier and self._loaded_mode == self.config.session_mode and models_ready:
+            scen = self.usage_scenario
+            if scen == UsageScenario.LISTEN_ONLY:
+                models_ready = self._myanmar_asr is not None and self._translator is not None
+            elif scen == UsageScenario.SPEAK_ONLY:
+                models_ready = self._chinese_asr is not None and self._translator is not None and self._tts is not None
+            else:
+                models_ready = (
+                    self._chinese_asr is not None
+                    and self._myanmar_asr is not None
+                    and self._translator is not None
+                    and self._tts is not None
+                )
+            if new_tier == self._loaded_tier and self._loaded_scenario == scen and models_ready:
                 self.config.model_tier = new_tier
                 return
             was_running = self._running
@@ -613,7 +941,7 @@ class TranslationSession:
         try:
             self.unload_models()
             self.config.model_tier = new_tier
-            self.load_models(new_tier)
+            self.load_models(new_tier, scenario=self.usage_scenario)
         except Exception as exc:
             self._set_state(PipelineState.ERROR, f"Tier switch failed: {exc}")
             self._emit_error(f"Tier switch to {new_tier.value} failed: {exc}", exc)
@@ -666,7 +994,16 @@ class TranslationSession:
         self._inventory = inv
         self._bind_devices_from_inventory(inv)
 
-        if self.config.local_monitor_enabled and endpoints_conflict(self._monitor_device, self._loopback_device):
+        scen = self.usage_scenario
+        need_dir_a = scen in (UsageScenario.BIDIRECTIONAL, UsageScenario.SPEAK_ONLY)
+        need_dir_b = scen in (UsageScenario.BIDIRECTIONAL, UsageScenario.LISTEN_ONLY)
+
+        if (
+            need_dir_a
+            and need_dir_b
+            and self.config.local_monitor_enabled
+            and endpoints_conflict(self._monitor_device, self._loopback_device)
+        ):
             self.config.local_monitor_enabled = False
             self._emit_diagnostic(
                 "warning",
@@ -674,13 +1011,11 @@ class TranslationSession:
                 f"conflicts with WASAPI Loopback endpoint.",
             )
 
-        listen_only = self.config.session_mode == SessionMode.LISTEN_ONLY
-
-        if not listen_only and (self._virtual_cable_device is not None or self._monitor_device is not None):
+        if need_dir_a and (self._virtual_cable_device is not None or self._monitor_device is not None):
             self._playback = PlaybackController(
                 primary_device=self._virtual_cable_device,
                 monitor_device=self._monitor_device,
-                loopback_device=self._loopback_device,
+                loopback_device=self._loopback_device if need_dir_b else None,
                 monitor_enabled=self.config.local_monitor_enabled,
                 monitor_gain=self.config.local_monitor_gain,
                 echo_guard=self.echo_guard,
@@ -691,7 +1026,7 @@ class TranslationSession:
             )
             self._playback.start()
 
-        if not listen_only:
+        if need_dir_a:
             if self._mic_device is not None:
                 self._mic_stream = MicCaptureStream(
                     self._mic_device,
@@ -704,19 +1039,20 @@ class TranslationSession:
             else:
                 self._emit_diagnostic("warning", "No physical microphone found.")
 
-        if self._loopback_device is not None:
-            self._loopback_stream = EndpointLoopbackStream(
-                self._loopback_device,
-                on_audio=self._on_loopback_pcm_16k,
-                on_inactivity=self._on_loopback_inactivity,
-                on_rms=self._on_loopback_rms,
-                on_error=lambda exc: self._handle_audio_fault("loopback", exc),
-                inactivity_timeout_s=max(0.45, self.config.vad_hangover_silence_ms / 1000.0),
-                watchdog_poll_s=0.10,
-            )
-            self._loopback_stream.start()
-        else:
-            self._emit_diagnostic("warning", "No Endpoint WASAPI Loopback device found.")
+        if need_dir_b:
+            if self._loopback_device is not None:
+                self._loopback_stream = EndpointLoopbackStream(
+                    self._loopback_device,
+                    on_audio=self._on_loopback_pcm_16k,
+                    on_inactivity=self._on_loopback_inactivity,
+                    on_rms=self._on_loopback_rms,
+                    on_error=lambda exc: self._handle_audio_fault("loopback", exc),
+                    inactivity_timeout_s=max(0.45, self.config.vad_hangover_silence_ms / 1000.0),
+                    watchdog_poll_s=0.10,
+                )
+                self._loopback_stream.start()
+            else:
+                self._emit_diagnostic("warning", "No Endpoint WASAPI Loopback device found.")
 
     def _close_audio_streams(self) -> None:
         if self._mic_stream is not None:
@@ -825,9 +1161,16 @@ class TranslationSession:
             self._run_seq += 1
             self._running = True
             self._telemetry_stop.clear()
-            if self.config.session_mode == SessionMode.LISTEN_ONLY:
+            scen = self.usage_scenario
+            if scen == UsageScenario.LISTEN_ONLY:
                 self._workers = [
                     threading.Thread(target=self._dir_b_worker, name="DirBWorker", daemon=True),
+                ]
+            elif scen == UsageScenario.SPEAK_ONLY:
+                self._workers = [
+                    threading.Thread(target=self._dir_a_worker, name="DirAWorker", daemon=True),
+                    threading.Thread(target=self._backtrans_worker, name="BackTransWorker", daemon=True),
+                    threading.Thread(target=self._confirm_speak_worker, name="ConfirmSpeakWorker", daemon=True),
                 ]
             else:
                 self._workers = [
@@ -836,6 +1179,11 @@ class TranslationSession:
                     threading.Thread(target=self._backtrans_worker, name="BackTransWorker", daemon=True),
                     threading.Thread(target=self._confirm_speak_worker, name="ConfirmSpeakWorker", daemon=True),
                 ]
+            if self._peer_asr_secondary is not None and self._dual_asr_executor is None:
+                self._dual_asr_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=2,
+                    thread_name_prefix="DualASR",
+                )
             for th in self._workers:
                 th.start()
 
@@ -920,6 +1268,12 @@ class TranslationSession:
             return
         self._closed = True
         self.stop()
+        if self._dual_asr_executor is not None:
+            try:
+                self._dual_asr_executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            self._dual_asr_executor = None
         if self._hotplug_watcher is not None:
             self._hotplug_watcher.stop()
             self._hotplug_watcher = None
@@ -976,7 +1330,7 @@ class TranslationSession:
     def _on_mic_pcm_16k(self, pcm_16k: np.ndarray) -> None:
         if (
             not self._running
-            or self.config.session_mode == SessionMode.LISTEN_ONLY
+            or self.usage_scenario == UsageScenario.LISTEN_ONLY
             or self.config.mic_muted
             or self._vad_a is None
         ):
@@ -990,7 +1344,12 @@ class TranslationSession:
                 self._enqueue_dir_a(seg, epoch, vad_ms)
 
     def _on_loopback_pcm_16k(self, pcm_16k: np.ndarray) -> None:
-        if not self._running or self.config.loopback_muted or self._vad_b is None:
+        if (
+            not self._running
+            or self.usage_scenario == UsageScenario.SPEAK_ONLY
+            or self.config.loopback_muted
+            or self._vad_b is None
+        ):
             return
         t0 = time.perf_counter()
         segments = self._vad_b.feed_audio(pcm_16k)
@@ -1000,7 +1359,12 @@ class TranslationSession:
 
     def _on_loopback_inactivity(self) -> None:
         """Watchdog handler: flush VAD_B when remote loopback endpoint goes silent >=450ms."""
-        if not self._running or self.config.loopback_muted or self._vad_b is None:
+        if (
+            not self._running
+            or self.usage_scenario == UsageScenario.SPEAK_ONLY
+            or self.config.loopback_muted
+            or self._vad_b is None
+        ):
             return
         if not self._vad_b.in_speech:
             return
@@ -1013,7 +1377,7 @@ class TranslationSession:
 
     def inject_mic_audio(self, pcm_16k: np.ndarray, *, flush: bool = True) -> list[SpeechSegment]:
         """Feed 16 kHz mono float32 audio through production VAD_A -> Dir A pipeline."""
-        if self.config.session_mode == SessionMode.LISTEN_ONLY or self.config.mic_muted:
+        if self.usage_scenario == UsageScenario.LISTEN_ONLY or self.config.mic_muted:
             return []
         self._ensure_vads()
         assert self._vad_a is not None
@@ -1033,7 +1397,7 @@ class TranslationSession:
 
     def inject_loopback_audio(self, pcm_16k: np.ndarray, *, flush: bool = True) -> list[SpeechSegment]:
         """Feed 16 kHz mono float32 audio through production VAD_B -> Dir B pipeline."""
-        if self.config.loopback_muted:
+        if self.usage_scenario == UsageScenario.SPEAK_ONLY or self.config.loopback_muted:
             return []
         self._ensure_vads()
         assert self._vad_b is not None
@@ -1128,7 +1492,8 @@ class TranslationSession:
         """Toggle local headphone monitor with loopback endpoint conflict enforcement."""
         if gain is not None:
             self.config.local_monitor_gain = max(0.0, min(1.0, float(gain)))
-        if enabled and endpoints_conflict(self._monitor_device, self._loopback_device):
+        need_dir_b = self.usage_scenario in (UsageScenario.BIDIRECTIONAL, UsageScenario.LISTEN_ONLY)
+        if enabled and need_dir_b and endpoints_conflict(self._monitor_device, self._loopback_device):
             self.config.local_monitor_enabled = False
             msg = (
                 f"Local monitor blocked: '{self._monitor_device.name if self._monitor_device else ''}' "
@@ -1141,7 +1506,7 @@ class TranslationSession:
         if self._playback is not None:
             return self._playback.configure_devices(
                 monitor_device=self._monitor_device,
-                loopback_device=self._loopback_device,
+                loopback_device=self._loopback_device if need_dir_b else None,
                 monitor_enabled=self.config.local_monitor_enabled,
                 monitor_gain=self.config.local_monitor_gain,
             )
@@ -1495,12 +1860,31 @@ class TranslationSession:
         lang_code: str,
         *,
         hotwords: str = "",
+        crisp_lang_arg: str | None = None,
     ) -> tuple[str, str, float]:
-        """Run ASR across ChineseASREngine, Qwen3ASREngine, MyanmarASREngine, or test stubs."""
+        """Run ASR across ChineseASREngine, Qwen3ASREngine, MyanmarASREngine, CrispOmniASREngine, or stubs."""
+        pack = self._get_pack_safe(lang_code)
+        if isinstance(engine, CrispOmniASREngine) or hasattr(engine, "crisp_lang_arg"):
+            lang_arg = crisp_lang_arg or (pack.crisp_lang_arg if pack is not None else None)
+            try:
+                res = engine.transcribe(pcm_16k, language=lang_code, crisp_lang_arg=lang_arg)
+            except TypeError:
+                res = engine.transcribe(pcm_16k)
+            raw_txt = (getattr(res, "merged_text", None) or getattr(res, "text", "") or "").strip()
+            cleaned = pack.postprocess_asr(raw_txt) if (pack is not None and raw_txt) else raw_txt
+            if pack is not None and cleaned:
+                cleaned = pack.filter_asr_hallucinations(cleaned)
+            latency = float(getattr(res, "latency_ms", 0.0) or 0.0)
+            return cleaned, cleaned, latency
+
         if lang_code == "my":
             res = engine.transcribe(pcm_16k)
             merged = (getattr(res, "merged_text", None) or getattr(res, "text", "") or "").strip()
             raw = (getattr(res, "raw_syllables", None) or merged).strip()
+            if pack is not None:
+                merged = pack.filter_asr_hallucinations(pack.postprocess_asr(merged)) if merged else ""
+                if not merged:
+                    raw = ""
             latency = float(getattr(res, "latency_ms", 0.0) or 0.0)
             return raw, merged, latency
 
@@ -1520,7 +1904,10 @@ class TranslationSession:
                 res = engine.transcribe(pcm_16k)
 
         raw_txt = (getattr(res, "text", None) or getattr(res, "merged_text", "") or "").strip()
-        cleaned = get_rule_pack(lang_code).postprocess_asr(raw_txt) if raw_txt else ""
+        if pack is not None and raw_txt:
+            cleaned = pack.filter_asr_hallucinations(pack.postprocess_asr(raw_txt))
+        else:
+            cleaned = get_rule_pack(lang_code).postprocess_asr(raw_txt) if raw_txt else ""
         latency = float(getattr(res, "latency_ms", 0.0) or 0.0)
         return cleaned, cleaned, latency
 
@@ -1530,8 +1917,18 @@ class TranslationSession:
         src_lang: str,
         tgt_lang: str,
     ) -> tuple[str, str, list[str], float, str]:
-        """Run MT via legacy zh<->my methods (0 regression) or generic translate()."""
-        if src_lang == "zh" and tgt_lang == "my" and hasattr(self._translator, "translate_zh_to_my"):
+        """Run MT via isolated LanguagePack MT rules (preserving legacy zh<->my test stubs)."""
+        src_pack = self._get_pack_safe(src_lang)
+        tgt_pack = self._get_pack_safe(tgt_lang)
+        active_mt_rules = (
+            src_pack.mt_rules
+            if (src_pack is not None and src_lang != "zh")
+            else (tgt_pack.mt_rules if tgt_pack is not None else None)
+        )
+
+        if src_lang == "zh" and tgt_lang == "my" and hasattr(self._translator, "translate_zh_to_my") and not isinstance(
+            self._translator, HyMT2Translator
+        ):
             mt_res = self._translator.translate_zh_to_my(
                 text,
                 glossary=self.glossary,
@@ -1544,7 +1941,9 @@ class TranslationSession:
                 float(mt_res.latency_ms),
                 mt_res.src_zh,
             )
-        if src_lang == "my" and tgt_lang == "zh" and hasattr(self._translator, "translate_my_to_zh"):
+        if src_lang == "my" and tgt_lang == "zh" and hasattr(self._translator, "translate_my_to_zh") and not isinstance(
+            self._translator, HyMT2Translator
+        ):
             mt_res = self._translator.translate_my_to_zh(
                 text,
                 glossary=self.glossary,
@@ -1557,13 +1956,23 @@ class TranslationSession:
                 float(mt_res.latency_ms),
                 mt_res.src_my_merged,
             )
-        mt_res = self._translator.translate(
-            text,
-            src_lang=src_lang,
-            tgt_lang=tgt_lang,
-            glossary=self.glossary,
-            beam_size=self.config.mt_beam_size,
-        )
+        try:
+            mt_res = self._translator.translate(
+                text,
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+                glossary=self.glossary,
+                beam_size=self.config.mt_beam_size,
+                mt_rules=active_mt_rules,
+            )
+        except TypeError:
+            mt_res = self._translator.translate(
+                text,
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+                glossary=self.glossary,
+                beam_size=self.config.mt_beam_size,
+            )
         return (
             mt_res.tgt_text,
             getattr(mt_res, "en_pivot", ""),
@@ -1571,6 +1980,49 @@ class TranslationSession:
             float(getattr(mt_res, "latency_ms", 0.0)),
             getattr(mt_res, "src_text", text),
         )
+
+    def _run_dual_asr_peer(
+        self,
+        pcm_16k: np.ndarray,
+        src_lang: str,
+    ) -> tuple[str, str, str, float]:
+        """Run primary & secondary Peer ASR in parallel; returns (primary_raw, primary_disp, secondary_disp, wall_ms)."""
+        t0 = time.perf_counter()
+        pack = self._get_pack_safe(src_lang)
+        crisp_arg = pack.crisp_lang_arg if pack is not None else None
+        primary_engine = self._myanmar_asr
+        secondary_engine = self._peer_asr_secondary
+
+        if secondary_engine is None:
+            raw_a, disp_a, asr_ms = self._run_asr(primary_engine, pcm_16k, src_lang)
+            return raw_a, disp_a, "", asr_ms
+
+        ex = self._dual_asr_executor
+        local_ex = False
+        if ex is None:
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="DualASR")
+            local_ex = True
+
+        try:
+            fut_a = ex.submit(self._run_asr, primary_engine, pcm_16k, src_lang)
+            fut_b = ex.submit(self._run_asr, secondary_engine, pcm_16k, src_lang, crisp_lang_arg=crisp_arg)
+
+            raw_a, disp_a = "", ""
+            disp_b = ""
+            try:
+                raw_a, disp_a, _ = fut_a.result()
+            except Exception as exc_a:
+                self._emit_diagnostic("warning", f"Dual-ASR primary failed: {exc_a}")
+            try:
+                _raw_b, disp_b, _ = fut_b.result()
+            except Exception as exc_b:
+                self._emit_diagnostic("warning", f"Dual-ASR secondary failed: {exc_b}")
+        finally:
+            if local_ex:
+                ex.shutdown(wait=False)
+
+        wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return raw_a, disp_a, disp_b, wall_ms
 
     def _dir_a_worker(self) -> None:
         while self._running:
@@ -1844,7 +2296,15 @@ class TranslationSession:
 
         src_lang = self.remote_lang
         tgt_lang = self.local_lang
-        raw_for_mt, src_display, asr_ms = self._run_asr(self._myanmar_asr, task.segment.pcm_16k, src_lang)
+        src_pack = self._get_pack_safe(src_lang)
+
+        if self._peer_asr_secondary is not None:
+            raw_for_mt, disp_a, disp_b, asr_ms = self._run_dual_asr_peer(task.segment.pcm_16k, src_lang)
+            src_display = disp_a or disp_b
+        else:
+            raw_for_mt, src_display, asr_ms = self._run_asr(self._myanmar_asr, task.segment.pcm_16k, src_lang)
+            disp_a, disp_b = src_display, ""
+
         if not src_display:
             return
 
@@ -1876,7 +2336,39 @@ class TranslationSession:
                     pass
             return
 
-        tgt_text, _en_pivot, glossary_hits, mt_ms, src_final = self._run_translate(raw_for_mt, src_lang, tgt_lang)
+        if (
+            self._peer_asr_secondary is not None
+            and disp_a
+            and disp_b
+            and hasattr(self._translator, "translate_dual_asr")
+        ):
+            mt_rules = src_pack.mt_rules if src_pack is not None else None
+            try:
+                dual_res = self._translator.translate_dual_asr(
+                    raw_for_mt or disp_a,
+                    disp_b,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    glossary=self.glossary,
+                    mt_rules=mt_rules,
+                )
+            except TypeError:
+                dual_res = self._translator.translate_dual_asr(
+                    raw_for_mt or disp_a,
+                    disp_b,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    glossary=self.glossary,
+                )
+            tgt_text = dual_res.tgt_text
+            glossary_hits = list(getattr(dual_res, "glossary_hits", []))
+            mt_ms = float(getattr(dual_res, "latency_ms", 0.0))
+            src_final = getattr(dual_res, "src_text", disp_a) or disp_a
+        else:
+            effective_src = raw_for_mt if disp_a else disp_b
+            tgt_text, _en_pivot, glossary_hits, mt_ms, src_final = self._run_translate(
+                effective_src, src_lang, tgt_lang
+            )
         if not any(ch.isalnum() for ch in tgt_text):
             return
         e2e_ms = round((time.perf_counter() - task.created_ts) * 1000.0, 2)
@@ -1926,12 +2418,22 @@ class TranslationSession:
         now = time.monotonic()
         if refresh_vram or (now - self._last_vram_ts) >= 2.0:
             self._last_vram = query_gpu_vram_mib()
+            self._last_gpu_info = probe_gpu_vram(force_refresh=refresh_vram)
             self._last_vram_ts = now
         total_mib, used_mib, proc_mib = self._last_vram
+        gpu_info = self._last_gpu_info
+        if gpu_info is not None and total_mib <= 0 and gpu_info.total_mib > 0:
+            total_mib = gpu_info.total_mib
+            used_mib = gpu_info.used_mib
 
         with self._lock:
             pending_cnt = len(self._pending)
         queued = self._playback.queued_count if self._playback is not None else 0
+        active_qt = (
+            self._execution_plan.selected_tier
+            if self._execution_plan is not None
+            else (self._loaded_quality_tier or self.config.quality_tier)
+        )
         return TelemetrySnapshot(
             state=self._state,
             tier=self.config.model_tier,
@@ -1949,6 +2451,11 @@ class TranslationSession:
             echo_dropped_count=self._echo_dropped_count,
             message=self._state_message,
             timestamp=time.time(),
+            usage_scenario=self.usage_scenario,
+            quality_tier=active_qt,
+            gpu_name=gpu_info.gpu_name if gpu_info is not None else "",
+            gpu_free_mib=gpu_info.free_mib if gpu_info is not None else -1,
+            gpu_safe_budget_mib=gpu_info.safe_budget_mib if gpu_info is not None else -1,
         )
 
     def _telemetry_loop(self) -> None:

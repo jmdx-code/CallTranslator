@@ -327,7 +327,9 @@ def test_model_manager_dialog_ui_walkthrough(
         dlg.show()
         _pump(qt_app)
 
-        expected_bi = compute_required_models("zh", "en", listen_only=False).required_model_keys
+        from call_translator.languages.planner import plan_scenario
+
+        expected_bi = plan_scenario("en", "bidirectional").required_model_keys
         assert dlg.required_keys == expected_bi
         assert dlg.tbl_models.rowCount() == len(expected_bi) == 3
         assert "双向通话" in dlg.lbl_pair_summary.text()

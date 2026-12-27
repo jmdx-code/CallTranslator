@@ -27,8 +27,21 @@ from ..audio.capture import EndpointLoopbackStream, MicCaptureStream
 from ..audio.devices import DeviceInventory, endpoints_conflict
 from ..audio.playback import play_test_tone
 from ..core.config import get_app_root
-from ..core.types import AudioDeviceInfo
+from ..core.types import AudioDeviceInfo, UsageScenario
+from ..languages.registry import get_language_profile
 from ..pipeline.session import TranslationSession
+
+
+def _diag_lang_zh(code: str) -> str:
+    norm = (code or "").strip().lower()
+    if norm == "zh":
+        return "中文"
+    if norm == "my":
+        return "缅语"
+    try:
+        return get_language_profile(norm).name_zh
+    except KeyError:
+        return norm or "外语"
 
 
 class _DiagSignalBridge(QObject):
@@ -62,7 +75,9 @@ class AudioDiagnosticsDialog(QDialog):
     ):
         super().__init__(parent)
         self.setObjectName("audio_diagnostics_dialog")
-        self.setWindowTitle("中缅通话翻译助手 — 声卡详细设置与实时音量检测")
+        loc_zh = _diag_lang_zh(session.local_lang)
+        rem_zh = _diag_lang_zh(session.remote_lang)
+        self.setWindowTitle(f"通话翻译助手 ({loc_zh} ↔ {rem_zh}) — 声卡详细设置与实时音量检测")
         self.resize(860, 700)
         self._session = session
         self._inventory: DeviceInventory = session.inventory
@@ -112,14 +127,16 @@ class AudioDiagnosticsDialog(QDialog):
         dev_lay = QFormLayout(grp_dev)
         dev_lay.setSpacing(8)
 
+        loc_zh = _diag_lang_zh(self._session.local_lang)
+        rem_zh = _diag_lang_zh(self._session.remote_lang)
         self.combo_mic = QComboBox(grp_dev)
         self.combo_mic.setObjectName("combo_diag_mic")
-        dev_lay.addRow("🎤 我说话的麦克风（收你的中文）：", self.combo_mic)
+        dev_lay.addRow(f"🎤 我说话的麦克风（收你的{loc_zh}）：", self.combo_mic)
 
         self.combo_loopback = QComboBox(grp_dev)
         self.combo_loopback.setObjectName("combo_diag_loopback")
         self.combo_loopback.currentIndexChanged.connect(lambda _i: self._validate_conflict())
-        dev_lay.addRow("🎧 听对方的耳机（自动抓对方缅语）：", self.combo_loopback)
+        dev_lay.addRow(f"🎧 听对方的耳机（自动抓对方{rem_zh}）：", self.combo_loopback)
 
         self.combo_virtual_cable = QComboBox(grp_dev)
         self.combo_virtual_cable.setObjectName("combo_diag_virtual_cable")
@@ -538,11 +555,20 @@ class AudioDiagnosticsDialog(QDialog):
         def _worker() -> None:
             try:
                 pcm_16k, label = self._load_sample_pcm_16k()
-                segs = self._session.inject_loopback_audio(pcm_16k, flush=True)
-                self._bridge.log_line.emit(
-                    "全流程测试",
-                    f"✅ 已灌入示例音频「{label}」({len(pcm_16k)/16000:.2f}秒)，切出 {len(segs)} 段送入缅语→中文翻译。",
-                )
+                loc_zh = _diag_lang_zh(self._session.local_lang)
+                rem_zh = _diag_lang_zh(self._session.remote_lang)
+                if self._session.usage_scenario == UsageScenario.SPEAK_ONLY:
+                    segs = self._session.inject_mic_audio(pcm_16k, flush=True)
+                    self._bridge.log_line.emit(
+                        "全流程测试",
+                        f"✅ 已灌入示例音频「{label}」({len(pcm_16k)/16000:.2f}秒)，切出 {len(segs)} 段送入{loc_zh}→{rem_zh}翻译。",
+                    )
+                else:
+                    segs = self._session.inject_loopback_audio(pcm_16k, flush=True)
+                    self._bridge.log_line.emit(
+                        "全流程测试",
+                        f"✅ 已灌入示例音频「{label}」({len(pcm_16k)/16000:.2f}秒)，切出 {len(segs)} 段送入{rem_zh}→{loc_zh}翻译。",
+                    )
             except Exception as exc:
                 self._bridge.log_line.emit("错误", f"示例音频测试失败：{exc}")
             finally:

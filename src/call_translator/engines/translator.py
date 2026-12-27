@@ -8,17 +8,21 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Callable
 
 from ..audio.devices import clear_torch_cache_if_loaded, has_gpu_accelerator
 from ..core.model_paths import resolve_model_path
+from ..core.portable import get_models_dir, is_strict_portable_mode
 from ..core.types import GlossaryDirection, make_glossary_direction
 from ..text.burmese_numbers import merge_burmese_syllables, split_burmese_clauses
 from ..text.glossary import GlossaryEntry, GlossaryStore, strip_residual_anchors
 from .llama_runtime import ManagedLlamaServer, resolve_llama_server_path
 
-# Language mappings for Hy-MT2 (33 languages) and NLLB-200 (Flores-200 codes)
+# Language mappings for Hy-MT2 (33+ languages) and NLLB-200 (Flores-200 codes)
 _HY_MT2_LANG_NAMES: dict[str, tuple[str, str]] = {
     "zh": ("中文", "Chinese"),
+    "zh-tw": ("繁体中文", "Traditional Chinese"),
+    "yue": ("粤语", "Cantonese"),
     "my": ("缅甸语", "Burmese"),
     "en": ("英语", "English"),
     "th": ("泰语", "Thai"),
@@ -27,10 +31,57 @@ _HY_MT2_LANG_NAMES: dict[str, tuple[str, str]] = {
     "ko": ("韩语", "Korean"),
     "id": ("印尼语", "Indonesian"),
     "ru": ("俄语", "Russian"),
+    "fr": ("法语", "French"),
+    "de": ("德语", "German"),
+    "es": ("西班牙语", "Spanish"),
+    "pt": ("葡萄牙语", "Portuguese"),
+    "it": ("意大利语", "Italian"),
+    "ar": ("阿拉伯语", "Arabic"),
+    "tr": ("土耳其语", "Turkish"),
+    "hi": ("印地语", "Hindi"),
+    "ms": ("马来语", "Malay"),
+    "tl": ("菲律宾语", "Filipino"),
+    "fil": ("菲律宾语", "Filipino"),
+    "pl": ("波兰语", "Polish"),
+    "nl": ("荷兰语", "Dutch"),
+    "uk": ("乌克兰语", "Ukrainian"),
+    "cs": ("捷克语", "Czech"),
+    "km": ("高棉语", "Khmer"),
+    "lo": ("老挝语", "Lao"),
+    "bn": ("孟加拉语", "Bengali"),
+    "ta": ("泰米尔语", "Tamil"),
+    "ur": ("乌尔都语", "Urdu"),
+    "fa": ("波斯语", "Persian"),
+    "el": ("希腊语", "Greek"),
+    "he": ("希伯来语", "Hebrew"),
+    "hu": ("匈牙利语", "Hungarian"),
+    "ro": ("罗马尼亚语", "Romanian"),
+    "sv": ("瑞典语", "Swedish"),
+    "fi": ("芬兰语", "Finnish"),
+    "da": ("丹麦语", "Danish"),
+    "nb": ("挪威语", "Norwegian"),
+    "no": ("挪威语", "Norwegian"),
+    "sk": ("斯洛伐克语", "Slovak"),
+    "bg": ("保加利亚语", "Bulgarian"),
+    "hr": ("克罗地亚语", "Croatian"),
+    "sr": ("塞尔维亚语", "Serbian"),
+    "ca": ("加泰罗尼亚语", "Catalan"),
+    "ne": ("尼泊尔语", "Nepali"),
+    "sw": ("斯瓦希里语", "Swahili"),
+    "mr": ("马拉地语", "Marathi"),
+    "te": ("泰卢固语", "Telugu"),
+    "gu": ("古吉拉特语", "Gujarati"),
+    "kn": ("卡纳达语", "Kannada"),
+    "kk": ("哈萨克语", "Kazakh"),
+    "mn": ("蒙古语", "Mongolian"),
+    "ml": ("马拉雅拉姆语", "Malayalam"),
+    "pa": ("旁遮普语", "Punjabi"),
 }
 
 _NLLB_LANG_CODES: dict[str, str] = {
     "zh": "zho_Hans",
+    "zh-tw": "zho_Hant",
+    "yue": "yue_Hant",
     "my": "mya_Mymr",
     "en": "eng_Latn",
     "th": "tha_Thai",
@@ -39,7 +90,127 @@ _NLLB_LANG_CODES: dict[str, str] = {
     "ko": "kor_Hang",
     "id": "ind_Latn",
     "ru": "rus_Cyrl",
+    "fr": "fra_Latn",
+    "de": "deu_Latn",
+    "es": "spa_Latn",
+    "pt": "por_Latn",
+    "it": "ita_Latn",
+    "ar": "arb_Arab",
+    "tr": "tur_Latn",
+    "hi": "hin_Deva",
+    "ms": "zsm_Latn",
+    "tl": "tgl_Latn",
+    "fil": "tgl_Latn",
+    "pl": "pol_Latn",
+    "nl": "nld_Latn",
+    "uk": "ukr_Cyrl",
+    "cs": "ces_Latn",
+    "km": "khm_Khmr",
+    "lo": "lao_Laoo",
+    "bn": "ben_Beng",
+    "ta": "tam_Taml",
+    "ur": "urd_Arab",
+    "fa": "pes_Arab",
+    "el": "ell_Grek",
+    "he": "heb_Hebr",
+    "hu": "hun_Latn",
+    "ro": "ron_Latn",
+    "sv": "swe_Latn",
+    "fi": "fin_Latn",
+    "da": "dan_Latn",
+    "nb": "nob_Latn",
+    "no": "nob_Latn",
+    "sk": "slk_Latn",
+    "bg": "bul_Cyrl",
+    "hr": "hrv_Latn",
+    "sr": "srp_Cyrl",
+    "ca": "cat_Latn",
+    "ne": "npi_Deva",
+    "sw": "swh_Latn",
 }
+
+_HY_MT2_MODEL_FILENAMES: dict[str, str] = {
+    "hy_mt2_7b_iq3_gguf": "Hy-MT2-7B-UD-IQ3_XXS.gguf",
+    "hy_mt2_1_8b_gguf": "Hy-MT2-1.8B-Q4_K_M.gguf",
+}
+
+_DEV_HYMT7B_PATH = Path(
+    r"C:\Users\jj\.gemini\antigravity\brain\3efdd658-6738-4ba8-bf6e-e137e5d98856\scratch\test3_forensics\models\hymt2_7b\Hy-MT2-7B-UD-IQ3_XXS.gguf"
+)
+
+
+def _resolve_hy_mt2_lang_names(lang_code: str, mt_rules: Any = None) -> tuple[str, str]:
+    """Resolve (Chinese name, English name) for Hy-MT2 prompts from mt_rules, table, or LanguagePack."""
+    code = (lang_code or "").strip().lower()
+    if mt_rules is not None:
+        zh_n = getattr(mt_rules, "hy_mt2_lang_zh", None)
+        en_n = getattr(mt_rules, "hy_mt2_lang_name", None)
+        if zh_n and en_n:
+            return str(zh_n), str(en_n)
+    if code in _HY_MT2_LANG_NAMES:
+        return _HY_MT2_LANG_NAMES[code]
+    try:
+        from ..languages.registry import get_language_profile
+
+        prof = get_language_profile(code)
+        return prof.name_zh, prof.hy_mt2_name
+    except Exception:
+        pass
+    raise ValueError(f"Unsupported Hy-MT2 language: {lang_code!r}")
+
+
+def _resolve_hymt2_gguf_path(
+    *,
+    model_path: Path | str | None = None,
+    model_dir: Path | str | None = None,
+    model_key: str | None = None,
+) -> tuple[Path, Path]:
+    """Resolve (model_dir, gguf_file) for Hy-MT2-7B-UD-IQ3_XXS or Hy-MT2-1.8B-Q4_K_M."""
+    if model_path is not None:
+        p = Path(model_path)
+        if p.is_file():
+            return p.parent, p
+        if p.is_dir():
+            model_dir = p
+        else:
+            raise FileNotFoundError(f"Hy-MT2 GGUF model file not found: {p}")
+
+    preferred_names = ("Hy-MT2-7B-UD-IQ3_XXS.gguf", "Hy-MT2-1.8B-Q4_K_M.gguf")
+    if model_key and model_key in _HY_MT2_MODEL_FILENAMES:
+        preferred_names = (_HY_MT2_MODEL_FILENAMES[model_key], *preferred_names)
+
+    if model_dir is not None:
+        d = Path(model_dir)
+        if d.is_file():
+            return d.parent, d
+        for fname in preferred_names:
+            cand = d / fname
+            if cand.is_file():
+                return d, cand
+        ggufs = sorted(d.glob("*.gguf"))
+        if ggufs:
+            return d, ggufs[0]
+        return d, d / preferred_names[0]
+
+    key = (model_key or "hy_mt2_1_8b_gguf").strip()
+    try:
+        resolved_dir = resolve_model_path(key)
+        for fname in preferred_names:
+            cand = resolved_dir / fname
+            if cand.is_file():
+                return resolved_dir, cand
+        ggufs = sorted(resolved_dir.glob("*.gguf"))
+        if ggufs:
+            return resolved_dir, ggufs[0]
+        return resolved_dir, resolved_dir / preferred_names[0]
+    except Exception:
+        if key == "hy_mt2_7b_iq3_gguf":
+            port_cand = get_models_dir() / "hy_mt2_7b_iq3_gguf" / "Hy-MT2-7B-UD-IQ3_XXS.gguf"
+            if port_cand.is_file():
+                return port_cand.parent, port_cand
+            if not is_strict_portable_mode() and _DEV_HYMT7B_PATH.is_file():
+                return _DEV_HYMT7B_PATH.parent, _DEV_HYMT7B_PATH
+        raise
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
@@ -635,31 +806,53 @@ def _repair_near_miss_glossary_term(output: str, target_term: str) -> str:
 
 
 class HyMT2Translator:
-    """Direct bidirectional Chinese <-> Myanmar translator backed by Hy-MT2-1.8B-Q4_K_M GGUF.
+    """Direct bidirectional multilingual translator backed by Hy-MT2-7B-UD-IQ3_XXS or Hy-MT2-1.8B GGUF.
 
-    Uses ~1.15 GiB Vulkan VRAM (less than NLLB-1.3B), native single-hop ZH<->MY translation,
-    built-in terminology intervention, and natural colloquial understanding.
+    Supports dynamic `-ngl` layer offloading, KV Q8_0 cache compression (`-np 1 -c 1024 -ctk q8_0 -ctv q8_0`),
+    Flash Attention, disabled thinking/reasoning budget, single-turn Dual-ASR complementary fusion,
+    and per-language prompt/post-processing rules injected from LanguagePack.
     """
 
     def __init__(
         self,
         device: str = "cuda",
         model_dir: Path | str | None = None,
+        *,
+        model_path: Path | str | None = None,
+        model_key: str | None = None,
+        n_gpu_layers: int | None = None,
+        ctx_size: int = 1024,
+        threads: int = 4,
+        kv_cache_type: str = "q8_0",
+        flash_attn: bool = True,
+        disable_thinking: bool = True,
         warmup: bool = True,
     ):
         requested_device = str(device).lower()
         self.device = "cuda" if (requested_device == "cuda" and has_gpu_accelerator()) else "cpu"
-        self.model_dir = Path(model_dir) if model_dir is not None else resolve_model_path("hy_mt2_1_8b_gguf")
-        gguf = self.model_dir / "Hy-MT2-1.8B-Q4_K_M.gguf"
+        self.model_key = (model_key or "hy_mt2_1_8b_gguf").strip()
+        self.model_dir, self.model_path = _resolve_hymt2_gguf_path(
+            model_path=model_path,
+            model_dir=model_dir,
+            model_key=model_key,
+        )
+        self._disable_thinking = bool(disable_thinking)
         self._lock = threading.Lock()
         self._closed = False
 
         self._server: ManagedLlamaServer | None = ManagedLlamaServer(
-            model_path=gguf,
+            model_path=self.model_path,
             device=self.device,
-            ctx_size=1024,
-            threads=4,
+            n_gpu_layers=n_gpu_layers,
+            ctx_size=ctx_size,
+            threads=threads,
+            parallel=1,
+            cache_type_k=kv_cache_type or None,
+            cache_type_v=kv_cache_type or None,
+            flash_attn="on" if flash_attn else "off",
+            reasoning_budget=0 if self._disable_thinking else None,
         )
+        self.n_gpu_layers = self._server.n_gpu_layers
         if warmup:
             try:
                 self._server.chat_completion(
@@ -667,21 +860,96 @@ class HyMT2Translator:
                     max_tokens=32,
                     temperature=0.0,
                     timeout_s=30.0,
+                    enable_thinking=False if self._disable_thinking else None,
                 )
             except Exception:
                 pass
 
-    def _call(self, prompt: str, max_tokens: int = 256) -> str:
+    @staticmethod
+    def _estimate_max_tokens(src_text: str, tgt_lang: str, src_lang: str = "") -> int:
+        """Cap output tokens proportionally to source density and target script BPE expansion."""
+        n = len((src_text or "").strip())
+        src = (src_lang or "").strip().lower()
+        tgt = (tgt_lang or "").strip().lower()
+        dense_cjk = ("zh", "zh-tw", "yue", "ja", "ko")
+        high_bpe_targets = (
+            "my", "th", "km", "lo",
+            "hi", "bn", "ta", "te", "mr", "gu", "kn", "ml", "pa", "ne",
+            "ur", "ar", "fa", "he",
+        )
+        if tgt in high_bpe_targets:
+            if src in dense_cjk:
+                if tgt == "my":
+                    return max(192, min(480, int(n * 8.5) + 128))
+                return max(160, min(480, int(n * 7.5) + 112))
+            return max(128, min(480, int(n * 4.5) + 96))
+        if tgt in dense_cjk:
+            return max(64, min(256, int(n * 2.2) + 56))
+        if src in dense_cjk:
+            return max(96, min(320, int(n * 4.0) + 64))
+        return max(64, min(320, int(n * 2.8) + 64))
+
+    def _call(self, prompt: str, max_tokens: int = 256, *, system_prompt: str | None = None) -> str:
+        messages: list[dict[str, Any]] = []
+        if system_prompt and system_prompt.strip():
+            messages.append({"role": "system", "content": system_prompt.strip()})
+        messages.append({"role": "user", "content": prompt})
+        disable_think = getattr(self, "_disable_thinking", True)
         with self._lock:
             if self._closed or self._server is None:
                 raise RuntimeError("HyMT2Translator is closed.")
             return self._server.chat_completion(
-                [{"role": "user", "content": prompt}],
+                messages,
                 max_tokens=max_tokens,
-                temperature=0.1,
+                temperature=0.0,
                 top_p=0.6,
+                repeat_penalty=1.08,
                 timeout_s=30.0,
+                enable_thinking=False if disable_think else None,
             )
+
+    def _invoke_call(self, prompt: str, max_tokens: int = 256, *, system_prompt: str | None = None) -> str:
+        if system_prompt and system_prompt.strip():
+            try:
+                return self._call(prompt, max_tokens=max_tokens, system_prompt=system_prompt)
+            except TypeError:
+                return self._call(prompt, max_tokens=max_tokens)
+        return self._call(prompt, max_tokens=max_tokens)
+
+    @staticmethod
+    def _extract_prompt_hints(
+        mt_rules: Any | None,
+        mt_prompt_hint: str | None,
+    ) -> tuple[str | None, str | None]:
+        sys_hint = (getattr(mt_rules, "system_hint", None) or "").strip() or None if mt_rules is not None else None
+        user_hint = (mt_prompt_hint or "").strip()
+        if not user_hint and mt_rules is not None:
+            user_hint = (getattr(mt_rules, "user_prompt_hint", None) or "").strip()
+        return sys_hint, (user_hint or None)
+
+    @staticmethod
+    def _normalize_src_text(
+        text: str,
+        src: str,
+        glossary: GlossaryStore | None,
+    ) -> tuple[str, list[str]]:
+        hits: list[str] = []
+        working = (text or "").strip()
+        if not working:
+            return "", hits
+        if src == "my":
+            if glossary is not None:
+                working, asr_hits = glossary.apply_myanmar_asr_corrections(working)
+                hits.extend(asr_hits)
+            working = merge_burmese_syllables(working)
+        else:
+            if glossary is not None and hasattr(glossary, "apply_asr_corrections"):
+                try:
+                    working, asr_hits = glossary.apply_asr_corrections(working, src)
+                    hits.extend(asr_hits)
+                except Exception:
+                    pass
+        return working, hits
 
     def translate_zh_to_my(
         self,
@@ -722,7 +990,7 @@ class HyMT2Translator:
         else:
             prompt = f"将以下文本翻译为缅甸语，注意只需要输出翻译后的结果，不要额外解释：\n\n{zh_in}"
 
-        raw_my = self._call(prompt, max_tokens=256)
+        raw_my = self._call(prompt, max_tokens=self._estimate_max_tokens(zh_in, "my", "zh"))
         my_out = _clean_hymt_burmese(raw_my)
 
         hits: list[str] = []
@@ -787,7 +1055,7 @@ class HyMT2Translator:
         else:
             prompt = f"将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n{merged}"
 
-        zh_out = self._call(prompt, max_tokens=256).strip()
+        zh_out = self._call(prompt, max_tokens=self._estimate_max_tokens(merged, "zh", "my")).strip()
         my_zh_hits: list[str] = []
         if glossary is not None:
             zh_out, my_zh_hits = glossary.apply_boundary_replacements(zh_out, GlossaryDirection.MY_TO_ZH)
@@ -823,6 +1091,10 @@ class HyMT2Translator:
         tgt_lang: str,
         glossary: GlossaryStore | None = None,
         beam_size: int = 2,
+        *,
+        mt_rules: Any | None = None,
+        mt_prompt_hint: str | None = None,
+        post_rule_fn: Callable[[str], str] | None = None,
     ) -> TranslationResult:
         """Direct single-hop multilingual translation across all Hy-MT2 languages."""
         t0 = time.perf_counter()
@@ -832,24 +1104,28 @@ class HyMT2Translator:
         if not clean:
             return TranslationResult(src_lang=src, tgt_lang=tgt, src_text="", tgt_text="", latency_ms=0.0)
 
-        if src == "zh" and tgt == "my":
+        sys_hint, user_hint = self._extract_prompt_hints(mt_rules, mt_prompt_hint)
+
+        if src == "zh" and tgt == "my" and not sys_hint and not user_hint:
             res_a = self.translate_zh_to_my(clean, glossary=glossary, beam_size=beam_size)
+            tgt_text = post_rule_fn(res_a.tgt_my) if post_rule_fn is not None else res_a.tgt_my
             return TranslationResult(
                 src_lang="zh",
                 tgt_lang="my",
                 src_text=res_a.src_zh,
-                tgt_text=res_a.tgt_my,
+                tgt_text=tgt_text,
                 en_pivot=res_a.en_pivot,
                 glossary_hits=list(res_a.glossary_hits),
                 latency_ms=res_a.latency_ms,
             )
-        if src == "my" and tgt == "zh":
+        if src == "my" and tgt == "zh" and not sys_hint and not user_hint:
             res_b = self.translate_my_to_zh(clean, glossary=glossary, beam_size=beam_size)
+            tgt_text = post_rule_fn(res_b.tgt_zh) if post_rule_fn is not None else res_b.tgt_zh
             return TranslationResult(
                 src_lang="my",
                 tgt_lang="zh",
                 src_text=res_b.src_my_merged,
-                tgt_text=res_b.tgt_zh,
+                tgt_text=tgt_text,
                 glossary_hits=list(res_b.glossary_hits),
                 latency_ms=res_b.latency_ms,
             )
@@ -857,19 +1133,12 @@ class HyMT2Translator:
             return TranslationResult(src_lang=src, tgt_lang=tgt, src_text=clean, tgt_text=clean, latency_ms=0.0)
 
         del beam_size
-        if tgt not in _HY_MT2_LANG_NAMES:
-            raise ValueError(f"Unsupported Hy-MT2 target language: {tgt_lang!r}")
+        tgt_zh_name, tgt_en_name = _resolve_hy_mt2_lang_names(tgt, mt_rules=mt_rules if tgt != "zh" else None)
 
         direction = make_glossary_direction(src, tgt)
-        hits: list[str] = []
-        working_src = clean
-        if src == "my":
-            if glossary is not None:
-                working_src, asr_hits = glossary.apply_myanmar_asr_corrections(working_src)
-                hits.extend(asr_hits)
-            working_src = merge_burmese_syllables(working_src)
-            if not working_src:
-                return TranslationResult(src_lang=src, tgt_lang=tgt, src_text="", tgt_text="", latency_ms=0.0)
+        working_src, hits = self._normalize_src_text(clean, src, glossary)
+        if not working_src:
+            return TranslationResult(src_lang=src, tgt_lang=tgt, src_text="", tgt_text="", latency_ms=0.0)
 
         matched_rules: list[GlossaryEntry] = []
         protected_terms: set[str] = set()
@@ -886,30 +1155,36 @@ class HyMT2Translator:
         if src == "zh" and "纯本地" in working_src and "纯本地" not in protected_terms:
             working_src = working_src.replace("纯本地", "完全在本机电脑运行")
 
-        tgt_zh_name, tgt_en_name = _HY_MT2_LANG_NAMES[tgt]
         use_zh_prompt = (src == "zh") or (tgt == "zh")
+        hint_prefix = f"{user_hint}\n" if user_hint else ""
         if use_zh_prompt:
             if matched_rules:
                 term_lines = "\n".join(f"{e.src_term} 翻译成 {e.tgt_term}" for e in matched_rules[:12])
                 prompt = (
-                    f"参考下面的翻译：\n{term_lines}\n"
+                    f"{hint_prefix}参考下面的翻译：\n{term_lines}\n"
                     f"将以下文本翻译为{tgt_zh_name}，注意只需要输出翻译后的结果，不要额外解释：\n\n{working_src}"
                 )
             else:
-                prompt = f"将以下文本翻译为{tgt_zh_name}，注意只需要输出翻译后的结果，不要额外解释：\n\n{working_src}"
+                prompt = (
+                    f"{hint_prefix}将以下文本翻译为{tgt_zh_name}，注意只需要输出翻译后的结果，不要额外解释：\n\n{working_src}"
+                )
         else:
             if matched_rules:
                 term_lines = "\n".join(f"{e.src_term} -> {e.tgt_term}" for e in matched_rules[:12])
                 prompt = (
-                    f"Refer to the following terminology:\n{term_lines}\n"
+                    f"{hint_prefix}Refer to the following terminology:\n{term_lines}\n"
                     f"Translate the following segment into {tgt_en_name}, without additional explanation.\n\n{working_src}"
                 )
             else:
                 prompt = (
-                    f"Translate the following segment into {tgt_en_name}, without additional explanation.\n\n{working_src}"
+                    f"{hint_prefix}Translate the following segment into {tgt_en_name}, without additional explanation.\n\n{working_src}"
                 )
 
-        raw_out = self._call(prompt, max_tokens=256)
+        raw_out = self._invoke_call(
+            prompt,
+            max_tokens=self._estimate_max_tokens(working_src, tgt, src),
+            system_prompt=sys_hint,
+        )
         out_text = _clean_hymt_general(raw_out, tgt_lang=tgt)
 
         for entry in matched_rules:
@@ -922,11 +1197,149 @@ class HyMT2Translator:
             out_text, boundary_hits = glossary.apply_boundary_replacements(out_text, direction)
             hits.extend(boundary_hits)
 
+        final_text = _sanitize_anchors(out_text)
+        if post_rule_fn is not None:
+            final_text = post_rule_fn(final_text)
+
         return TranslationResult(
             src_lang=src,
             tgt_lang=tgt,
             src_text=working_src,
-            tgt_text=_sanitize_anchors(out_text),
+            tgt_text=final_text,
+            glossary_hits=list(dict.fromkeys(hits)),
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        )
+
+    def translate_dual_asr(
+        self,
+        asr_a: str,
+        asr_b: str,
+        src_lang: str,
+        tgt_lang: str,
+        glossary: GlossaryStore | None = None,
+        *,
+        mt_rules: Any | None = None,
+        mt_prompt_hint: str | None = None,
+        post_rule_fn: Callable[[str], str] | None = None,
+    ) -> TranslationResult:
+        """Single-turn complementary Dual-ASR fusion translation (strictly no rolling prev_zh history).
+
+        Gracefully falls back to single-ASR `translate()` when one candidate is empty or both match.
+        """
+        t0 = time.perf_counter()
+        src = (src_lang or "").strip().lower()
+        tgt = (tgt_lang or "").strip().lower()
+
+        cand_a, hits_a = self._normalize_src_text(asr_a, src, glossary)
+        cand_b, hits_b = self._normalize_src_text(asr_b, src, glossary)
+
+        if not cand_a and not cand_b:
+            return TranslationResult(src_lang=src, tgt_lang=tgt, src_text="", tgt_text="", latency_ms=0.0)
+
+        norm_a = re.sub(r"\s+", "", cand_a)
+        norm_b = re.sub(r"\s+", "", cand_b)
+        if not cand_b or norm_a == norm_b:
+            return self.translate(
+                cand_a,
+                src_lang=src,
+                tgt_lang=tgt,
+                glossary=glossary,
+                mt_rules=mt_rules,
+                mt_prompt_hint=mt_prompt_hint,
+                post_rule_fn=post_rule_fn,
+            )
+        if not cand_a:
+            return self.translate(
+                cand_b,
+                src_lang=src,
+                tgt_lang=tgt,
+                glossary=glossary,
+                mt_rules=mt_rules,
+                mt_prompt_hint=mt_prompt_hint,
+                post_rule_fn=post_rule_fn,
+            )
+        if src == tgt:
+            return TranslationResult(src_lang=src, tgt_lang=tgt, src_text=cand_a, tgt_text=cand_a, latency_ms=0.0)
+
+        src_zh_name, src_en_name = _resolve_hy_mt2_lang_names(src, mt_rules=mt_rules)
+        tgt_zh_name, tgt_en_name = _resolve_hy_mt2_lang_names(tgt, mt_rules=None if tgt == "zh" else mt_rules)
+        sys_hint, user_hint = self._extract_prompt_hints(mt_rules, mt_prompt_hint)
+
+        direction = make_glossary_direction(src, tgt)
+        hits: list[str] = [*hits_a, *hits_b]
+        combined_src_scan = f"{cand_a}\n{cand_b}"
+        hint_pairs: list[tuple[str, str]] = []
+        seen_src_terms: set[str] = set()
+        if glossary is not None:
+            for entry in sorted(
+                glossary.list_entries(direction, enabled_only=True),
+                key=lambda e: len(e.src_term),
+                reverse=True,
+            ):
+                if entry.src_term in combined_src_scan or entry.src_term.lower() in combined_src_scan.lower():
+                    if entry.src_term not in seen_src_terms:
+                        hint_pairs.append((entry.src_term, entry.tgt_term))
+                        seen_src_terms.add(entry.src_term)
+            if src == "my" and tgt == "zh":
+                for entry in glossary.list_entries(GlossaryDirection.ZH_TO_MY, enabled_only=True):
+                    if entry.tgt_term in combined_src_scan and entry.tgt_term not in seen_src_terms:
+                        hint_pairs.append((entry.tgt_term, entry.src_term))
+                        seen_src_terms.add(entry.tgt_term)
+
+        hint_line = f"{user_hint}\n" if user_hint else ""
+        if tgt == "zh":
+            term_block = ""
+            if hint_pairs:
+                term_lines = "\n".join(f"{s} 翻译成 {t}" for s, t in hint_pairs[:12])
+                term_block = f"参考下面的术语翻译：\n{term_lines}\n"
+            prompt = (
+                f"下面是两个语音识别引擎对同一句{src_zh_name}的识别结果，各自可能有少量同音错字。\n"
+                f"请综合两份识别中更准确的词句，直接翻译为自然通顺的简体中文。只输出中文译文，不要解释：\n"
+                f"{hint_line}{term_block}"
+                f"识别A：{cand_a}\n"
+                f"识别B：{cand_b}"
+            )
+        else:
+            term_block = ""
+            if hint_pairs:
+                term_lines = "\n".join(f"{s} -> {t}" for s, t in hint_pairs[:12])
+                term_block = f"Refer to the following terminology:\n{term_lines}\n"
+            prompt = (
+                f"Below are two ASR transcripts of the same {src_en_name} utterance; each may contain minor homophone errors.\n"
+                f"Combine the more accurate words from both transcripts and translate directly into natural {tgt_en_name}. "
+                f"Output only the translation without explanation:\n"
+                f"{hint_line}{term_block}"
+                f"Transcript A: {cand_a}\n"
+                f"Transcript B: {cand_b}"
+            )
+
+        ref_src = cand_a if len(cand_a) >= len(cand_b) else cand_b
+        raw_out = self._invoke_call(
+            prompt,
+            max_tokens=self._estimate_max_tokens(ref_src, tgt, src),
+            system_prompt=sys_hint,
+        )
+        out_text = _clean_hymt_general(raw_out, tgt_lang=tgt)
+
+        for src_term, tgt_term in hint_pairs:
+            if tgt == "my":
+                out_text = _repair_near_miss_glossary_term(out_text, tgt_term)
+            if tgt_term in out_text:
+                hits.append(f"{src_term}->{tgt_term}")
+
+        if glossary is not None:
+            out_text, boundary_hits = glossary.apply_boundary_replacements(out_text, direction)
+            hits.extend(boundary_hits)
+
+        final_text = _sanitize_anchors(out_text)
+        if post_rule_fn is not None:
+            final_text = post_rule_fn(final_text)
+
+        return TranslationResult(
+            src_lang=src,
+            tgt_lang=tgt,
+            src_text=cand_a,
+            tgt_text=final_text,
             glossary_hits=list(dict.fromkeys(hits)),
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )
@@ -967,12 +1380,12 @@ class HyMT2Translator:
         self.close()
 
 
-def can_use_hy_mt2() -> bool:
-    """Return True when both llama-server.exe and Hy-MT2-1.8B-Q4_K_M GGUF are locally ready."""
+def can_use_hy_mt2(model_key: str = "hy_mt2_1_8b_gguf") -> bool:
+    """Return True when both llama-server.exe and the requested Hy-MT2 GGUF are locally ready."""
     try:
         if resolve_llama_server_path() is None:
             return False
-        resolve_model_path("hy_mt2_1_8b_gguf")
-        return True
+        _, gguf = _resolve_hymt2_gguf_path(model_key=model_key)
+        return gguf.is_file()
     except Exception:
         return False

@@ -12,11 +12,12 @@ import time
 import unicodedata
 from pathlib import Path
 
-import jiwer
 import numpy as np
 import pytest
 import soundfile as sf
 import soxr
+
+jiwer = pytest.importorskip("jiwer")
 
 from call_translator.audio.devices import clear_torch_cache_if_loaded, query_gpu_vram_mib
 from call_translator.audio.postprocess import probe_audio_ffmpeg

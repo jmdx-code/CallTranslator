@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -107,10 +108,15 @@ class MyanmarASROnnxEngine:
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if requested_device == "cpu":
+            # Explicitly bound CPU threads so parallel Dual-ASR (CPU freococo + GPU CrispASR)
+            # runs in ~35-45ms with 0 VRAM and zero thread contention.
+            opts.inter_op_num_threads = 1
+            opts.intra_op_num_threads = min(4, max(1, os.cpu_count() or 4))
 
         available = ort.get_available_providers()
         self.session: ort.InferenceSession | None = None
-        if requested_device == "cuda" and "CUDAExecutionProvider" in available:
+        if requested_device != "cpu" and "CUDAExecutionProvider" in available:
             try:
                 self.session = ort.InferenceSession(
                     str(onnx_path),

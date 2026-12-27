@@ -9,14 +9,14 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import onnxruntime as ort
 import soxr
 
 from ..audio.postprocess import apply_soft_limiter, trim_trailing_silence
-from ..core.model_paths import resolve_model_path
+from ..core.model_paths import get_model_spec, resolve_model_path
 from ..core.portable import get_cache_dir, get_models_dir, is_strict_portable_mode
 from ..core.types import ModelTier
 from ..text.burmese_numbers import normalize_for_mms_tts
@@ -24,10 +24,44 @@ from .mms_onnx_tts import MmsOnnxTtsEngine, can_use_mms_onnx
 from .tts_types import TTSResult
 
 
-def _prepare_tts_text(lang_code: str, text: str) -> str:
+def _prepare_tts_text(
+    lang_code: str,
+    text: str,
+    text_preprocessor: Callable[[str], str] | None = None,
+) -> str:
+    if text_preprocessor is not None:
+        return text_preprocessor(text)
     from ..languages.registry import get_rule_pack
 
     return get_rule_pack(lang_code).prepare_for_tts(text)
+
+
+def _resolve_piper_spec_for_lang(
+    lang_code: str,
+    *,
+    model_key: str | None = None,
+) -> tuple[str, str, tuple[str, ...]]:
+    """Resolve (model_key, repo_id, expected_files) dynamically from model_paths, LanguagePack, or built-in table."""
+    code = (lang_code or "").strip().lower()
+    if model_key:
+        try:
+            spec = get_model_spec(model_key)
+            return spec.key, spec.repo_id, tuple(spec.required_files)
+        except Exception:
+            pass
+    try:
+        from ..languages.registry import get_language_profile
+
+        prof = get_language_profile(code)
+        for mk in prof.tts_model_keys:
+            if "piper" in mk:
+                spec = get_model_spec(mk)
+                return spec.key, spec.repo_id, tuple(spec.required_files)
+    except Exception:
+        pass
+    if code in PIPER_LANGUAGE_MODELS:
+        return PIPER_LANGUAGE_MODELS[code]
+    raise ValueError(f"Unsupported Piper TTS language: {lang_code!r}")
 
 TARGET_SAMPLE_RATE = 24000
 
@@ -52,12 +86,173 @@ PIPER_LANGUAGE_MODELS: dict[str, tuple[str, str, tuple[str, ...]]] = {
         "rhasspy/piper-voices",
         ("ru_RU-irina-medium.onnx", "ru_RU-irina-medium.onnx.json"),
     ),
+    "fr": (
+        "piper_fr_fr_onnx",
+        "rhasspy/piper-voices",
+        ("fr_FR-siwis-medium.onnx", "fr_FR-siwis-medium.onnx.json"),
+    ),
+    "de": (
+        "piper_de_de_onnx",
+        "rhasspy/piper-voices",
+        ("de_DE-thorsten-high.onnx", "de_DE-thorsten-high.onnx.json"),
+    ),
+    "es": (
+        "piper_es_es_onnx",
+        "rhasspy/piper-voices",
+        ("es_ES-davefx-medium.onnx", "es_ES-davefx-medium.onnx.json"),
+    ),
+    "pt": (
+        "piper_pt_br_onnx",
+        "rhasspy/piper-voices",
+        ("pt_BR-faber-medium.onnx", "pt_BR-faber-medium.onnx.json"),
+    ),
+    "it": (
+        "piper_it_it_onnx",
+        "rhasspy/piper-voices",
+        ("it_IT-paola-medium.onnx", "it_IT-paola-medium.onnx.json"),
+    ),
+    "nl": (
+        "piper_nl_nl_onnx",
+        "rhasspy/piper-voices",
+        ("nl_NL-pim-medium.onnx", "nl_NL-pim-medium.onnx.json"),
+    ),
+    "pl": (
+        "piper_pl_pl_onnx",
+        "rhasspy/piper-voices",
+        ("pl_PL-gosia-medium.onnx", "pl_PL-gosia-medium.onnx.json"),
+    ),
+    "cs": (
+        "piper_cs_cz_onnx",
+        "rhasspy/piper-voices",
+        ("cs_CZ-jirka-medium.onnx", "cs_CZ-jirka-medium.onnx.json"),
+    ),
+    "tr": (
+        "piper_tr_tr_onnx",
+        "rhasspy/piper-voices",
+        ("tr_TR-dfki-medium.onnx", "tr_TR-dfki-medium.onnx.json"),
+    ),
+    "ar": (
+        "piper_ar_jo_onnx",
+        "rhasspy/piper-voices",
+        ("ar_JO-kareem-medium.onnx", "ar_JO-kareem-medium.onnx.json"),
+    ),
+    "hi": (
+        "piper_hi_in_onnx",
+        "rhasspy/piper-voices",
+        ("hi_IN-pratham-medium.onnx", "hi_IN-pratham-medium.onnx.json"),
+    ),
+    "fa": (
+        "piper_fa_ir_onnx",
+        "rhasspy/piper-voices",
+        ("fa_IR-amir-medium.onnx", "fa_IR-amir-medium.onnx.json"),
+    ),
+    "uk": (
+        "piper_uk_ua_onnx",
+        "rhasspy/piper-voices",
+        ("uk_UA-ukrainian_tts-medium.onnx", "uk_UA-ukrainian_tts-medium.onnx.json"),
+    ),
+    "he": (
+        "piper_he_il_onnx",
+        "rhasspy/piper-voices",
+        ("he_IL-saspeech-medium.onnx", "he_IL-saspeech-medium.onnx.json"),
+    ),
+    "bn": (
+        "piper_bn_bd_onnx",
+        "rhasspy/piper-voices",
+        ("bn_BD-google-medium.onnx", "bn_BD-google-medium.onnx.json"),
+    ),
+    "ur": (
+        "piper_ur_pk_onnx",
+        "rhasspy/piper-voices",
+        ("ur_PK-fasih-medium.onnx", "ur_PK-fasih-medium.onnx.json"),
+    ),
+    "ta": (
+        "piper_ta_in_onnx",
+        "rhasspy/piper-voices",
+        ("ta_IN-google-medium.onnx", "ta_IN-google-medium.onnx.json"),
+    ),
 }
+
+_EXTRA_MMS_ONNX_MODEL_KEYS: dict[str, str] = {
+    "ms": "mms_tts_zlm_onnx",
+    "tl": "mms_tts_tgl_onnx",
+    "fil": "mms_tts_tgl_onnx",
+}
+
+# Regional espeak voice tags in rhasspy/piper-voices .onnx.json that bundled espeak-ng rejects
+# (e.g. "fr-fr" -> "fr", "es-es" -> "es"). Auto-normalized during PiperOnnxTtsEngine load.
+_ESPEAK_VOICE_ALIASES: dict[str, tuple[str, ...]] = {
+    "fr-fr": ("fr",),
+    "es-es": ("es", "es-419"),
+    "de-de": ("de",),
+    "pt-pt": ("pt", "pt-br"),
+    "it-it": ("it",),
+    "nl-nl": ("nl",),
+    "pl-pl": ("pl",),
+    "cs-cz": ("cs",),
+    "tr-tr": ("tr",),
+    "ar-jo": ("ar",),
+    "hi-in": ("hi",),
+    "fa-ir": ("fa",),
+    "uk-ua": ("uk",),
+    "he-il": ("he",),
+    "bn-bd": ("bn",),
+    "ur-pk": ("ur",),
+    "ta-in": ("ta",),
+    "en-gb": ("en-gb-x-rp", "en-us", "en"),
+    "vi-vn": ("vi",),
+    "id-id": ("id",),
+    "ru-ru": ("ru",),
+}
+
+
+def _ensure_valid_piper_espeak_voice(voice: Any, lang_code: str) -> str:
+    """Validate and auto-heal Piper's espeak_voice against bundled espeak-ng data."""
+    cfg = getattr(voice, "config", None)
+    if cfg is None:
+        return ""
+    phoneme_type = str(getattr(cfg, "phoneme_type", "")).lower()
+    if "espeak" not in phoneme_type:
+        return str(getattr(cfg, "espeak_voice", "") or "")
+
+    raw = str(getattr(cfg, "espeak_voice", "") or "").strip()
+    raw_low = raw.lower().replace("_", "-")
+    base = raw_low.split("-", 1)[0] if "-" in raw_low else raw_low
+    candidates: list[str] = []
+    for cand in (
+        raw,
+        raw_low,
+        *_ESPEAK_VOICE_ALIASES.get(raw_low, ()),
+        base,
+        (lang_code or "").strip().lower(),
+    ):
+        if cand and cand not in candidates:
+            candidates.append(cand)
+
+    try:
+        from piper_tts.phonemize_espeak import ESPEAK_DATA_DIR, EspeakPhonemizer
+
+        ep = EspeakPhonemizer(ESPEAK_DATA_DIR)
+        for cand in candidates:
+            try:
+                ep.phonemize(cand, "a")
+                cfg.espeak_voice = cand
+                return cand
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return raw
 
 KOKORO_LANGUAGE_DEFAULTS: dict[str, tuple[str, str]] = {
     "ja": ("ja", "jf_alpha"),
     "zh": ("cmn", "zf_xiaobei"),
     "en": ("en-us", "af_heart"),
+    "fr": ("fr", "ff_siwis"),
+    "es": ("es", "ef_dora"),
+    "pt": ("pt-br", "pf_dora"),
+    "it": ("it", "if_sara"),
+    "hi": ("hi", "hf_alpha"),
 }
 
 MMS_VITS_LANGUAGE_MODELS: dict[str, tuple[str, str]] = {
@@ -281,7 +476,7 @@ def _find_onnx_and_config(model_dir: Path, preferred_files: tuple[str, ...] = ()
 
 
 class PiperOnnxTtsEngine:
-    """Zero-VRAM CPU Piper ONNX TTS engine supporting en, vi, id, and ru."""
+    """Zero-VRAM CPU Piper ONNX TTS engine supporting any Piper-backed LanguagePack."""
 
     SAMPLE_RATE = TARGET_SAMPLE_RATE
 
@@ -290,30 +485,33 @@ class PiperOnnxTtsEngine:
         lang_code: str,
         *,
         model_dir: Path | str | None = None,
+        model_key: str | None = None,
         speed: float = 1.0,
+        text_preprocessor: Callable[[str], str] | None = None,
+        preprocessor: Callable[[str], str] | None = None,
     ):
         from piper_tts import PiperVoice
 
         code = (lang_code or "").strip().lower()
-        if code not in PIPER_LANGUAGE_MODELS:
-            raise ValueError(f"Unsupported Piper TTS language: {lang_code!r}")
         self.lang_code = code
         self.speed = max(0.25, float(speed))
+        self._text_preprocessor = text_preprocessor or preprocessor
         self._lock = threading.Lock()
         self._closed = False
 
-        model_key, repo_id, expected_files = PIPER_LANGUAGE_MODELS[code]
-        self.model_dir = (
-            Path(model_dir)
-            if model_dir is not None
-            else _resolve_multilang_model_dir(model_key, repo_id, expected_files)
-        )
+        if model_dir is not None:
+            self.model_dir = Path(model_dir)
+            expected_files: tuple[str, ...] = ()
+        else:
+            mk, repo_id, expected_files = _resolve_piper_spec_for_lang(code, model_key=model_key)
+            self.model_dir = _resolve_multilang_model_dir(mk, repo_id, expected_files)
         onnx_path, cfg_path = _find_onnx_and_config(self.model_dir, expected_files)
         self.voice: PiperVoice | None = PiperVoice.load(
             model_path=onnx_path,
             config_path=cfg_path,
             use_cuda=False,
         )
+        _ensure_valid_piper_espeak_voice(self.voice, code)
         self.native_sr = int(self.voice.config.sample_rate)
 
     def synthesize(self, text: str, steps: int | None = None) -> TTSResult:
@@ -321,7 +519,11 @@ class PiperOnnxTtsEngine:
         from piper_tts.config import SynthesisConfig
 
         t0 = time.perf_counter()
-        prepared = _prepare_tts_text(self.lang_code, text)
+        prepared = _prepare_tts_text(
+            self.lang_code,
+            text,
+            text_preprocessor=getattr(self, "_text_preprocessor", None),
+        )
         if not prepared or not _PRONOUNCEABLE_ANY_RE.search(prepared):
             with self._lock:
                 if self._closed or self.voice is None:
@@ -383,19 +585,27 @@ class KokoroOnnxTtsEngine:
         *,
         model_dir: Path | str | None = None,
         voice: str | None = None,
+        espeak_lang: str | None = None,
         speed: float = 1.0,
+        text_preprocessor: Callable[[str], str] | None = None,
+        preprocessor: Callable[[str], str] | None = None,
     ):
         import espeakng_loader
         from kokoro_onnx import Kokoro
         from kokoro_onnx.config import EspeakConfig
 
         code = (lang_code or "").strip().lower()
-        if code not in KOKORO_LANGUAGE_DEFAULTS:
+        if code in KOKORO_LANGUAGE_DEFAULTS:
+            default_espeak, default_voice = KOKORO_LANGUAGE_DEFAULTS[code]
+        elif espeak_lang:
+            default_espeak, default_voice = espeak_lang, (voice or "af_heart")
+        else:
             raise ValueError(f"Unsupported Kokoro TTS language: {lang_code!r}")
         self.lang_code = code
-        self.espeak_lang, default_voice = KOKORO_LANGUAGE_DEFAULTS[code]
+        self.espeak_lang = espeak_lang or default_espeak
         self.voice_name = voice or default_voice
         self.speed = max(0.5, min(2.0, float(speed)))
+        self._text_preprocessor = text_preprocessor or preprocessor
         self._lock = threading.Lock()
         self._closed = False
         self._piper_phonemizer: Any = None
@@ -473,7 +683,11 @@ class KokoroOnnxTtsEngine:
     def synthesize(self, text: str, steps: int | None = None) -> TTSResult:
         del steps
         t0 = time.perf_counter()
-        prepared = _prepare_tts_text(self.lang_code, text)
+        prepared = _prepare_tts_text(
+            self.lang_code,
+            text,
+            text_preprocessor=getattr(self, "_text_preprocessor", None),
+        )
         if not prepared or not _PRONOUNCEABLE_ANY_RE.search(prepared):
             with self._lock:
                 if self._closed or self.kokoro is None:
@@ -663,31 +877,108 @@ def create_tts_engine(
     steps: int = 16,
     cfg_strength: float = 2.0,
     speed: float = 1.0,
+    tts_spec: Any | None = None,
+    model_key: str | None = None,
+    model_dir: Path | str | None = None,
+    voice: str | None = None,
+    text_preprocessor: Callable[[str], str] | None = None,
+    preprocessor: Callable[[str], str] | None = None,
 ) -> Any:
-    """Create the optimal TTS engine for `lang_code` with automatic CPU VITS fallback."""
+    """Create the optimal TTS engine for `lang_code` honoring LanguagePack / LanguageTtsSpec config."""
     code = (lang_code or "").strip().lower()
-    if code == "my":
+    prep = text_preprocessor or preprocessor
+
+    spec_backend = (getattr(tts_spec, "backend", None) or "").strip().lower() if tts_spec is not None else ""
+    spec_model_key = model_key or (getattr(tts_spec, "model_key", None) or "").strip() or None
+    spec_device = (getattr(tts_spec, "device", None) or "").strip().lower() if tts_spec is not None else ""
+    spec_voice = voice or (getattr(tts_spec, "voice_id", None) or "").strip() or None
+    eff_device = spec_device or device
+
+    if spec_backend in ("f5_myanmar", "f5", "f5_onnx", "mms_myanmar") or code == "my":
         from .tts import MyanmarTTSEngine
 
-        backend = "f5" if tier != ModelTier.CPU_FALLBACK else "mms"
+        if spec_backend in ("mms", "mms_onnx", "mms_tts", "mms_myanmar"):
+            backend = "mms"
+        elif spec_backend in ("f5_myanmar", "f5", "f5_onnx"):
+            backend = "f5"
+        else:
+            backend = "f5" if tier != ModelTier.CPU_FALLBACK else "mms"
         return MyanmarTTSEngine(
             backend=backend,
-            device=device,
+            device=eff_device,
             steps=steps,
             cfg_strength=cfg_strength,
             speed=speed,
+            model_dir=model_dir,
+            text_preprocessor=prep,
         )
-    if code in PIPER_LANGUAGE_MODELS:
+
+    if spec_backend in ("piper", "piper_onnx") or (not spec_backend and code in PIPER_LANGUAGE_MODELS):
         try:
-            return PiperOnnxTtsEngine(code, speed=speed)
+            return PiperOnnxTtsEngine(
+                code,
+                model_dir=model_dir,
+                model_key=spec_model_key,
+                speed=speed,
+                text_preprocessor=prep,
+            )
         except Exception:
             if can_use_mms_onnx(code):
                 return MmsOnnxTtsEngine(code)
-            return MmsVitsTtsEngine(code)
-    if code in ("ja", "zh"):
-        return KokoroOnnxTtsEngine(code, speed=speed)
-    if can_use_mms_onnx(code):
-        return MmsOnnxTtsEngine(code)
+            if code in MMS_VITS_LANGUAGE_MODELS:
+                return MmsVitsTtsEngine(code)
+            raise
+
+    if spec_backend in ("kokoro", "kokoro_onnx") or (not spec_backend and code in ("ja", "zh")):
+        return KokoroOnnxTtsEngine(
+            code,
+            model_dir=model_dir,
+            voice=spec_voice,
+            speed=speed,
+            text_preprocessor=prep,
+        )
+
+    if spec_backend in ("mms", "mms_onnx", "mms_tts") or can_use_mms_onnx(code) or (not spec_backend and code in _EXTRA_MMS_ONNX_MODEL_KEYS):
+        if model_dir is not None:
+            return MmsOnnxTtsEngine(code, model_dir=model_dir)
+        mms_key = spec_model_key or _EXTRA_MMS_ONNX_MODEL_KEYS.get(code)
+        if mms_key:
+            try:
+                resolved = resolve_model_path(mms_key)
+                if (resolved / "model.onnx").is_file():
+                    return MmsOnnxTtsEngine(code, model_dir=resolved)
+            except Exception:
+                # Fallback to portable <models_dir>/<mms_key> if not yet registered in model_paths
+                port_dir = get_models_dir() / mms_key
+                if (port_dir / "model.onnx").is_file():
+                    return MmsOnnxTtsEngine(code, model_dir=port_dir)
+        if can_use_mms_onnx(code):
+            return MmsOnnxTtsEngine(code)
+
+    # Dynamic LanguageProfile fallback for Phase-2 expanded languages without explicit tts_spec
+    try:
+        from ..languages.registry import get_language_profile
+
+        prof = get_language_profile(code)
+        prof_backend = (prof.tts_backend or "").strip().lower()
+        prof_key = prof.tts_model_keys[0] if prof.tts_model_keys else None
+        if prof_backend in ("piper", "piper_onnx"):
+            return PiperOnnxTtsEngine(code, model_key=prof_key, speed=speed, text_preprocessor=prep)
+        if prof_backend in ("kokoro", "kokoro_onnx"):
+            return KokoroOnnxTtsEngine(
+                code,
+                voice=spec_voice,
+                espeak_lang=prof.espeak_lang or None,
+                speed=speed,
+                text_preprocessor=prep,
+            )
+        if prof_backend in ("mms", "mms_onnx", "mms_tts") and prof_key:
+            resolved = resolve_model_path(prof_key)
+            if (resolved / "model.onnx").is_file():
+                return MmsOnnxTtsEngine(code, model_dir=resolved)
+    except Exception:
+        pass
+
     if code in MMS_VITS_LANGUAGE_MODELS:
         return MmsVitsTtsEngine(code)
     raise ValueError(f"No TTS backend configured for language: {lang_code!r}")
@@ -707,9 +998,16 @@ class MultilingualTTSEngine:
         steps: int = 16,
         cfg_strength: float = 2.0,
         speed: float = 1.0,
+        tts_spec: Any | None = None,
+        model_key: str | None = None,
+        model_dir: Path | str | None = None,
+        voice: str | None = None,
+        text_preprocessor: Callable[[str], str] | None = None,
+        preprocessor: Callable[[str], str] | None = None,
         impl: Any | None = None,
     ):
         self.lang_code = (lang_code or "").strip().lower()
+        self._text_preprocessor = text_preprocessor or preprocessor
         self._impl = (
             impl
             if impl is not None
@@ -720,11 +1018,21 @@ class MultilingualTTSEngine:
                 steps=steps,
                 cfg_strength=cfg_strength,
                 speed=speed,
+                tts_spec=tts_spec,
+                model_key=model_key,
+                model_dir=model_dir,
+                voice=voice,
+                text_preprocessor=self._text_preprocessor,
             )
         )
         self.backend = getattr(self._impl, "backend", type(self._impl).__name__)
 
     def synthesize(self, text: str, steps: int | None = None) -> TTSResult:
+        # If the underlying engine doesn't accept text_preprocessor natively (e.g. MmsOnnxTtsEngine or stub),
+        # apply language-isolated preprocessor cleanly at the wrapper boundary.
+        prep = getattr(self, "_text_preprocessor", None)
+        if prep is not None and not hasattr(self._impl, "_text_preprocessor"):
+            text = prep(text)
         return self._impl.synthesize(text, steps=steps)
 
     def close(self) -> None:
