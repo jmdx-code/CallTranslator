@@ -23,7 +23,7 @@
   - 不仅支持 NVIDIA 显卡，也原生支持 AMD / Intel 显卡的 DirectML + Vulkan 硬件加速。
 - **100% 纯本地离线运行，零 API 费用**：语音断句（VAD）、语音识别（ASR）、双向翻译（MT）、语音合成（TTS）全部在本地完成，不调用任何云端翻译 API，对话记录默认仅存内存不落盘。
 - **6 GB 显存友好，三大固定场景 + 显存感知自动档位规划**：
-  - **双向通话模式**：我说中文（`Qwen3-ASR` 纯 CPU 0 显存）自动翻译并语音播报到虚拟麦克风给对方听，对方说话自动转写并实时显示中文字幕；8 GB 显卡可直跑全 GPU 旗舰档（`Hy-MT2-7B-IQ3 ngl=99`）。
+  - **双向通话模式**：我说中文（`Qwen3-ASR` 纯 CPU 0 显存）自动翻译并语音播报到虚拟麦克风给对方听，对方说话自动转写并实时显示中文字幕；6~8 GB 显卡即可直跑全 GPU 旗舰档（`Hy-MT3-7B-IQ3 ngl=99`）。
   - **仅译对方模式**：无需麦克风和虚拟声卡，只加载对方识别（支持缅语/东南亚双路 ASR 融合）+ 翻译模型，看外语视频、听外语会议一键开启；支持随时**暂停翻译对方**。
   - **仅译我说的话模式**：只听我麦克风说中文→译为外语→发音给对方，不加载对方 ASR、不捕获对方扬声器。
 - **已实测覆盖 27 种生产可用外语（28 个严格隔离的独立语言包，互不干扰、不下多余模型）**：
@@ -58,7 +58,7 @@
 ## 快速开始（解压即用）
 
 ### 1. 直接从 GitHub Releases 下载轻外壳绿色便携包（约 165 MB）
-- 前往 👉 **[GitHub Releases 最新版本页面](https://github.com/jmdx-code/CallTranslator/releases/latest)**，下载 **`CallTranslator-v0.4.0-portable-nomodel.zip`**。
+- 前往 👉 **[GitHub Releases 最新版本页面](https://github.com/jmdx-code/CallTranslator/releases/latest)**，下载 **`CallTranslator-v0.4.1-portable-nomodel.zip`**。
 - 后续版本更新可直接在软件内点击右上角 **「🔄 检查更新」** 自动完成热更新。
 
 ### 2. 解压并按需下载你需要的语言模型

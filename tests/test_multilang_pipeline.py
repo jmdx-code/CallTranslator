@@ -115,7 +115,7 @@ def test_compute_required_models_for_all_tier1_pairs() -> None:
             continue
         plan_bi = compute_required_models("zh", rem_code, listen_only=False)
         assert "qwen3_asr_0_6b_gguf" in plan_bi.required_model_keys
-        assert "hy_mt2_1_8b_gguf" in plan_bi.required_model_keys
+        assert "hy_mt3_1_8b_gguf" in plan_bi.required_model_keys
         for tk in tts_keys:
             assert tk in plan_bi.required_model_keys
 
@@ -127,7 +127,7 @@ def test_compute_required_models_for_all_tier1_pairs() -> None:
     plan_en_ja = compute_required_models("en", "ja", listen_only=False)
     assert plan_en_ja.required_model_keys == (
         "qwen3_asr_0_6b_gguf",
-        "hy_mt2_1_8b_gguf",
+        "hy_mt3_1_8b_gguf",
         "kokoro_82m_onnx",
     )
 

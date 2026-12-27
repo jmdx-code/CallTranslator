@@ -128,10 +128,10 @@ def test_all_required_models_cached_minimal_pair_and_tier_substitutions(
     # Initially missing
     assert all_required_models_cached(local_lang="zh", remote_lang="en", listen_only=False) is False
 
-    # Populate ONLY zh<->en minimal models (qwen3_asr_0_6b_gguf, hy_mt2_1_8b_gguf, piper_en_us_onnx)
+    # Populate ONLY zh<->en minimal models (qwen3_asr_0_6b_gguf, hy_mt3_1_8b_gguf, piper_en_us_onnx)
     models_dir = get_models_dir()
     _create_dummy_model_files(models_dir / "qwen3_asr_0_6b_gguf", "qwen3_asr_0_6b_gguf")
-    _create_dummy_model_files(models_dir / "hy_mt2_1_8b_gguf", "hy_mt2_1_8b_gguf")
+    _create_dummy_model_files(models_dir / "hy_mt3_1_8b_gguf", "hy_mt3_1_8b_gguf")
 
     # listen_only=True for zh->en needs ONLY ASR + MT (no TTS)
     assert all_required_models_cached(local_lang="zh", remote_lang="en", listen_only=True) is True

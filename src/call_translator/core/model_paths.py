@@ -323,14 +323,34 @@ _EXTRA_SPEC_LIST: tuple[ModelSpec, ...] = (
         zh_name="俄语备用发音模型 (MMS-TTS)",
     ),
     ModelSpec(
+        key="hy_mt3_7b_iq3_gguf",
+        repo_id="Xylolabs/Hy-MT3-7B-GGUF",
+        description="Flagship Direct Multilingual Translator (Hy-MT3-7B IQ3_XXS GGUF)",
+        required_files=("Hy-MT3-7B-IQ3_XXS.gguf",),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value),
+        aliases=("hy_mt3_7b", "hy_mt3_7b_iq3", "hymt3_7b"),
+        size_hint_mb=2908,
+        zh_name="旗舰多语种翻译模型 (Hy-MT3 7B IQ3_XXS)",
+    ),
+    ModelSpec(
+        key="hy_mt3_1_8b_gguf",
+        repo_id="tencent/Hy-MT3-1.8B-GGUF",
+        description="Low-VRAM Direct Multilingual Translator (Hy-MT3-1.8B Q8_0 GGUF)",
+        required_files=("Hy-MT3-1.8B-Q8_0.gguf",),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("hy_mt3_1_8b", "hy_mt3_1_8b_q8", "hymt3_1_8b"),
+        size_hint_mb=1820,
+        zh_name="轻量化多语种翻译模型 (Hy-MT3 1.8B Q8_0)",
+    ),
+    ModelSpec(
         key="hy_mt2_7b_iq3_gguf",
         repo_id="unsloth/Hy-MT2-7B-GGUF",
-        description="Flagship Direct Multilingual Translator (Hy-MT2-7B UD-IQ3_XXS GGUF)",
+        description="Legacy Direct Multilingual Translator (Hy-MT2-7B UD-IQ3_XXS GGUF)",
         required_files=("Hy-MT2-7B-UD-IQ3_XXS.gguf",),
         required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value),
         aliases=("hy_mt2_7b", "hy_mt2_7b_iq3", "hymt2_7b"),
         size_hint_mb=2982,
-        zh_name="旗舰多语种翻译模型 (Hy-MT2 7B IQ3_XXS)",
+        zh_name="备用多语种翻译模型 (Hy-MT2 7B IQ3_XXS)",
     ),
     ModelSpec(
         key="crispasr_runtime",
@@ -729,6 +749,10 @@ def _candidate_local_dirs(app_root: Path | None, spec: ModelSpec) -> list[tuple[
                 for piece in env_dev.split(os.pathsep):
                     if piece.strip():
                         dev_roots.append(Path(piece.strip()))
+            lab_models_dir = base_root / "cache" / "v041_lab_models"
+            if lab_models_dir.is_dir():
+                out.append(("dev_local", lab_models_dir))
+                dev_roots.append(lab_models_dir)
             forensics_root = Path(
                 r"C:\Users\jj\.gemini\antigravity\brain\3efdd658-6738-4ba8-bf6e-e137e5d98856\scratch\test3_forensics"
             )

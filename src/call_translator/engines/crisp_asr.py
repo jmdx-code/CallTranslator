@@ -33,6 +33,7 @@ from ..core.config import get_app_root
 from ..core.model_paths import resolve_model_path
 from ..core.portable import get_cache_dir, get_models_dir, is_strict_portable_mode
 from ..text.burmese_numbers import merge_burmese_syllables
+from .llama_runtime import assign_process_to_kill_job
 
 _ACTIVE_CRISP_SERVERS_LOCK = threading.Lock()
 _ACTIVE_CRISP_SERVERS: set["CrispOmniASREngine"] = set()
@@ -598,6 +599,7 @@ class CrispOmniASREngine:
             stderr=subprocess.PIPE,
             creationflags=creationflags,
         )
+        assign_process_to_kill_job(proc)
         if proc.stderr is not None:
             threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True).start()
 
@@ -632,10 +634,10 @@ class CrispOmniASREngine:
                 if proc.poll() is None:
                     proc.terminate()
                     try:
-                        proc.wait(timeout=4.0)
+                        proc.wait(timeout=1.5)
                     except subprocess.TimeoutExpired:
                         proc.kill()
-                        proc.wait(timeout=2.0)
+                        proc.wait(timeout=1.0)
             except Exception:
                 pass
 

@@ -94,9 +94,9 @@ class LanguageMtSpec:
     """MT engine specification inside a scenario tier recipe."""
 
     backend: str = "hy_mt2"
-    model_key: str = "hy_mt2_7b_iq3_gguf"
+    model_key: str = "hy_mt3_7b_iq3_gguf"
     n_gpu_layers: int = 99
-    vram_mib: int = 3144  # 3.07 GiB proven measurement for Hy-MT2-7B-UD-IQ3_XXS ngl=99
+    vram_mib: int = 3062  # 2.99 GiB proven measurement for Hy-MT3-7B-IQ3_XXS ngl=99
     ctx_size: int = 1024
     kv_cache_type: str = "q8_0"
     enable_dual_asr_fusion: bool = False

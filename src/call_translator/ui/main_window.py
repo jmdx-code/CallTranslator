@@ -137,7 +137,7 @@ class SessionSignalBridge(QObject):
     action_finished = Signal(str)
     action_failed = Signal(str, str)
     confirm_failed = Signal(str, str)
-    idle_vram_updated = Signal(int, int, int, object)
+    idle_vram_updated = Signal(int, int, int, object, bool)
     quick_tone_done = Signal(bool, str)
     update_check_done = Signal(bool, object, str)
     update_stage_done = Signal(bool, object, str)
@@ -293,7 +293,7 @@ class MainWindow(QMainWindow):
         if not ico.isNull():
             self.setWindowIcon(ico)
         self.resize(1240, 860)
-        self.setMinimumSize(1000, 720)
+        self.setMinimumSize(960, 680)
 
         if session is not None:
             self._session = session
@@ -314,10 +314,14 @@ class MainWindow(QMainWindow):
         self._wire_session_callbacks()
 
         self._busy_action = False
+        self._is_starting = False
         self._updating_app = False
         self._closing = False
         self._gpu_info: GpuVramInfo | None = None
         self._active_plan: ScenarioExecutionPlan | None = None
+        self._active_run_plan: ScenarioExecutionPlan | None = None
+        self._pre_start_vram_used_mib: int = -1
+        self._pre_start_gpu_info: GpuVramInfo | None = None
         self._pending_cards: dict[str, _PendingConfirmCard] = {}
         self._utterance_card_meta: dict[str, QLabel] = {}
         self._diag_dialog: object | None = None
@@ -444,7 +448,7 @@ class MainWindow(QMainWindow):
         self.combo_tier = QComboBox(header)
         self.combo_tier.setObjectName("combo_tier")
         self.combo_tier.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self.combo_tier.setMinimumWidth(168)
+        self.combo_tier.setMinimumWidth(148)
         self.combo_tier.setToolTip("根据显卡实时可用显存自动匹配最高安全档位，超出安全预算的档位会自动锁定以防爆显存")
         self.combo_tier.addItem("旗舰极准 (检测中...)", QualityTier.ULTRA.value)
         self.combo_tier.addItem("均衡推荐", QualityTier.BALANCED.value)
@@ -457,8 +461,8 @@ class MainWindow(QMainWindow):
         self.bar_vram.setRange(0, 6144)
         self.bar_vram.setValue(0)
         self.bar_vram.setFormat("显存检测中...")
-        self.bar_vram.setMinimumWidth(220)
-        self.bar_vram.setToolTip("GPU 显存实时监控（6G 预算内安全运行）")
+        self.bar_vram.setMinimumWidth(150)
+        self.bar_vram.setToolTip("GPU 显存实时监控（自动区分全机显存与本软件占用）")
         self.bar_vram.setProperty("over_budget", "false")
         hdr_lay.addWidget(self.bar_vram, 1)
 
@@ -573,10 +577,11 @@ class MainWindow(QMainWindow):
         plan_outer.setSpacing(3)
 
         plan_row1 = QHBoxLayout()
-        plan_row1.setSpacing(10)
+        plan_row1.setSpacing(8)
 
         self.lbl_gpu_info = QLabel("🎮 正在检测本机显卡与可用显存...", plan_bar)
         self.lbl_gpu_info.setObjectName("lbl_gpu_info")
+        self.lbl_gpu_info.setWordWrap(True)
         self.lbl_gpu_info.setStyleSheet("color: #93C5FD; font-size: 11px; font-weight: 700;")
         plan_row1.addWidget(self.lbl_gpu_info, 1)
 
@@ -585,9 +590,9 @@ class MainWindow(QMainWindow):
         self.lbl_vram_lock_notice.setVisible(False)
         self.lbl_vram_lock_notice.setStyleSheet(
             "background: #422006; border: 1px solid #F59E0B; border-radius: 6px; "
-            "padding: 2px 8px; color: #FDE68A; font-size: 11px; font-weight: 700;"
+            "padding: 2px 7px; color: #FDE68A; font-size: 11px; font-weight: 700;"
         )
-        plan_row1.addWidget(self.lbl_vram_lock_notice)
+        plan_row1.addWidget(self.lbl_vram_lock_notice, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         plan_outer.addLayout(plan_row1)
 
         self.lbl_plan_recipe = QLabel("⚡ 正在根据当前语种与场景匹配最高安全档位...", plan_bar)
@@ -614,7 +619,8 @@ class MainWindow(QMainWindow):
 
         self.combo_quick_mic = QComboBox(quick_audio)
         self.combo_quick_mic.setObjectName("combo_quick_mic")
-        self.combo_quick_mic.setMinimumWidth(160)
+        self.combo_quick_mic.setMinimumWidth(88)
+        self.combo_quick_mic.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_quick_mic.setToolTip("选择您说话的物理麦克风（耳机麦或电脑麦）")
         self.combo_quick_mic.currentIndexChanged.connect(lambda _i: self._on_quick_audio_changed())
         qa_row.addWidget(self.combo_quick_mic, 1)
@@ -625,7 +631,8 @@ class MainWindow(QMainWindow):
 
         self.combo_quick_loopback = QComboBox(quick_audio)
         self.combo_quick_loopback.setObjectName("combo_quick_loopback")
-        self.combo_quick_loopback.setMinimumWidth(160)
+        self.combo_quick_loopback.setMinimumWidth(88)
+        self.combo_quick_loopback.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_quick_loopback.setToolTip("选择您戴着听对方声音的耳机，软件会自动从这里抓对方语音来翻译")
         self.combo_quick_loopback.currentIndexChanged.connect(lambda _i: self._on_quick_audio_changed())
         qa_row.addWidget(self.combo_quick_loopback, 1)
@@ -636,7 +643,8 @@ class MainWindow(QMainWindow):
 
         self.combo_quick_virtual_cable = QComboBox(quick_audio)
         self.combo_quick_virtual_cable.setObjectName("combo_quick_virtual_cable")
-        self.combo_quick_virtual_cable.setMinimumWidth(170)
+        self.combo_quick_virtual_cable.setMinimumWidth(92)
+        self.combo_quick_virtual_cable.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_quick_virtual_cable.setToolTip("软件会把翻译好的语音播到这里；请在微信/Teams/Zoom里把麦克风选成这个虚拟声卡")
         self.combo_quick_virtual_cable.currentIndexChanged.connect(lambda _i: self._on_quick_audio_changed())
         qa_row.addWidget(self.combo_quick_virtual_cable, 1)
@@ -1120,7 +1128,84 @@ class MainWindow(QMainWindow):
 
     @property
     def active_execution_plan(self) -> ScenarioExecutionPlan | None:
+        if self._is_starting or self._session.is_running:
+            return self._active_run_plan or self._session.execution_plan or self._active_plan
         return self._active_plan
+
+    @property
+    def _is_session_active(self) -> bool:
+        return bool(self._is_starting or self._session.is_running)
+
+    def _estimate_running_app_vram_mib(self, used_mib: int, proc_mib: int) -> int:
+        """Estimate this app's GPU VRAM usage (covering child llama-server & crispasr subprocesses)."""
+        if self._pre_start_vram_used_mib >= 0 and used_mib > self._pre_start_vram_used_mib:
+            delta = used_mib - self._pre_start_vram_used_mib
+            if delta >= 64:
+                return delta
+        plan = self._active_run_plan or self._session.execution_plan or self._active_plan
+        if plan is not None and plan.estimated_vram_mib > 0:
+            return plan.estimated_vram_mib
+        return proc_mib if proc_mib > 0 else 0
+
+    def _render_frozen_running_plan(self) -> None:
+        """Render the frozen active plan while starting/running without re-evaluating post-load free VRAM."""
+        plan = self._active_run_plan or self._session.execution_plan or self._active_plan
+        if plan is None:
+            return
+        tier_zh = next(
+            (ev.tier_name_zh for ev in plan.tiers if ev.tier == plan.selected_tier),
+            plan.selected_tier,
+        )
+        dual_badge = " [双路ASR融合]" if plan.uses_dual_asr else ""
+        status_prefix = "启动中" if self._is_starting else "运行中"
+        self.lbl_plan_recipe.setText(f"⚡ {status_prefix} [{tier_zh}{dual_badge}]：{plan.recipe_display_zh}")
+
+        # NEVER show a false post-load VRAM downgrade banner; only show if already downgraded BEFORE start
+        if plan.was_downgraded:
+            self.lbl_vram_lock_notice.setText("🛡️ 显存受限 · 已自动锁定最高安全档")
+            self.lbl_vram_lock_notice.setToolTip(plan.downgrade_reason or "启动前显存受限，已自动锁定最高安全档位")
+            self.lbl_vram_lock_notice.setVisible(True)
+        else:
+            self.lbl_vram_lock_notice.setVisible(False)
+            self.lbl_vram_lock_notice.setText("")
+
+    def _update_running_gpu_readout(
+        self,
+        *,
+        gpu_name: str,
+        total_mib: int,
+        used_mib: int,
+        free_mib: int,
+        proc_mib: int,
+    ) -> None:
+        """Clearly separate 全机显存总占 vs 本软件占用 during an active translation session."""
+        if total_mib <= 0 or used_mib < 0:
+            return
+        used_gib = used_mib / 1024.0
+        total_gib = total_mib / 1024.0
+        eff_free_mib = free_mib if free_mib >= 0 else max(0, total_mib - used_mib)
+        free_gib = eff_free_mib / 1024.0
+        app_mib = self._estimate_running_app_vram_mib(used_mib, proc_mib)
+        app_gib = app_mib / 1024.0
+        name_prefix = f"{gpu_name} · " if gpu_name else ""
+        if app_mib > 0:
+            self.lbl_gpu_info.setText(
+                f"🎮 {name_prefix}全机显存 {used_gib:.1f} / {total_gib:.1f} GB（本软件约 +{app_gib:.1f} GB · 剩余 {free_gib:.1f} GB）"
+            )
+        else:
+            self.lbl_gpu_info.setText(
+                f"🎮 {name_prefix}全机显存 {used_gib:.1f} / {total_gib:.1f} GB（剩余 {free_gib:.1f} GB）"
+            )
+
+    def _sync_plan_controls_enabled(self) -> None:
+        """Lock scenario/tier/language selectors while busy, starting, or actively running."""
+        locked = self._busy_action or self._is_session_active
+        self.combo_tier.setEnabled(not locked)
+        self.combo_mode.setEnabled(not locked)
+        self.combo_local_lang.setEnabled(not locked)
+        self.combo_remote_lang.setEnabled(not locked)
+        self.btn_swap_langs.setEnabled(not locked)
+        self.combo_vad_preset.setEnabled(not self._busy_action)
 
     def _refresh_execution_plan_ui(
         self,
@@ -1129,6 +1214,11 @@ class MainWindow(QMainWindow):
         available_vram_mib: int | None = None,
     ) -> ScenarioExecutionPlan | None:
         """Re-evaluate plan_scenario(...) for active (Language, Scenario, VRAM) and update combo_tier + locks."""
+        # CRITICAL: Never re-evaluate against post-load free VRAM while starting or running (prevents self-subtraction loop!)
+        if self._is_session_active:
+            self._render_frozen_running_plan()
+            return self._active_run_plan or self._session.execution_plan or self._active_plan
+
         cfg = self._session.config
         scen = self._session.usage_scenario
         rem_lang = self._session.remote_lang
@@ -1138,6 +1228,16 @@ class MainWindow(QMainWindow):
             avail_mib: int | None = available_vram_mib
         elif self._gpu_info is not None:
             avail_mib = self._gpu_info.free_mib
+            # If session models are somehow still warm in VRAM after non-unloading stop, avoid self-subtraction
+            if (
+                self._session.has_loaded_models
+                and self._pre_start_vram_used_mib >= 0
+                and self._gpu_info.used_mib > self._pre_start_vram_used_mib
+            ):
+                avail_mib = min(
+                    self._gpu_info.total_mib,
+                    avail_mib + (self._gpu_info.used_mib - self._pre_start_vram_used_mib),
+                )
         else:
             # Avoid blocking cold GUI startup on synchronous nvidia-smi; async probe fills this in ~60ms
             return self._active_plan
@@ -1176,16 +1276,16 @@ class MainWindow(QMainWindow):
 
         for ev in plan.tiers:
             est_gib = ev.recipe.estimated_vram_gib
-            vram_str = "纯CPU" if est_gib <= 0 else f"约 {est_gib:.1f} GB"
+            vram_str = "纯CPU" if est_gib <= 0 else f"{est_gib:.1f}G"
             if ev.tier == plan.selected_tier:
                 selected_tier_zh = ev.tier_name_zh
                 selected_note = ev.note_zh
             if ev.allowed:
                 label = f"{ev.tier_name_zh} ({vram_str})"
                 if ev.tier == plan.selected_tier and cfg.quality_tier == "auto":
-                    label = f"{label} ★最高安全"
+                    label = f"{label} ★"
             else:
-                label = f"🔒 {ev.tier_name_zh} ({vram_str} · 显存不足)"
+                label = f"🔒 {ev.tier_name_zh} ({vram_str}·显存不足)"
                 locked_reasons.append(f"• {ev.tier_name_zh}：{ev.block_reason}")
             self.combo_tier.addItem(label, ev.tier)
             row_i = self.combo_tier.count() - 1
@@ -1218,15 +1318,15 @@ class MainWindow(QMainWindow):
         self.lbl_plan_recipe.setToolTip(recipe_tip)
 
         if locked_reasons or plan.was_downgraded:
-            self.lbl_vram_lock_notice.setText("🛡️ 当前可用显存不足，已自动锁定最高安全档位以防爆显存")
-            tip_lines = []
+            self.lbl_vram_lock_notice.setText("🛡️ 显存受限 · 已自动锁定最高安全档")
+            tip_lines = ["当前可用显存不足，已自动锁定最高安全档位以防爆显存："]
             if plan.downgrade_reason:
                 tip_lines.append(plan.downgrade_reason)
             tip_lines.extend(locked_reasons)
             self.lbl_vram_lock_notice.setToolTip("\n".join(tip_lines))
             self.lbl_vram_lock_notice.setVisible(True)
         elif selected_note:
-            self.lbl_vram_lock_notice.setText(f"ℹ️ {selected_note}")
+            self.lbl_vram_lock_notice.setText("ℹ️ 已自适应优化显存")
             self.lbl_vram_lock_notice.setToolTip(selected_note)
             self.lbl_vram_lock_notice.setVisible(True)
         else:
@@ -1307,27 +1407,36 @@ class MainWindow(QMainWindow):
         self._overlay.set_scenario(scen)
         self._update_quick_call_hint()
         self._refresh_monitor_conflict_ui()
+        self._sync_plan_controls_enabled()
         self._refresh_execution_plan_ui(auto_select_highest_safe=False)
 
     def _set_busy(self, busy: bool) -> None:
         self._busy_action = busy
         self.btn_start_stop.setEnabled(not busy)
-        self.combo_tier.setEnabled(not busy)
-        self.combo_mode.setEnabled(not busy)
-        self.combo_local_lang.setEnabled(not busy)
-        self.combo_remote_lang.setEnabled(not busy)
-        self.combo_vad_preset.setEnabled(not busy)
-        self.btn_swap_langs.setEnabled(not busy)
+        self._sync_plan_controls_enabled()
         self._overlay.set_running_state(self._session.is_running, busy=busy)
 
     def _toggle_start_stop(self) -> None:
         if self._busy_action:
             return
-        self._set_busy(True)
         if self._session.is_running:
-            self.btn_start_stop.setText("⏳ 正在停止...")
-            self._run_worker("stop", self._session.stop)
+            self._set_busy(True)
+            self.btn_start_stop.setText("⏳ 正在停止并释放显存...")
+            self._run_worker("stop", lambda: self._session.stop(unload_models=True))
         else:
+            # Snapshot pre-load idle VRAM & freeze active plan BEFORE models load
+            if self._active_plan is None and self._gpu_info is not None:
+                self._refresh_execution_plan_ui(auto_select_highest_safe=(self._session.config.quality_tier == "auto"))
+            self._active_run_plan = self._active_plan
+            self._pre_start_gpu_info = self._gpu_info
+            self._pre_start_vram_used_mib = (
+                self._gpu_info.used_mib
+                if (self._gpu_info is not None and self._gpu_info.used_mib >= 0)
+                else -1
+            )
+            self._is_starting = True
+            self._set_busy(True)
+            self._render_frozen_running_plan()
             scen = self._session.usage_scenario
             if scen == UsageScenario.LISTEN_ONLY:
                 self.btn_start_stop.setText("⏳ 按需加载听译模型...")
@@ -1578,21 +1687,51 @@ class MainWindow(QMainWindow):
         threading.Thread(target=_worker, name=f"UIWorker-{label}", daemon=True).start()
 
     def _on_async_action_finished(self, label: str) -> None:
+        if label == "start":
+            self._is_starting = False
+            if self._session.execution_plan is not None:
+                self._active_run_plan = self._session.execution_plan
+                self._active_plan = self._active_run_plan
+            self._set_busy(False)
+            self._apply_session_mode_ui()
+            self._render_frozen_running_plan()
+            return
+        if label == "stop":
+            self._is_starting = False
+            self._active_run_plan = None
+            self._pre_start_vram_used_mib = -1
+            self._pre_start_gpu_info = None
+            self._set_busy(False)
+            self._apply_session_mode_ui()
+            # Re-probe true idle VRAM immediately + 800ms after subprocesses release GPU memory
+            self._poll_idle_vram_async(force_refresh=True, refresh_plan=True)
+            QTimer.singleShot(
+                800,
+                lambda: self._poll_idle_vram_async(force_refresh=True, refresh_plan=True),
+            )
+            return
+
         self._set_busy(False)
         if label.startswith("switch_lang:"):
             self._after_language_pair_switched(auto_select_tier=True)
             loc_short = _lang_short_zh(self._session.local_lang)
             rem_short = _lang_short_zh(self._session.remote_lang)
-            self.lbl_status_msg.setText(f"✅ 已切换语言对为：{loc_short} ↔ {rem_short}")
+            self.lbl_status_msg.setText(f"✅ 已切换语言对：{loc_short} ↔ {rem_short}")
         elif label.startswith("switch_mode:"):
             self._refresh_execution_plan_ui(auto_select_highest_safe=True)
         elif label.startswith("switch_tier:"):
             self._refresh_execution_plan_ui(auto_select_highest_safe=False)
         self._apply_session_mode_ui()
         if label.startswith("switch_tier") or label.startswith("switch_mode") or label.startswith("switch_lang"):
-            self._poll_idle_vram_async()
+            self._poll_idle_vram_async(force_refresh=True, refresh_plan=False)
 
     def _on_async_action_failed(self, label: str, err: str) -> None:
+        if label in ("start", "stop"):
+            self._is_starting = False
+            if not self._session.is_running:
+                self._active_run_plan = None
+                self._pre_start_vram_used_mib = -1
+                self._pre_start_gpu_info = None
         self._set_busy(False)
         if label.startswith("switch_tier:"):
             self._refresh_execution_plan_ui(auto_select_highest_safe=False)
@@ -1606,6 +1745,8 @@ class MainWindow(QMainWindow):
             self._sync_ui_from_config()
             self._sync_language_labels()
         self._apply_session_mode_ui()
+        if label == "start" and not self._session.is_running:
+            self._poll_idle_vram_async(force_refresh=True, refresh_plan=True)
         self.lbl_status_msg.setText(f"操作失败 ({label})：{err}")
         if not self._closing:
             QMessageBox.warning(self, "操作失败", f"执行 {label} 失败：\n{err}")
@@ -1743,6 +1884,9 @@ class MainWindow(QMainWindow):
             self.btn_start_stop.style().unpolish(self.btn_start_stop)
             self.btn_start_stop.style().polish(self.btn_start_stop)
             self._overlay.set_running_state(running, busy=False)
+        self._sync_plan_controls_enabled()
+        if self._is_session_active:
+            self._render_frozen_running_plan()
 
     def _on_subtitle_received(self, rec: SubtitleRecord) -> None:
         self._add_subtitle_card(rec)
@@ -1932,35 +2076,80 @@ class MainWindow(QMainWindow):
         self.lbl_status_msg.setText(f"确认项 {utterance_id}：{res_zh}")
 
     def _on_telemetry_received(self, snap: TelemetrySnapshot) -> None:
-        self._update_vram_bar(snap.gpu_total_mib, snap.gpu_used_mib, snap.gpu_process_mib, snap.gpu_budget_mib)
-        if snap.gpu_name and snap.gpu_total_mib > 0 and snap.gpu_free_mib >= 0:
-            free_gib = snap.gpu_free_mib / 1024.0
-            total_gib = snap.gpu_total_mib / 1024.0
-            budget_gib = max(0, snap.gpu_safe_budget_mib) / 1024.0
-            self.lbl_gpu_info.setText(
-                f"🎮 {snap.gpu_name} · 可用 {free_gib:.1f} / {total_gib:.1f} GB（安全预算 {budget_gib:.1f} GB）"
-            )
+        self._update_vram_bar(
+            snap.gpu_total_mib,
+            snap.gpu_used_mib,
+            snap.gpu_process_mib,
+            snap.gpu_budget_mib,
+            running_context=self._is_session_active,
+        )
+        if snap.gpu_total_mib > 0 and snap.gpu_used_mib >= 0:
+            gpu_name = snap.gpu_name or (self._gpu_info.gpu_name if self._gpu_info is not None else "")
+            if self._is_session_active:
+                self._update_running_gpu_readout(
+                    gpu_name=gpu_name,
+                    total_mib=snap.gpu_total_mib,
+                    used_mib=snap.gpu_used_mib,
+                    free_mib=snap.gpu_free_mib,
+                    proc_mib=snap.gpu_process_mib,
+                )
+            elif snap.gpu_name and snap.gpu_free_mib >= 0:
+                free_gib = snap.gpu_free_mib / 1024.0
+                total_gib = snap.gpu_total_mib / 1024.0
+                budget_gib = max(0, snap.gpu_safe_budget_mib) / 1024.0
+                self.lbl_gpu_info.setText(
+                    f"🎮 {snap.gpu_name} · 可用 {free_gib:.1f} / {total_gib:.1f} GB（安全预算 {budget_gib:.1f} GB）"
+                )
         if snap.dir_a_e2e_ms > 0:
             self.lbl_dir_a_latency.setText(f"我说→对方: {snap.dir_a_e2e_ms:.0f} ms")
         if snap.dir_b_e2e_ms > 0:
             self.lbl_dir_b_latency.setText(f"对方→我看: {snap.dir_b_e2e_ms:.0f} ms")
         self.lbl_echo_status.setText(f"防回声已拦截: {snap.echo_dropped_count} 条")
 
-    def _poll_idle_vram_async(self) -> None:
-        if self._closing or self._session.is_running:
+    def _poll_idle_vram_async(self, *, force_refresh: bool = False, refresh_plan: bool = False) -> None:
+        if self._closing or self._is_session_active:
             return
 
         def _worker() -> None:
-            gpu_info = probe_gpu_vram()
+            gpu_info = probe_gpu_vram(force_refresh=force_refresh)
             total_mib, used_mib, proc_mib = query_gpu_vram_mib()
             if total_mib <= 0 and gpu_info.total_mib > 0:
                 total_mib = gpu_info.total_mib
                 used_mib = gpu_info.used_mib
-            self._bridge.idle_vram_updated.emit(total_mib, used_mib, proc_mib, gpu_info)
+            self._bridge.idle_vram_updated.emit(total_mib, used_mib, proc_mib, gpu_info, bool(refresh_plan))
 
         threading.Thread(target=_worker, name="IdleVramProbe", daemon=True).start()
 
-    def _on_idle_vram_updated(self, total_mib: int, used_mib: int, proc_mib: int, gpu_info: object) -> None:
+    def _on_idle_vram_updated(
+        self,
+        total_mib: int,
+        used_mib: int,
+        proc_mib: int,
+        gpu_info: object,
+        force_refresh_plan: bool = False,
+    ) -> None:
+        # Guard against an in-flight idle probe completing right after user clicked Start!
+        if self._is_session_active:
+            ref_budget = (
+                self._pre_start_gpu_info.safe_budget_mib
+                if (self._pre_start_gpu_info is not None and self._pre_start_gpu_info.safe_budget_mib > 0)
+                else (
+                    self._active_run_plan.safe_budget_mib
+                    if (self._active_run_plan is not None and self._active_run_plan.safe_budget_mib > 0)
+                    else 4915
+                )
+            )
+            self._update_vram_bar(total_mib, used_mib, proc_mib, ref_budget, running_context=True)
+            if isinstance(gpu_info, GpuVramInfo) and gpu_info.total_mib > 0:
+                self._update_running_gpu_readout(
+                    gpu_name=gpu_info.gpu_name,
+                    total_mib=gpu_info.total_mib,
+                    used_mib=gpu_info.used_mib,
+                    free_mib=gpu_info.free_mib,
+                    proc_mib=proc_mib,
+                )
+            return
+
         first_probe = self._gpu_info is None
         if isinstance(gpu_info, GpuVramInfo):
             self._gpu_info = gpu_info
@@ -1975,11 +2164,19 @@ class MainWindow(QMainWindow):
             budget = gpu_info.safe_budget_mib if gpu_info.safe_budget_mib > 0 else 4915
         else:
             budget = 4915
-        self._update_vram_bar(total_mib, used_mib, proc_mib, budget)
-        if first_probe or self._active_plan is None:
+        self._update_vram_bar(total_mib, used_mib, proc_mib, budget, running_context=False)
+        if first_probe or force_refresh_plan or self._active_plan is None:
             self._refresh_execution_plan_ui(auto_select_highest_safe=(self._session.config.quality_tier == "auto"))
 
-    def _update_vram_bar(self, total_mib: int, used_mib: int, proc_mib: int, budget_mib: int) -> None:
+    def _update_vram_bar(
+        self,
+        total_mib: int,
+        used_mib: int,
+        proc_mib: int,
+        budget_mib: int,
+        *,
+        running_context: bool = False,
+    ) -> None:
         if total_mib <= 0 or used_mib < 0:
             self.bar_vram.setRange(0, 100)
             self.bar_vram.setValue(0)
@@ -1988,12 +2185,28 @@ class MainWindow(QMainWindow):
 
         self.bar_vram.setRange(0, max(total_mib, budget_mib))
         self.bar_vram.setValue(min(used_mib, max(total_mib, budget_mib)))
-        proc_str = f" | 本软件 {proc_mib} MiB" if proc_mib >= 0 else ""
-        over = proc_mib > budget_mib if budget_mib > 0 else False
+        if running_context:
+            app_mib = self._estimate_running_app_vram_mib(used_mib, proc_mib)
+            eff_budget = (
+                self._pre_start_gpu_info.safe_budget_mib
+                if (self._pre_start_gpu_info is not None and self._pre_start_gpu_info.safe_budget_mib > 0)
+                else (
+                    self._active_run_plan.safe_budget_mib
+                    if (self._active_run_plan is not None and self._active_run_plan.safe_budget_mib > 0)
+                    else budget_mib
+                )
+            )
+            app_str = f" (+{app_mib / 1024.0:.1f}G)" if app_mib > 0 else ""
+            over = app_mib > eff_budget if (eff_budget > 0 and app_mib > 0) else False
+            fmt = f"全机 {used_mib} / {total_mib} MiB{app_str}"
+        else:
+            proc_str = f" | 本软件 {proc_mib} MiB" if proc_mib > 0 else ""
+            over = proc_mib > budget_mib if budget_mib > 0 else False
+            fmt = f"全机 {used_mib} / {total_mib} MiB{proc_str}"
         self.bar_vram.setProperty("over_budget", "true" if over else "false")
         self.bar_vram.style().unpolish(self.bar_vram)
         self.bar_vram.style().polish(self.bar_vram)
-        self.bar_vram.setFormat(f"显存 {used_mib} / {total_mib} MiB{proc_str}")
+        self.bar_vram.setFormat(fmt)
 
     def _on_diagnostic_received(self, tag: str, message: str) -> None:
         self.lbl_status_msg.setText(f"[{tag}] {message}")

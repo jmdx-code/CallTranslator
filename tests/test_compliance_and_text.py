@@ -401,11 +401,11 @@ def test_isolated_language_registry_and_minimal_model_plan() -> None:
 
     # Minimal model calculation: listen_only never downloads local ASR or TTS
     plan_lo = compute_required_models("zh", "my", listen_only=True)
-    assert plan_lo.required_model_keys == ("myanmar_asr_onnx", "hy_mt2_1_8b_gguf")
+    assert plan_lo.required_model_keys == ("myanmar_asr_onnx", "hy_mt3_1_8b_gguf")
 
     plan_en = compute_required_models("zh", "en", listen_only=False)
     assert "qwen3_asr_0_6b_gguf" in plan_en.required_model_keys
-    assert "hy_mt2_1_8b_gguf" in plan_en.required_model_keys
+    assert "hy_mt3_1_8b_gguf" in plan_en.required_model_keys
     assert "piper_en_us_onnx" in plan_en.required_model_keys
     assert "myanmar_asr_onnx" not in plan_en.required_model_keys
     assert "f5_myanmar_onnx" not in plan_en.required_model_keys

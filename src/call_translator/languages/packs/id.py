@@ -1,7 +1,7 @@
 """Isolated LanguagePack for Indonesian (id).
 
 SEA mid-resource language: ultra tier enables Dual-ASR (Qwen3-ASR + OmniASR-1B) +
-Hy-MT2-7B-IQ3 fusion; balanced uses Qwen3-ASR + 7B; Piper ONNX CPU TTS (0 VRAM).
+Hy-MT3-7B-IQ3 fusion; balanced uses Qwen3-ASR + 7B; Piper ONNX CPU TTS (0 VRAM).
 """
 
 from __future__ import annotations
@@ -69,14 +69,14 @@ LANGUAGE_PACK = LanguagePack(
         mt_backend="hy_mt2",
         tts_backend="piper_onnx",
         asr_model_keys=("qwen3_asr_0_6b_gguf",),
-        mt_model_keys=("hy_mt2_1_8b_gguf",),
+        mt_model_keys=("hy_mt3_1_8b_gguf",),
         tts_model_keys=("piper_id_id_onnx",),
         qwen3_asr_lang="Indonesian",
         word_order="SVO",
         vad_hangover_silence_ms=440,
         vad_max_utterance_ms=7200,
         status="production",
-        notes="东南亚中资源语种：旗舰档双路 ASR 融合 + Hy-MT2-7B，Piper CPU 0显存印尼语发音",
+        notes="东南亚中资源语种：旗舰档双路 ASR 融合 + Hy-MT3-7B，Piper CPU 0显存印尼语发音",
     ),
     vad_profile=LanguageVadProfile(
         base_hangover_ms=440,

@@ -48,7 +48,7 @@ VAD_PRESETS: dict[str, VadPresetConfig] = {
         hangover_scale=0.72,
         min_hangover_ms=280.0,
         max_hangover_ms=360.0,
-        soft_max_ms=4800.0,
+        soft_max_ms=5600.0,
         backtrack_window_ms=2400.0,
         dip_silence_ms=128.0,
         adaptive_rate=True,
@@ -497,7 +497,18 @@ class TwoStageSileroVAD:
             # auto_adaptive: fast continuous speech -> ~288-340ms; slow calls -> ~450-550ms
             hang = slow_h - rate * (slow_h - fast_h)
 
-        # SOV languages (my/ja/ko): small floor guard so clause-final negation/verbs stay attached
+        # SOV languages (my/ja/ko): guard short utterances (<1.4s) against chopping before clause-final verb,
+        # while allowing fast continuous narration (rate >= 0.58) to honor genuine 288ms sentence pauses
+        # instead of gluing two sentences together and slicing mid-word later.
+        if rate >= 0.58:
+            fast_floor = max(256.0, min(self._fast_hangover_ms, 320.0))
+            if self.sov_clause_guard:
+                cur_ms = len(self._speech_frames) * self.FRAME_MS
+                if cur_ms < 1400.0:
+                    return max(fast_floor, 384.0)
+                return max(fast_floor, 288.0)
+            return fast_floor
+
         if self.sov_clause_guard:
             hang = max(hang, min(self.hangover_silence_ms, 352.0))
             if len(self._speech_frames) * self.FRAME_MS < 2400.0:
@@ -515,13 +526,13 @@ class TwoStageSileroVAD:
         if self.preset == "slow_call":
             return min(self.max_utterance_ms * 0.88, max(self.soft_max_utterance_ms, p_cfg.soft_max_ms))
 
-        # auto_adaptive: fast continuous narration pulls soft_max into ~4.8-5.5s for clean valley splitting;
-        # slow conversational turns keep comfortable ~6.5-7.5s.
+        # auto_adaptive: let natural 5.5-6.5s sentences complete before scanning for real Silero dips,
+        # avoiding premature mid-clause cuts while slow calls retain ~6.8-7.5s.
         rate = self._speech_rate_index
-        fast_soft = 4900.0 if not self.sov_clause_guard else 5300.0
-        slow_soft = min(7500.0, self.max_utterance_ms * 0.83)
+        fast_soft = 5800.0 if not self.sov_clause_guard else 6100.0
+        slow_soft = min(7500.0, self.max_utterance_ms * 0.85)
         soft = slow_soft - rate * max(0.0, slow_soft - fast_soft)
-        return max(3800.0, min(self.max_utterance_ms * 0.90, soft))
+        return max(4800.0, min(self.max_utterance_ms * 0.88, soft))
 
     def _effective_backtrack_ms_locked(self) -> float:
         if not self.adaptive:
@@ -557,9 +568,9 @@ class TwoStageSileroVAD:
         rem_rms = self._frame_rms[split_at:] if carry_over else []
         rem_prob = self._frame_prob[split_at:] if carry_over else []
 
-        if trim_hangover and not carry_over and self._trailing_silent_frames > 4:
-            # Retain 4 trailing frames (128 ms) as natural acoustic release tail
-            keep = len(frames) - (self._trailing_silent_frames - 4)
+        if trim_hangover and not carry_over and self._trailing_silent_frames > 5:
+            # Retain 5 trailing frames (160 ms) as natural acoustic release tail
+            keep = len(frames) - (self._trailing_silent_frames - 5)
             if keep > 0:
                 frames = frames[:keep]
 
@@ -582,8 +593,8 @@ class TwoStageSileroVAD:
             self._recent_durations_ms.append(dur_ms)
 
         if carry_over and rem_frames:
-            # Keep 2 frames (64 ms) acoustic onset overlap so no initial consonant is clipped
-            ov = min(2, len(frames))
+            # Keep 3 frames (96 ms) acoustic onset overlap so no initial syllable is clipped on backtrack split
+            ov = min(3, len(frames))
             self._speech_frames = frames[-ov:] + rem_frames
             self._frame_rms = self._frame_rms[split_at - ov : split_at] + rem_rms
             self._frame_prob = self._frame_prob[split_at - ov : split_at] + rem_prob
@@ -603,14 +614,14 @@ class TwoStageSileroVAD:
         return segment
 
     def _find_energy_valley_locked(self, backtrack_ms: float | None = None) -> int:
-        """Backtrack over the trailing window to find the cleanest noise-floor-adjusted breath valley."""
+        """Backtrack over trailing window using multiplicative 5-frame prob*RMS valley scoring."""
         n = len(self._speech_frames)
         bt_ms = self._effective_backtrack_ms_locked() if backtrack_ms is None else float(backtrack_ms)
-        if bt_ms <= 0 or n < 12:
+        if bt_ms <= 0 or n < 16:
             return n
-        back_n = max(4, int(bt_ms / self.FRAME_MS))
-        min_keep = max(int(self.min_speech_ms / self.FRAME_MS) + 2, n - back_n)
-        if min_keep >= n - 1:
+        back_n = max(6, int(bt_ms / self.FRAME_MS))
+        min_keep = max(int(self.min_speech_ms / self.FRAME_MS) + 4, n - back_n)
+        if min_keep >= n - 2:
             return n
 
         # Subtract tracked BGM noise floor so music-floor valleys stand out clearly
@@ -620,13 +631,14 @@ class TwoStageSileroVAD:
         best_idx = n
         best_score = float("inf")
         max_score = 0.0
-        for k in range(min_keep, n - 1):
-            lo = max(0, k - 1)
-            hi = min(n, k + 2)
+        for k in range(min_keep, n - 2):
+            # 5-frame (160ms) centered window favors real breath/clause pauses over brief stop consonants
+            lo = max(0, k - 2)
+            hi = min(n, k + 3)
             w_rms = sum(self._frame_rms[lo:hi]) / float(hi - lo)
             w_prob = sum(self._frame_prob[lo:hi]) / float(hi - lo)
             rel_rms = max(0.0, w_rms - floor_base) / excess_denom
-            score = rel_rms + 0.65 * w_prob
+            score = w_prob * (0.35 + 0.65 * rel_rms) + 0.15 * rel_rms
             if score > max_score:
                 max_score = score
             if score < best_score:
@@ -634,7 +646,7 @@ class TwoStageSileroVAD:
                 best_idx = k + 1
 
         # Only backtrack when a genuine breath/energy valley exists; on flat continuous energy, split at n.
-        if max_score <= 0.0 or best_score >= max_score * 0.85:
+        if max_score <= 0.0 or best_score >= max_score * 0.72:
             return n
         return best_idx
 
@@ -728,18 +740,9 @@ class TwoStageSileroVAD:
         eff_dip_ms = self._effective_dip_ms_locked()
 
         if 0 < eff_soft_max_ms <= total_ms < self.max_utterance_ms:
-            if self._silence_ms >= eff_dip_ms or self._low_rms_streak >= 3:
+            # Require genuine Silero non-speech dip (never cut mid-word on RMS-only consonant dip while voiced!)
+            if self._silence_ms >= eff_dip_ms or (self._silence_ms >= 96.0 and self._low_rms_streak >= 3):
                 return self._finalize_segment_locked(trim_hangover=False)
-            # In fast continuous narration, if utterance runs well past soft_max with no trailing dip,
-            # backtrack to the best recent breath/energy valley (never cuts on flat synthetic energy).
-            if self.adaptive and not self._explicit_soft_max and total_ms >= eff_soft_max_ms + 1100.0:
-                cut_idx = self._find_energy_valley_locked()
-                if cut_idx < len(self._speech_frames):
-                    return self._finalize_segment_locked(
-                        trim_hangover=False,
-                        cut_idx=cut_idx,
-                        carry_over=True,
-                    )
 
         if total_ms >= self.max_utterance_ms:
             cut_idx = self._find_energy_valley_locked()

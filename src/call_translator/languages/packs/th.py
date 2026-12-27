@@ -1,7 +1,7 @@
 """Isolated LanguagePack for Thai (th).
 
 SEA mid-resource language: ultra tier enables Dual-ASR (Qwen3-ASR + OmniASR-1B) +
-Hy-MT2-7B-IQ3 fusion for noisy/fast Thai speech; balanced uses single Qwen3-ASR + 7B;
+Hy-MT3-7B-IQ3 fusion for noisy/fast Thai speech; balanced uses single Qwen3-ASR + 7B;
 TTS uses MMS-ONNX CPU (0 VRAM).
 """
 
@@ -78,7 +78,7 @@ LANGUAGE_PACK = LanguagePack(
         mt_backend="hy_mt2",
         tts_backend="mms_tts",
         asr_model_keys=("qwen3_asr_0_6b_gguf",),
-        mt_model_keys=("hy_mt2_1_8b_gguf",),
+        mt_model_keys=("hy_mt3_1_8b_gguf",),
         tts_model_keys=("mms_tts_tha_onnx",),
         qwen3_asr_lang="Thai",
         word_order="SVO",

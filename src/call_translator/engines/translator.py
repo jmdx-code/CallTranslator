@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..audio.devices import clear_torch_cache_if_loaded, has_gpu_accelerator
+from ..core.config import get_app_root
 from ..core.model_paths import resolve_model_path
 from ..core.portable import get_models_dir, is_strict_portable_mode
 from ..core.types import GlossaryDirection, make_glossary_direction
@@ -130,6 +131,8 @@ _NLLB_LANG_CODES: dict[str, str] = {
 }
 
 _HY_MT2_MODEL_FILENAMES: dict[str, str] = {
+    "hy_mt3_7b_iq3_gguf": "Hy-MT3-7B-IQ3_XXS.gguf",
+    "hy_mt3_1_8b_gguf": "Hy-MT3-1.8B-Q8_0.gguf",
     "hy_mt2_7b_iq3_gguf": "Hy-MT2-7B-UD-IQ3_XXS.gguf",
     "hy_mt2_1_8b_gguf": "Hy-MT2-1.8B-Q4_K_M.gguf",
 }
@@ -165,7 +168,7 @@ def _resolve_hymt2_gguf_path(
     model_dir: Path | str | None = None,
     model_key: str | None = None,
 ) -> tuple[Path, Path]:
-    """Resolve (model_dir, gguf_file) for Hy-MT2-7B-UD-IQ3_XXS or Hy-MT2-1.8B-Q4_K_M."""
+    """Resolve (model_dir, gguf_file) for Hy-MT3 (7B-IQ3_XXS / 1.8B-Q8_0) or legacy Hy-MT2 GGUF."""
     if model_path is not None:
         p = Path(model_path)
         if p.is_file():
@@ -173,11 +176,17 @@ def _resolve_hymt2_gguf_path(
         if p.is_dir():
             model_dir = p
         else:
-            raise FileNotFoundError(f"Hy-MT2 GGUF model file not found: {p}")
+            raise FileNotFoundError(f"Hy-MT GGUF model file not found: {p}")
 
-    preferred_names = ("Hy-MT2-7B-UD-IQ3_XXS.gguf", "Hy-MT2-1.8B-Q4_K_M.gguf")
+    default_order = (
+        "Hy-MT3-7B-IQ3_XXS.gguf",
+        "Hy-MT3-1.8B-Q8_0.gguf",
+        "Hy-MT2-7B-UD-IQ3_XXS.gguf",
+        "Hy-MT2-1.8B-Q4_K_M.gguf",
+    )
+    preferred_names = default_order
     if model_key and model_key in _HY_MT2_MODEL_FILENAMES:
-        preferred_names = (_HY_MT2_MODEL_FILENAMES[model_key], *preferred_names)
+        preferred_names = (_HY_MT2_MODEL_FILENAMES[model_key], *default_order)
 
     if model_dir is not None:
         d = Path(model_dir)
@@ -192,9 +201,11 @@ def _resolve_hymt2_gguf_path(
             return d, ggufs[0]
         return d, d / preferred_names[0]
 
-    key = (model_key or "hy_mt2_1_8b_gguf").strip()
+    key = (model_key or "hy_mt3_7b_iq3_gguf").strip()
     try:
         resolved_dir = resolve_model_path(key)
+        if resolved_dir.is_file():
+            return resolved_dir.parent, resolved_dir
         for fname in preferred_names:
             cand = resolved_dir / fname
             if cand.is_file():
@@ -204,15 +215,49 @@ def _resolve_hymt2_gguf_path(
             return resolved_dir, ggufs[0]
         return resolved_dir, resolved_dir / preferred_names[0]
     except Exception:
-        if key == "hy_mt2_7b_iq3_gguf":
-            port_cand = get_models_dir() / "hy_mt2_7b_iq3_gguf" / "Hy-MT2-7B-UD-IQ3_XXS.gguf"
+        expected_fname = _HY_MT2_MODEL_FILENAMES.get(key)
+        if expected_fname:
+            port_cand = get_models_dir() / key / expected_fname
             if port_cand.is_file():
                 return port_cand.parent, port_cand
-            if not is_strict_portable_mode() and _DEV_HYMT7B_PATH.is_file():
-                return _DEV_HYMT7B_PATH.parent, _DEV_HYMT7B_PATH
+            if not is_strict_portable_mode():
+                dev_candidates: list[Path] = [
+                    get_app_root() / "cache" / "v041_lab_models" / expected_fname,
+                ]
+                if key == "hy_mt3_7b_iq3_gguf":
+                    dev_candidates.append(get_models_dir() / "hy_mt3_7b" / expected_fname)
+                elif key == "hy_mt3_1_8b_gguf":
+                    dev_candidates.append(get_models_dir() / "hy_mt3_1_8b" / expected_fname)
+                elif key == "hy_mt2_7b_iq3_gguf":
+                    dev_candidates.append(_DEV_HYMT7B_PATH)
+                for cand in dev_candidates:
+                    if cand.is_file():
+                        return cand.parent, cand
         raise
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_PREAMBLE_THEN_LABEL_RE = re.compile(
+    r"^[^\n]{0,120}(?:综合两个候选|纠正语音识别错误|翻译成简体中文|翻译为简体中文)[^\n]*\r?\n\s*",
+    re.IGNORECASE,
+)
+_LABEL_LEAK_RE = re.compile(
+    r"^(?:"
+    r"(?:综合两个候选[^：\n]{0,40})?"
+    r"(?:(?:最终|正确|准确|自然|准确[、,，]?自然|原话准确[、,，]?自然|参考|翻译后)(?:的)?)?"
+    r"(?:简体中文|繁体中文|中文|缅甸语|缅语|英语|英文)?"
+    r"(?:译文|翻译结果|翻译)(?:为|如下)?"
+    r"|识别\s*[AB12]"
+    r"|候选\s*[AB12]"
+    r"|语境识别|声学识别"
+    r"|(?:Final|Corrected|Accurate|Natural)?\s*(?:Simplified\s+Chinese\s+)?Translation"
+    r"|Transcript\s*[AB12]"
+    r")\s*[：:]\s*",
+    re.IGNORECASE,
+)
+_SECOND_CANDIDATE_LINE_RE = re.compile(
+    r"\r?\n\s*(?:识别\s*[AB12]|候选\s*[AB12]|语境识别|声学识别|Transcript\s*[AB12])\s*[：:].*$",
+    re.DOTALL | re.IGNORECASE,
+)
 
 _MUTATED_ANCHOR_RE = re.compile(r"\s*XTER[\s_-]*M[\s_-]*\d*X?\s*", re.IGNORECASE)
 _ZH_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])")
@@ -754,8 +799,15 @@ class AsymmetricTranslator:
 
 
 def _clean_hymt_general(text: str, tgt_lang: str) -> str:
-    """Clean thinking tags, wrapping quotes, and script-specific artifacts from Hy-MT2 output."""
+    """Clean thinking tags, label/preamble leaks, wrapping quotes, and script-specific artifacts from Hy-MT output."""
     s = _THINK_TAG_RE.sub("", text or "").strip()
+    s = _SECOND_CANDIDATE_LINE_RE.sub("", s).strip()
+    s = _PREAMBLE_THEN_LABEL_RE.sub("", s).strip()
+    for _ in range(2):
+        stripped = _LABEL_LEAK_RE.sub("", s).strip()
+        if stripped == s:
+            break
+        s = stripped
     if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "“" and s[-1] == "”")):
         s = s[1:-1].strip()
     if tgt_lang == "my":
@@ -806,11 +858,11 @@ def _repair_near_miss_glossary_term(output: str, target_term: str) -> str:
 
 
 class HyMT2Translator:
-    """Direct bidirectional multilingual translator backed by Hy-MT2-7B-UD-IQ3_XXS or Hy-MT2-1.8B GGUF.
+    """Direct bidirectional multilingual translator backed by Hy-MT3 (7B-IQ3_XXS / 1.8B-Q8_0) or legacy Hy-MT2 GGUF.
 
     Supports dynamic `-ngl` layer offloading, KV Q8_0 cache compression (`-np 1 -c 1024 -ctk q8_0 -ctv q8_0`),
-    Flash Attention, disabled thinking/reasoning budget, single-turn Dual-ASR complementary fusion,
-    and per-language prompt/post-processing rules injected from LanguagePack.
+    Flash Attention, disabled thinking/reasoning budget, single-turn Dual-ASR complementary fusion using the
+    official Hy-MT3 Personalization template (`【待翻译文本】` + `【翻译任务】`), and per-language prompt/post-rules.
     """
 
     def __init__(
@@ -830,11 +882,11 @@ class HyMT2Translator:
     ):
         requested_device = str(device).lower()
         self.device = "cuda" if (requested_device == "cuda" and has_gpu_accelerator()) else "cpu"
-        self.model_key = (model_key or "hy_mt2_1_8b_gguf").strip()
+        self.model_key = (model_key or "hy_mt3_7b_iq3_gguf").strip()
         self.model_dir, self.model_path = _resolve_hymt2_gguf_path(
             model_path=model_path,
             model_dir=model_dir,
-            model_key=model_key,
+            model_key=self.model_key,
         )
         self._disable_thinking = bool(disable_thinking)
         self._lock = threading.Lock()
@@ -889,7 +941,14 @@ class HyMT2Translator:
             return max(96, min(320, int(n * 4.0) + 64))
         return max(64, min(320, int(n * 2.8) + 64))
 
-    def _call(self, prompt: str, max_tokens: int = 256, *, system_prompt: str | None = None) -> str:
+    def _call(
+        self,
+        prompt: str,
+        max_tokens: int = 256,
+        *,
+        system_prompt: str | None = None,
+        repeat_penalty: float = 1.05,
+    ) -> str:
         messages: list[dict[str, Any]] = []
         if system_prompt and system_prompt.strip():
             messages.append({"role": "system", "content": system_prompt.strip()})
@@ -903,7 +962,7 @@ class HyMT2Translator:
                 max_tokens=max_tokens,
                 temperature=0.0,
                 top_p=0.6,
-                repeat_penalty=1.08,
+                repeat_penalty=repeat_penalty,
                 timeout_s=30.0,
                 enable_thinking=False if disable_think else None,
             )
@@ -991,7 +1050,7 @@ class HyMT2Translator:
             prompt = f"将以下文本翻译为缅甸语，注意只需要输出翻译后的结果，不要额外解释：\n\n{zh_in}"
 
         raw_my = self._call(prompt, max_tokens=self._estimate_max_tokens(zh_in, "my", "zh"))
-        my_out = _clean_hymt_burmese(raw_my)
+        my_out = _clean_hymt_general(raw_my, tgt_lang="my")
 
         hits: list[str] = []
         for entry in matched_rules:
@@ -1055,7 +1114,8 @@ class HyMT2Translator:
         else:
             prompt = f"将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n{merged}"
 
-        zh_out = self._call(prompt, max_tokens=self._estimate_max_tokens(merged, "zh", "my")).strip()
+        raw_zh = self._call(prompt, max_tokens=self._estimate_max_tokens(merged, "zh", "my"))
+        zh_out = _clean_hymt_general(raw_zh, tgt_lang="zh")
         my_zh_hits: list[str] = []
         if glossary is not None:
             zh_out, my_zh_hits = glossary.apply_boundary_replacements(zh_out, GlossaryDirection.MY_TO_ZH)
@@ -1286,31 +1346,55 @@ class HyMT2Translator:
                         hint_pairs.append((entry.tgt_term, entry.src_term))
                         seen_src_terms.add(entry.tgt_term)
 
-        hint_line = f"{user_hint}\n" if user_hint else ""
         if tgt == "zh":
-            term_block = ""
+            task_lines: list[str] = [
+                f"1、以上为同一句{src_zh_name}口语的两份自动语音识别候选，可能存在同音错字、漏字或误听。",
+                "2、请互相校对两份候选，根据整句语义和口语逻辑隐式纠正语音识别错误，避免对明显错词生硬直译。",
+                "3、译文须自然流畅、忠实说话人本意，不要遗漏或无故反转肯定/否定语义。",
+            ]
+            next_idx = 4
+            if user_hint:
+                task_lines.append(f"{next_idx}、{user_hint}")
+                next_idx += 1
             if hint_pairs:
-                term_lines = "\n".join(f"{s} 翻译成 {t}" for s, t in hint_pairs[:12])
-                term_block = f"参考下面的术语翻译：\n{term_lines}\n"
+                term_str = "；".join(f"{s} 翻译成 {t}" for s, t in hint_pairs[:12])
+                task_lines.append(f"{next_idx}、参考术语对照：{term_str}。")
+                next_idx += 1
+            task_lines.append(
+                f"{next_idx}、将【待翻译文本】合并翻译为简体中文，只需要输出最终翻译后的结果，不要输出识别A、识别B或任何额外解释。"
+            )
+            tasks_block = "\n".join(task_lines)
             prompt = (
-                f"下面是两个语音识别引擎对同一句{src_zh_name}的识别结果，各自可能有少量同音错字。\n"
-                f"请综合两份识别中更准确的词句，直接翻译为自然通顺的简体中文。只输出中文译文，不要解释：\n"
-                f"{hint_line}{term_block}"
+                "【待翻译文本】\n"
                 f"识别A：{cand_a}\n"
-                f"识别B：{cand_b}"
+                f"识别B：{cand_b}\n\n"
+                "【翻译任务】\n"
+                f"{tasks_block}"
             )
         else:
-            term_block = ""
+            task_lines = [
+                f"1. The above are two ASR transcripts of the same spoken {src_en_name} utterance, which may contain homophone errors, omissions, or misheard words.",
+                "2. Cross-check both transcripts and implicitly repair ASR errors using sentence context and spoken logic; avoid translating corrupted words literally.",
+                f"3. Produce a natural, fluent {tgt_en_name} translation faithful to the speaker's intent without dropping or flipping negation.",
+            ]
+            next_idx = 4
+            if user_hint:
+                task_lines.append(f"{next_idx}. {user_hint}")
+                next_idx += 1
             if hint_pairs:
-                term_lines = "\n".join(f"{s} -> {t}" for s, t in hint_pairs[:12])
-                term_block = f"Refer to the following terminology:\n{term_lines}\n"
+                term_str = "; ".join(f"{s} -> {t}" for s, t in hint_pairs[:12])
+                task_lines.append(f"{next_idx}. Reference terminology: {term_str}.")
+                next_idx += 1
+            task_lines.append(
+                f"{next_idx}. Merge and translate the [Source Text] into {tgt_en_name}. Output ONLY the final translation without Transcript A/B labels or extra explanation."
+            )
+            tasks_block = "\n".join(task_lines)
             prompt = (
-                f"Below are two ASR transcripts of the same {src_en_name} utterance; each may contain minor homophone errors.\n"
-                f"Combine the more accurate words from both transcripts and translate directly into natural {tgt_en_name}. "
-                f"Output only the translation without explanation:\n"
-                f"{hint_line}{term_block}"
+                "[Source Text]\n"
                 f"Transcript A: {cand_a}\n"
-                f"Transcript B: {cand_b}"
+                f"Transcript B: {cand_b}\n\n"
+                "[Translation Tasks]\n"
+                f"{tasks_block}"
             )
 
         ref_src = cand_a if len(cand_a) >= len(cand_b) else cand_b
@@ -1380,8 +1464,8 @@ class HyMT2Translator:
         self.close()
 
 
-def can_use_hy_mt2(model_key: str = "hy_mt2_1_8b_gguf") -> bool:
-    """Return True when both llama-server.exe and the requested Hy-MT2 GGUF are locally ready."""
+def can_use_hy_mt2(model_key: str = "hy_mt3_7b_iq3_gguf") -> bool:
+    """Return True when both llama-server.exe and the requested Hy-MT3/Hy-MT2 GGUF are locally ready."""
     try:
         if resolve_llama_server_path() is None:
             return False

@@ -168,6 +168,9 @@ class TranslationSession:
         self._vad_b = vad_b
         self._injected_vad_a = vad_a is not None
         self._injected_vad_b = vad_b is not None
+        self._has_injected_engines = any(
+            eng is not None for eng in (chinese_asr, myanmar_asr, peer_asr_secondary, translator, tts)
+        )
         self._chinese_asr = chinese_asr
         self._myanmar_asr = myanmar_asr
         self._peer_asr_secondary = peer_asr_secondary
@@ -240,6 +243,10 @@ class TranslationSession:
     @property
     def execution_plan(self) -> ScenarioExecutionPlan | None:
         return self._execution_plan
+
+    @property
+    def has_loaded_models(self) -> bool:
+        return self._loaded_scenario is not None or self._loaded_mode is not None
 
     @property
     def state(self) -> PipelineState:
@@ -673,18 +680,18 @@ class TranslationSession:
                     hotwords=self.config.chinese_asr_hotwords,
                 )
 
-        # 3. Translator (Hy-MT2-7B-IQ3 or Hy-MT2-1.8B with exact planner -ngl & KV Q8_0)
+        # 3. Translator (Hy-MT3-7B-IQ3 or Hy-MT3-1.8B with exact planner -ngl & KV Q8_0)
         if self._translator is None:
             mt_spec = recipe.mt
             desired_mt_key = mt_spec.model_key
             chosen_mt_key: str | None = None
             if can_use_hy_mt2(model_key=desired_mt_key):
                 chosen_mt_key = desired_mt_key
-            elif desired_mt_key != "hy_mt2_1_8b_gguf" and can_use_hy_mt2(model_key="hy_mt2_1_8b_gguf"):
-                chosen_mt_key = "hy_mt2_1_8b_gguf"
+            elif desired_mt_key != "hy_mt3_1_8b_gguf" and can_use_hy_mt2(model_key="hy_mt3_1_8b_gguf"):
+                chosen_mt_key = "hy_mt3_1_8b_gguf"
                 self._emit_diagnostic(
                     "warning",
-                    f"Planned MT '{desired_mt_key}' not cached yet; falling back to 'hy_mt2_1_8b_gguf'.",
+                    f"Planned MT '{desired_mt_key}' not cached yet; falling back to 'hy_mt3_1_8b_gguf'.",
                 )
 
             if chosen_mt_key is not None:
@@ -1213,12 +1220,14 @@ class TranslationSession:
 
         self._set_state(PipelineState.RUNNING, f"Running ({self.config.model_tier.value})")
 
-    def stop(self) -> None:
-        """Stop capture/playback streams and pipeline workers cleanly (keeps models warm)."""
+    def stop(self, *, unload_models: bool = False) -> None:
+        """Stop capture/playback streams and pipeline workers cleanly (optionally releasing GPU VRAM)."""
         self.barge_in()
         with self._lock:
             self._run_seq += 1
             if not self._running and not self._workers:
+                if unload_models and not self._has_injected_engines:
+                    self.unload_models()
                 self._set_state(PipelineState.IDLE, "Idle")
                 return
             self._running = False
@@ -1260,6 +1269,8 @@ class TranslationSession:
             self._vad_b.reset()
         self._mic_rms = 0.0
         self._loopback_rms = 0.0
+        if unload_models and not self._has_injected_engines:
+            self.unload_models()
         self._set_state(PipelineState.IDLE, "Stopped")
 
     def close(self) -> None:

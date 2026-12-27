@@ -3,10 +3,10 @@
 Strict ngl policy:
 - ``ngl=18`` is eliminated completely.
 - ``ngl=24`` is STRICTLY allowed ONLY in ``UsageScenario.LISTEN_ONLY`` (short peer->zh output).
-- In ``UsageScenario.BIDIRECTIONAL`` and ``UsageScenario.SPEAK_ONLY``, ``Hy-MT2-7B-IQ3``
+- In ``UsageScenario.BIDIRECTIONAL`` and ``UsageScenario.SPEAK_ONLY``, ``Hy-MT3-7B-IQ3``
   ALWAYS runs at full GPU ``ngl=99``; if safe VRAM cannot fit ``7B (ngl=99)``, that tier
-  is locked (``allowed=False``) so the planner selects fast full-GPU ``Hy-MT2-1.8B (ngl=99)``
-  (or zero-VRAM CPU fallback if ``< 1.5 GiB``).
+  is locked (``allowed=False``) so the planner selects fast full-GPU ``Hy-MT3-1.8B (ngl=99)``
+  (or zero-VRAM CPU fallback if ``< 1.85 GiB``).
 """
 
 from __future__ import annotations
@@ -25,9 +25,16 @@ from .base import (
 from .packs._common import (
     VRAM_HY_MT2_7B_IQ3_NGL24_MIB,
     VRAM_HY_MT2_7B_IQ3_NGL99_MIB,
+    VRAM_HY_MT3_7B_IQ3_NGL24_MIB,
+    VRAM_HY_MT3_7B_IQ3_NGL99_MIB,
     collect_recipe_model_keys,
     estimate_recipe_vram_mib,
 )
+
+_MT_7B_VRAM_BY_KEY: dict[str, tuple[int, int]] = {
+    "hy_mt3_7b_iq3_gguf": (VRAM_HY_MT3_7B_IQ3_NGL99_MIB, VRAM_HY_MT3_7B_IQ3_NGL24_MIB),
+    "hy_mt2_7b_iq3_gguf": (VRAM_HY_MT2_7B_IQ3_NGL99_MIB, VRAM_HY_MT2_7B_IQ3_NGL24_MIB),
+}
 from .registry import get_language_pack
 
 
@@ -127,21 +134,22 @@ def _evaluate_recipe_for_budget(
         thresh_gib = working.low_vram_tts_threshold_mib / 1024.0
         note_zh = f"可用显存低于 {thresh_gib:.1f} GB，已自动切换 MMS-CPU 0显存发音以保住全 GPU 翻译速度"
 
-    # 2. Opportunistic ngl boost (24 -> 99) for listen_only Hy-MT2-7B-IQ3 recipes when VRAM headroom allows
+    # 2. Opportunistic ngl boost (24 -> 99) for listen_only Hy-MT3-7B-IQ3 recipes when VRAM headroom allows
     if (
-        working.mt.model_key == "hy_mt2_7b_iq3_gguf"
+        working.mt.model_key in _MT_7B_VRAM_BY_KEY
         and working.mt.n_gpu_layers == 24
     ):
-        delta_99 = VRAM_HY_MT2_7B_IQ3_NGL99_MIB - working.mt.vram_mib
+        vram_99, _vram_24 = _MT_7B_VRAM_BY_KEY[working.mt.model_key]
+        delta_99 = vram_99 - working.mt.vram_mib
         if working.estimated_vram_mib + delta_99 <= safe_budget_mib:
-            mt_99 = replace(working.mt, n_gpu_layers=99, vram_mib=VRAM_HY_MT2_7B_IQ3_NGL99_MIB)
+            mt_99 = replace(working.mt, n_gpu_layers=99, vram_mib=vram_99)
             working = _recompute_recipe(
                 working,
                 mt=mt_99,
                 summary_formula=working.summary_formula.replace("ngl=24", "ngl=99"),
             )
             adjusted_ngl = 99
-            boost_note = "显存充裕，已自动将 Hy-MT2-7B 提升至全 GPU (ngl=99) 以获得最低延迟"
+            boost_note = "显存充裕，已自动将 Hy-MT3-7B 提升至全 GPU (ngl=99) 以获得最低延迟"
             note_zh = f"{note_zh}；{boost_note}" if note_zh else boost_note
 
     # 3. Direct fit check
@@ -160,10 +168,11 @@ def _evaluate_recipe_for_budget(
     if (
         working.scenario == UsageScenario.LISTEN_ONLY
         and working.tier == QualityTier.BALANCED.value
-        and working.mt.model_key == "hy_mt2_7b_iq3_gguf"
+        and working.mt.model_key in _MT_7B_VRAM_BY_KEY
         and working.mt.n_gpu_layers > 24
     ):
-        mt_24 = replace(working.mt, n_gpu_layers=24, vram_mib=VRAM_HY_MT2_7B_IQ3_NGL24_MIB)
+        _vram_99, vram_24 = _MT_7B_VRAM_BY_KEY[working.mt.model_key]
+        mt_24 = replace(working.mt, n_gpu_layers=24, vram_mib=vram_24)
         cand_24 = _recompute_recipe(
             working,
             mt=mt_24,
@@ -179,7 +188,7 @@ def _evaluate_recipe_for_budget(
                 allowed=True,
                 block_reason="",
                 adjusted_ngl=24,
-                note_zh="仅译对方短输出模式：已自动将 Hy-MT2-7B 微调至 ngl=24 以适配当前显存",
+                note_zh="仅译对方短输出模式：已自动将 Hy-MT3-7B 微调至 ngl=24 以适配当前显存",
             )
 
     # 5. Lite tier always has a zero-VRAM CPU fallback so no machine is ever left stranded

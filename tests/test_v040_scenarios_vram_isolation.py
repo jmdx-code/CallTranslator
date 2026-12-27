@@ -109,7 +109,7 @@ def test_vram_planner_never_exceeds_safe_budget(
     # Strict ngl policy:
     # - NEVER ngl=18 anywhere
     # - bidirectional & speak_only NEVER use partial offload (0 < ngl < 99); must be 99 or 0
-    # - listen_only allows ngl=24 ONLY for Hy-MT2-7B-IQ3
+    # - listen_only allows ngl=24 ONLY for Hy-MT3-7B-IQ3
     assert plan.llama_n_gpu_layers != 18, f"Forbidden ngl=18 on {lang_code}/{scenario.value}"
     if scenario in (UsageScenario.BIDIRECTIONAL, UsageScenario.SPEAK_ONLY):
         assert plan.llama_n_gpu_layers in (0, 99), (
@@ -124,7 +124,7 @@ def test_vram_planner_never_exceeds_safe_budget(
     else:
         if plan.llama_n_gpu_layers not in (0, 99):
             assert plan.llama_n_gpu_layers == 24
-            assert plan.mt_model_key == "hy_mt2_7b_iq3_gguf"
+            assert plan.mt_model_key == "hy_mt3_7b_iq3_gguf"
 
     # CPU-only fallback guarantees 0 VRAM & ngl=0
     if free_vram_mib == 0:
@@ -183,24 +183,26 @@ def test_requesting_unsafe_tier_auto_downgrades() -> None:
     assert plan.downgrade_reason
 
     # With Qwen3-ASR on pure CPU (0 MiB) & 384 MiB default headroom:
-    # 6 GB GPU with free=5000 MiB -> safe=4616 MiB unlocks my/bidirectional/ultra (4564 MiB)!
+    # 6 GB GPU with free=5000 MiB -> safe=4616 MiB unlocks my/bidirectional/ultra (4482 MiB, Hy-MT3-7B-IQ3)!
     p_my_bi_6g = plan_scenario("my", UsageScenario.BIDIRECTIONAL, available_vram_mib=5000)
     assert p_my_bi_6g.safe_budget_mib == 4616
     assert p_my_bi_6g.selected_tier == "ultra"
+    assert p_my_bi_6g.mt_model_key == "hy_mt3_7b_iq3_gguf"
     assert p_my_bi_6g.uses_dual_asr is True
     assert p_my_bi_6g.llama_n_gpu_layers == 99
-    assert p_my_bi_6g.estimated_vram_mib == 4564 <= 4616
+    assert p_my_bi_6g.estimated_vram_mib == 4482 <= 4616
 
     p_th_5g = plan_scenario("th", UsageScenario.LISTEN_ONLY, available_vram_mib=5000)
     assert p_th_5g.selected_tier == "ultra"
+    assert p_th_5g.mt_model_key == "hy_mt3_7b_iq3_gguf"
     assert p_th_5g.estimated_vram_mib <= 4616
     assert p_th_5g.llama_n_gpu_layers == 99
 
-    # When VRAM cannot fit 7B (ngl=99 = 3144 MiB) in bidirectional/speak_only, MUST downgrade to fast 1.8B ngl=99 (1536 MiB), NOT 7B ngl=24!
+    # When VRAM cannot fit 7B (ngl=99 = 3062 MiB) in bidirectional/speak_only, MUST downgrade to fast Hy-MT3-1.8B ngl=99 (1898 MiB), NOT 7B ngl=24!
     p_en_tight = plan_scenario("en", UsageScenario.BIDIRECTIONAL, available_vram_mib=3000)
     assert p_en_tight.safe_budget_mib == 2616
     assert p_en_tight.selected_tier == "lite"
-    assert p_en_tight.mt_model_key == "hy_mt2_1_8b_gguf"
+    assert p_en_tight.mt_model_key == "hy_mt3_1_8b_gguf"
     assert p_en_tight.llama_n_gpu_layers == 99
     assert p_en_tight.estimated_vram_mib <= 2616
     assert any(t.tier == "ultra" and not t.allowed for t in p_en_tight.tiers)
@@ -209,6 +211,7 @@ def test_requesting_unsafe_tier_auto_downgrades() -> None:
     p_my_lo_tight = plan_scenario("my", UsageScenario.LISTEN_ONLY, available_vram_mib=4200)
     assert p_my_lo_tight.safe_budget_mib == 3816
     assert p_my_lo_tight.selected_tier == "balanced"
+    assert p_my_lo_tight.mt_model_key == "hy_mt3_7b_iq3_gguf"
     assert p_my_lo_tight.llama_n_gpu_layers == 24
     assert p_my_lo_tight.estimated_vram_mib <= 3816
 

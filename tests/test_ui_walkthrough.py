@@ -938,7 +938,7 @@ def test_dynamic_language_switching_overlay_glossary_model_manager_and_updater(
         assert len(opened_mm) == 1
         assert "qwen3_asr_0_6b_gguf" in opened_mm[0]
         assert "piper_en_us_onnx" in opened_mm[0]
-        assert any(k in opened_mm[0] for k in ("hy_mt2_7b_iq3_gguf", "hy_mt2_1_8b_gguf"))
+        assert any(k in opened_mm[0] for k in ("hy_mt3_7b_iq3_gguf", "hy_mt3_1_8b_gguf"))
         monkeypatch.setattr(ModelManagerDialog, "exec", orig_mm_exec)
 
         # 5. btn_check_update -> local HTTP manifest -> confirm -> download -> SHA-256 -> stage
@@ -1035,3 +1035,129 @@ def test_cli_verify_startup_and_isolated_check(tmp_path: Path) -> None:
     assert vs_json["pending_status"] == "confirmed"
     reloaded = load_pending_update_state(portable_root=portable_root)
     assert reloaded is not None and reloaded.status == "confirmed"
+
+
+def test_running_session_freezes_vram_plan_and_avoids_self_subtraction(
+    qt_app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for #47: active session must freeze plan & ignore post-load self-VRAM drop."""
+    import call_translator.core.vram as vram_mod
+    import call_translator.ui.main_window as mw_mod
+    from call_translator.core.types import PipelineState, UsageScenario
+    from call_translator.core.vram import GpuVramInfo
+
+    fake_appdata = tmp_path / "appdata"
+    monkeypatch.setenv("APPDATA", str(fake_appdata))
+    monkeypatch.setenv("CALL_TRANSLATOR_DATA_DIR", str(tmp_path / "data_vram_freeze"))
+    bootstrap_portable_env(ensure_dirs=True)
+
+    idle_gpu = GpuVramInfo(
+        gpu_name="NVIDIA GeForce RTX 4060 Laptop GPU",
+        total_mib=8188,
+        free_mib=6345,  # ~6.2 GB free
+        used_mib=1843,  # ~1.8 GB used
+        reserved_headroom_mib=384,
+        safe_budget_mib=5961,
+        has_gpu=True,
+        backend="nvidia-smi",
+    )
+    loaded_gpu = GpuVramInfo(
+        gpu_name="NVIDIA GeForce RTX 4060 Laptop GPU",
+        total_mib=8188,
+        free_mib=1638,  # ~1.6 GB free while our own OmniASR-1B + Hy-MT2-7B are loaded
+        used_mib=6319,  # ~6.2 GB total PC VRAM used
+        reserved_headroom_mib=384,
+        safe_budget_mib=1254,
+        has_gpu=True,
+        backend="nvidia-smi",
+    )
+    current_gpu = {"info": idle_gpu}
+
+    def _fake_probe(*_args, **_kwargs) -> GpuVramInfo:
+        return current_gpu["info"]
+
+    monkeypatch.setattr(vram_mod, "probe_gpu_vram", _fake_probe)
+    monkeypatch.setattr(mw_mod, "probe_gpu_vram", _fake_probe)
+
+    cfg = AppConfig(
+        local_lang="zh",
+        remote_lang="my",
+        usage_scenario=UsageScenario.LISTEN_ONLY,
+        quality_tier="auto",
+        glossary_path=str(tmp_path / "data_vram_freeze" / "my.json"),
+    )
+    session = TranslationSession(config=cfg, glossary=GlossaryStore.for_language("my"))
+    win = MainWindow(session=session)
+    try:
+        win.show()
+        _pump_events(qt_app, 0.08)
+
+        # 1. Idle at 6.2 GB free -> selects ultra (旗舰极准, ~4.5 GB), no amber lock notice
+        win._on_idle_vram_updated(idle_gpu.total_mib, idle_gpu.used_mib, 0, idle_gpu, True)
+        _pump_events(qt_app, 0.05)
+        assert win.combo_tier.currentData() == "ultra"
+        assert win.lbl_vram_lock_notice.isVisible() is False
+        assert win.combo_tier.isEnabled() is True
+        tier_before_start = session.config.quality_tier
+        active_plan_before = win._active_plan
+        assert active_plan_before is not None and active_plan_before.selected_tier == "ultra"
+
+        # 2. Start session -> GPU VRAM drops to 1.6 GB free because OUR models loaded
+        stop_unload_flags: list[bool] = []
+
+        def _fake_start(*_args, **_kwargs) -> None:
+            current_gpu["info"] = loaded_gpu
+            session._execution_plan = active_plan_before
+            session._state = PipelineState.RUNNING
+            session._running = True
+
+        def _fake_stop(*, unload_models: bool = False) -> None:
+            stop_unload_flags.append(unload_models)
+            session._running = False
+            session._state = PipelineState.IDLE
+            current_gpu["info"] = idle_gpu
+
+        monkeypatch.setattr(session, "start", _fake_start)
+        monkeypatch.setattr(session, "stop", _fake_stop)
+
+        win.btn_start_stop.click()
+        assert _wait_until(qt_app, lambda: session.is_running and not win._is_starting, timeout_s=3.0)
+        _pump_events(qt_app, 0.06)
+
+        # 3. Trigger VRAM polls & plan refresh while running at 1.6 GB free
+        win._on_idle_vram_updated(loaded_gpu.total_mib, loaded_gpu.used_mib, 0, loaded_gpu, True)
+        win._refresh_execution_plan_ui(auto_select_highest_safe=True)
+        win._update_running_gpu_readout(
+            gpu_name=loaded_gpu.gpu_name,
+            total_mib=loaded_gpu.total_mib,
+            used_mib=loaded_gpu.used_mib,
+            free_mib=loaded_gpu.free_mib,
+            proc_mib=0,
+        )
+        _pump_events(qt_app, 0.05)
+
+        # Must stay frozen on ultra, NEVER flip to lite, NEVER show false amber downgrade banner!
+        assert win.combo_tier.currentData() == "ultra"
+        assert "旗舰极准" in win.combo_tier.currentText()
+        assert "运行中" in win.lbl_plan_recipe.text() and "旗舰极准" in win.lbl_plan_recipe.text()
+        assert win.lbl_vram_lock_notice.isVisible() is False
+        assert session.config.quality_tier == tier_before_start
+        assert "全机显存" in win.lbl_gpu_info.text() and "本软件约" in win.lbl_gpu_info.text()
+        assert win.combo_tier.isEnabled() is False
+        assert win.combo_mode.isEnabled() is False
+
+        # 4. Stop session -> unloads models, restores 6.2 GB idle free VRAM, unlocks controls cleanly
+        win.btn_start_stop.click()
+        assert _wait_until(qt_app, lambda: (not session.is_running) and (not win._busy_action), timeout_s=3.0)
+        _pump_events(qt_app, 0.10)
+
+        assert stop_unload_flags == [True]
+        assert win._active_run_plan is None
+        assert win.combo_tier.isEnabled() is True
+        assert win.combo_mode.isEnabled() is True
+        assert _wait_until(qt_app, lambda: "可用 6.2 GB" in win.lbl_gpu_info.text(), timeout_s=3.0)
+        assert win.combo_tier.currentData() == "ultra"
+        assert win.lbl_vram_lock_notice.isVisible() is False
+    finally:
+        win.close()
+        _pump_events(qt_app, 0.05)
