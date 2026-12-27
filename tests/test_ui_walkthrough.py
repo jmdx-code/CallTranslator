@@ -956,7 +956,7 @@ def test_dynamic_language_switching_overlay_glossary_model_manager_and_updater(
         win.btn_check_update.click()
         assert _wait_until(
             qt_app,
-            lambda: (portable_root / "app_next" / "marker.txt").is_file(),
+            lambda: bool(info_msgs) and (portable_root / "app_next" / "marker.txt").is_file(),
             timeout_s=5.0,
         )
         assert (portable_root / "app_next" / "marker.txt").read_text(encoding="utf-8") == "new_v0.5.0"
@@ -1158,6 +1158,318 @@ def test_running_session_freezes_vram_plan_and_avoids_self_subtraction(
         assert _wait_until(qt_app, lambda: "可用 6.2 GB" in win.lbl_gpu_info.text(), timeout_s=3.0)
         assert win.combo_tier.currentData() == "ultra"
         assert win.lbl_vram_lock_notice.isVisible() is False
+    finally:
+        win.close()
+        _pump_events(qt_app, 0.05)
+
+
+# ---------------------------------------------------------------------------
+# 10. #85 Startup Atomic Rollback, Fast Missing-Model Preflight & F5->MMS Fallback
+# ---------------------------------------------------------------------------
+
+
+def test_load_models_atomic_rollback_on_mid_startup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-startup failure in load_models() MUST close all already-loaded engines (0 VRAM leak)."""
+    import call_translator.pipeline.session as sess_mod
+    from call_translator.core.types import UsageScenario
+
+    closed_engines: list[str] = []
+
+    class _CountingASR:
+        def __init__(self, **_kwargs) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+            closed_engines.append("user_asr")
+
+    class _CountingMT:
+        def __init__(self, **_kwargs) -> None:
+            self.n_gpu_layers = 99
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+            closed_engines.append("translator")
+
+    class _FailingTTS:
+        def __init__(self, **_kwargs) -> None:
+            raise RuntimeError("simulated F5-ONNX init crash")
+
+    monkeypatch.setattr(sess_mod, "has_gpu_accelerator", lambda: True)
+    monkeypatch.setattr(sess_mod, "can_use_qwen3_asr", lambda: True)
+    monkeypatch.setattr(sess_mod, "can_use_hy_mt2", lambda **_kw: True)
+    monkeypatch.setattr(sess_mod, "can_use_f5_onnx", lambda: True)
+    monkeypatch.setattr(sess_mod, "Qwen3ASREngine", _CountingASR)
+    monkeypatch.setattr(sess_mod, "HyMT2Translator", _CountingMT)
+    monkeypatch.setattr(sess_mod, "MyanmarTTSEngine", _FailingTTS)
+
+    cfg = AppConfig(
+        local_lang="zh",
+        remote_lang="my",
+        usage_scenario=UsageScenario.SPEAK_ONLY,
+        quality_tier="ultra",
+        glossary_path=str(tmp_path / "glossary.json"),
+    )
+    session = TranslationSession(config=cfg, glossary=GlossaryStore())
+
+    with pytest.raises(RuntimeError, match="simulated F5-ONNX init crash"):
+        session.load_models(available_vram_mib=6000)
+
+    assert "user_asr" in closed_engines
+    assert "translator" in closed_engines
+    assert session._chinese_asr is None
+    assert session._translator is None
+    assert session._tts is None
+    assert session.has_loaded_models is False
+
+
+def test_start_audio_stream_failure_unloads_models_and_sets_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audio stream open failure in start() MUST unload models before entering ERROR state."""
+    from call_translator.core.types import UsageScenario
+
+    closed_engines: list[str] = []
+
+    class _FakeEngine:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+
+        def close(self) -> None:
+            closed_engines.append(self._tag)
+
+    cfg = AppConfig(
+        local_lang="zh",
+        remote_lang="my",
+        usage_scenario=UsageScenario.LISTEN_ONLY,
+        glossary_path=str(tmp_path / "glossary.json"),
+    )
+    session = TranslationSession(config=cfg, glossary=GlossaryStore())
+
+    def _fake_load_models(*_args, **_kwargs):
+        session._myanmar_asr = _FakeEngine("peer_asr")
+        session._translator = _FakeEngine("translator")
+        session._loaded_scenario = UsageScenario.LISTEN_ONLY
+        return session.compute_execution_plan()
+
+    def _boom_audio() -> None:
+        raise OSError("WASAPI loopback unavailable")
+
+    monkeypatch.setattr(session, "load_models", _fake_load_models)
+    monkeypatch.setattr(session, "_open_audio_streams", _boom_audio)
+
+    with pytest.raises(OSError, match="WASAPI loopback unavailable"):
+        session.start(with_audio_io=True)
+
+    assert "peer_asr" in closed_engines
+    assert "translator" in closed_engines
+    assert session._myanmar_asr is None
+    assert session._translator is None
+    assert session.state == PipelineState.ERROR
+    assert session.is_running is False
+
+
+def test_load_models_preflight_fails_fast_with_zero_gpu_engines_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing required TTS model fails fast in preflight BEFORE constructing ASR or MT."""
+    import call_translator.pipeline.session as sess_mod
+    from call_translator.core.types import UsageScenario
+
+    def _must_not_construct(*_args, **_kwargs):
+        raise AssertionError("Engine constructor MUST NOT be called when preflight fails!")
+
+    monkeypatch.setattr(sess_mod, "has_gpu_accelerator", lambda: True)
+    monkeypatch.setattr(sess_mod, "can_use_qwen3_asr", lambda: True)
+    monkeypatch.setattr(sess_mod, "can_use_hy_mt2", lambda **_kw: True)
+    monkeypatch.setattr(sess_mod, "can_use_f5_onnx", lambda: False)
+    monkeypatch.setattr(sess_mod, "can_use_mms_onnx", lambda *_a, **_kw: False)
+    monkeypatch.setattr(sess_mod, "Qwen3ASREngine", _must_not_construct)
+    monkeypatch.setattr(sess_mod, "HyMT2Translator", _must_not_construct)
+    monkeypatch.setattr(sess_mod, "MyanmarTTSEngine", _must_not_construct)
+
+    cfg = AppConfig(
+        local_lang="zh",
+        remote_lang="my",
+        usage_scenario=UsageScenario.SPEAK_ONLY,
+        quality_tier="ultra",
+        glossary_path=str(tmp_path / "glossary.json"),
+    )
+    session = TranslationSession(config=cfg, glossary=GlossaryStore())
+    plan = session.compute_execution_plan(available_vram_mib=6000)
+
+    preflight = session.check_plan_models_ready(plan)
+    assert preflight.ok is False
+    assert "f5_myanmar_onnx" in preflight.missing_keys
+    assert preflight.use_my_mms_fallback is False
+
+    with pytest.raises(FileNotFoundError, match="未加载任何 GPU 模型"):
+        session.load_models(available_vram_mib=6000)
+
+    assert session._chinese_asr is None
+    assert session._translator is None
+    assert session._tts is None
+
+
+def test_myanmar_f5_missing_gracefully_falls_back_to_cached_mms_onnx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When F5-Myanmar ONNX is missing but MMS-Myanmar ONNX is cached, speak_only falls back cleanly."""
+    import call_translator.pipeline.session as sess_mod
+    from call_translator.core.types import UsageScenario
+
+    tts_init_kwargs: list[dict] = []
+    diags: list[tuple[str, str]] = []
+
+    class _StubASR:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _StubMT:
+        def __init__(self, **_kwargs) -> None:
+            self.n_gpu_layers = 99
+
+        def close(self) -> None:
+            pass
+
+    class _StubMyanmarTTS:
+        def __init__(self, **kwargs) -> None:
+            tts_init_kwargs.append(dict(kwargs))
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(sess_mod, "has_gpu_accelerator", lambda: True)
+    monkeypatch.setattr(sess_mod, "can_use_qwen3_asr", lambda: True)
+    monkeypatch.setattr(sess_mod, "can_use_hy_mt2", lambda **_kw: True)
+    monkeypatch.setattr(sess_mod, "can_use_f5_onnx", lambda: False)
+    monkeypatch.setattr(sess_mod, "can_use_mms_onnx", lambda *_a, **_kw: True)
+    monkeypatch.setattr(sess_mod, "Qwen3ASREngine", _StubASR)
+    monkeypatch.setattr(sess_mod, "HyMT2Translator", _StubMT)
+    monkeypatch.setattr(sess_mod, "MyanmarTTSEngine", _StubMyanmarTTS)
+
+    cfg = AppConfig(
+        local_lang="zh",
+        remote_lang="my",
+        usage_scenario=UsageScenario.SPEAK_ONLY,
+        quality_tier="ultra",
+        glossary_path=str(tmp_path / "glossary.json"),
+    )
+    session = TranslationSession(
+        config=cfg,
+        glossary=GlossaryStore(),
+        on_diagnostic=lambda tag, msg: diags.append((tag, msg)),
+    )
+    plan = session.compute_execution_plan(available_vram_mib=6000)
+
+    preflight = session.check_plan_models_ready(plan)
+    assert preflight.ok is True
+    assert preflight.use_my_mms_fallback is True
+    assert any("MMS" in notice for notice in preflight.fallback_notices_zh)
+
+    session.load_models(available_vram_mib=6000)
+    try:
+        assert len(tts_init_kwargs) == 1
+        assert tts_init_kwargs[0]["backend"] == "mms"
+        assert tts_init_kwargs[0]["device"] == "cpu"
+        assert any(tag == "tts_fallback" and "MMS" in msg for tag, msg in diags)
+    finally:
+        session.unload_models()
+
+
+def test_main_window_preflight_blocks_start_and_recovers_vram_after_failure(
+    qt_app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MainWindow blocks start on missing models, surfaces tts_fallback, and recovers VRAM after failure."""
+    import call_translator.core.vram as vram_mod
+    import call_translator.ui.main_window as mw_mod
+    from call_translator.core.types import UsageScenario
+    from call_translator.core.vram import GpuVramInfo
+    from call_translator.pipeline.session import PlanModelPreflight
+
+    monkeypatch.setenv("CALL_TRANSLATOR_DATA_DIR", str(tmp_path / "data_preflight_ui"))
+    bootstrap_portable_env(ensure_dirs=True)
+
+    probe_calls: list[bool] = []
+    healthy_gpu = GpuVramInfo(
+        gpu_name="NVIDIA GeForce RTX 4060 Laptop GPU",
+        total_mib=8188,
+        free_mib=6345,
+        used_mib=1843,
+        reserved_headroom_mib=384,
+        safe_budget_mib=5961,
+        has_gpu=True,
+        backend="nvidia-smi",
+    )
+
+    def _fake_probe(*, force_refresh: bool = False, **_kw) -> GpuVramInfo:
+        probe_calls.append(bool(force_refresh))
+        return healthy_gpu
+
+    monkeypatch.setattr(vram_mod, "probe_gpu_vram", _fake_probe)
+    monkeypatch.setattr(mw_mod, "probe_gpu_vram", _fake_probe)
+
+    cfg = AppConfig(
+        local_lang="zh",
+        remote_lang="my",
+        usage_scenario=UsageScenario.SPEAK_ONLY,
+        quality_tier="auto",
+        glossary_path=str(tmp_path / "data_preflight_ui" / "my.json"),
+    )
+    session = TranslationSession(config=cfg, glossary=GlossaryStore.for_language("my"))
+    win = MainWindow(session=session)
+    try:
+        win.show()
+        _pump_events(qt_app, 0.08)
+
+        # 1. Missing model preflight blocks start cleanly with 0 GPU models loaded
+        monkeypatch.setattr(
+            session,
+            "check_plan_models_ready",
+            lambda *_a, **_kw: PlanModelPreflight(
+                missing_keys=("f5_myanmar_onnx",),
+                missing_names_zh=("F5 缅甸语拟真音色",),
+            ),
+        )
+        prompt_shown: list[str] = []
+
+        def _fake_exec(msg_box: QMessageBox) -> int:
+            prompt_shown.append(f"{msg_box.windowTitle()}: {msg_box.text()}")
+            return 0
+
+        monkeypatch.setattr(QMessageBox, "exec", _fake_exec)
+
+        win.btn_start_stop.click()
+        _pump_events(qt_app, 0.06)
+
+        assert len(prompt_shown) == 1
+        assert "F5 缅甸语拟真音色" in prompt_shown[0]
+        assert "未加载任何 GPU 模型" in win.lbl_status_msg.text()
+        assert win._is_starting is False
+        assert session.is_running is False
+
+        # 2. tts_fallback diagnostic updates status bar and adds notice card
+        win._on_diagnostic_received("tts_fallback", "未下载 F5 拟真音色，已自动使用已缓存的 MMS 语音合成")
+        _pump_events(qt_app, 0.05)
+        assert "MMS 语音合成" in win.lbl_status_msg.text()
+        assert win._feed_inner.findChild(object, "card_notice") is not None
+
+        # 3. Post-failure async action recovery unlocks controls and refreshes VRAM
+        probe_calls.clear()
+        win._is_starting = True
+        win._active_run_plan = session.compute_execution_plan(available_vram_mib=6000)
+        win._on_async_action_failed("start", "simulated startup error")
+        assert _wait_until(qt_app, lambda: any(probe_calls), timeout_s=2.5)
+        assert win._is_starting is False
+        assert win._active_run_plan is None
+        assert win.combo_tier.isEnabled() is True
+        assert win.combo_mode.isEnabled() is True
     finally:
         win.close()
         _pump_events(qt_app, 0.05)

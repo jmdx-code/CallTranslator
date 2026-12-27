@@ -43,7 +43,7 @@ class MalayRulePack(LanguageRulePack):
 
 _MS_CRISP_ARG = "lang_1681"  # zsm_latn (FLORES id=1682 -> CrispASR idx=1681)
 _MS_ASR = make_qwen3_asr_spec("Malay")
-_MS_OMNI_1B = make_crisp_omniasr_spec(_MS_CRISP_ARG, size="1b")
+_MS_OMNI_1B = make_crisp_omniasr_spec(_MS_CRISP_ARG)
 _ZH_USER_ASR = make_qwen3_asr_spec("Chinese")
 _MS_TTS = LanguageTtsSpec(
     backend="mms_onnx",
@@ -72,7 +72,7 @@ LANGUAGE_PACK = LanguagePack(
         vad_hangover_silence_ms=440,
         vad_max_utterance_ms=7200,
         status="production",
-        notes="东南亚语种：Qwen3-ASR（旗舰支持双路 OmniASR-1B 融合）+ Hy-MT3-7B + MMS-ONNX 0显存发音",
+        notes="东南亚语种：Qwen3-ASR（旗舰支持双路 OmniASR-CTC-1B 融合）+ Hy-MT3-7B + MMS-ONNX 0显存发音",
         espeak_lang="ms",
     ),
     vad_profile=LanguageVadProfile(

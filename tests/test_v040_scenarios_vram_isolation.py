@@ -64,6 +64,15 @@ def test_usage_scenario_enum_and_config_migration(tmp_path: Path) -> None:
     assert loaded.session_mode == SessionMode.LISTEN_ONLY
     assert loaded.remote_lang == "ja"
 
+    # Legacy balanced quality_tier migrates cleanly to "auto" (v0.4.2 strictly 2 tiers: ultra & lite)
+    cfg_bal = tmp_path / "legacy_balanced.json"
+    cfg_bal.write_text(
+        json.dumps({"quality_tier": "balanced", "remote_lang": "my"}),
+        encoding="utf-8",
+    )
+    loaded_bal = load_config(cfg_bal)
+    assert loaded_bal.quality_tier == "auto"
+
     # New speak_only scenario round-trips cleanly
     cfg_speak = AppConfig(usage_scenario=UsageScenario.SPEAK_ONLY, remote_lang="ko", quality_tier="auto")
     assert cfg_speak.session_mode == SessionMode.SPEAK_ONLY
@@ -99,6 +108,11 @@ def test_vram_planner_never_exceeds_safe_budget(
         f"{lang_code}/{scenario.value} @ free={free_vram_mib}MiB (safe={safe_budget}MiB): "
         f"selected {plan.selected_tier} estimated {plan.estimated_vram_mib}MiB > safe budget!"
     )
+
+    # Strictly 2 tiers everywhere in v0.4.2 (ultra + lite; NO balanced tier)
+    assert len(plan.tiers) == 2, f"{lang_code}/{scenario.value}: expected strictly 2 tiers, got {[t.tier for t in plan.tiers]}"
+    assert [t.tier for t in plan.tiers] == ["ultra", "lite"]
+    assert plan.selected_tier in ("ultra", "lite")
 
     # Strict Qwen3-ASR pure-CPU 0-VRAM invariant
     for spec in (plan.selected_recipe.user_asr, plan.selected_recipe.peer_asr_primary):
@@ -171,6 +185,8 @@ def test_high_resource_never_wastes_vram_on_dual_asr_and_burmese_uses_dual_asr()
     assert my_listen.uses_dual_asr is True
     assert my_listen.selected_recipe.peer_asr_primary.device == "cpu"
     assert my_listen.selected_recipe.peer_asr_secondary is not None
+    assert my_listen.selected_recipe.peer_asr_secondary.model_key == "omniasr_ctc_1b_v2_gguf"
+    assert my_listen.estimated_vram_mib == 4095
 
 
 def test_requesting_unsafe_tier_auto_downgrades() -> None:
@@ -178,39 +194,68 @@ def test_requesting_unsafe_tier_auto_downgrades() -> None:
 
     plan = plan_scenario("my", UsageScenario.LISTEN_ONLY, available_vram_mib=2500, requested_tier="ultra")
     assert plan.was_downgraded is True
-    assert plan.selected_tier != "ultra"
+    assert plan.selected_tier == "lite"
     assert plan.estimated_vram_mib <= plan.safe_budget_mib
     assert plan.downgrade_reason
 
-    # With Qwen3-ASR on pure CPU (0 MiB) & 384 MiB default headroom:
-    # 6 GB GPU with free=5000 MiB -> safe=4616 MiB unlocks my/bidirectional/ultra (4482 MiB, Hy-MT3-7B-IQ3)!
+    # Legacy requested_tier="balanced" resolves cleanly to highest safe tier without false downgrade error
+    p_bal = plan_scenario("my", UsageScenario.LISTEN_ONLY, available_vram_mib=6000, requested_tier="balanced")
+    assert p_bal.selected_tier == "ultra"
+    assert p_bal.was_downgraded is False
+
+    # With Qwen3-ASR on pure CPU (0 MiB), OmniASR-CTC-1B (885 MiB), Hy-MT3-7B L2 (3210 MiB) & 384 MiB headroom:
+    # 6 GB GPU with free=5000 MiB -> safe=4616 MiB unlocks my/bidirectional/ultra (4095 MiB ≈ 4.0 GB)!
     p_my_bi_6g = plan_scenario("my", UsageScenario.BIDIRECTIONAL, available_vram_mib=5000)
     assert p_my_bi_6g.safe_budget_mib == 4616
     assert p_my_bi_6g.selected_tier == "ultra"
     assert p_my_bi_6g.mt_model_key == "hy_mt3_7b_iq3_gguf"
     assert p_my_bi_6g.uses_dual_asr is True
+    assert p_my_bi_6g.selected_recipe.peer_asr_secondary is not None
+    assert p_my_bi_6g.selected_recipe.peer_asr_secondary.model_key == "omniasr_ctc_1b_v2_gguf"
     assert p_my_bi_6g.llama_n_gpu_layers == 99
-    assert p_my_bi_6g.estimated_vram_mib == 4482 <= 4616
+    assert p_my_bi_6g.estimated_vram_mib == 4095 <= 4616
+
+    # my/speak_only ultra uses F5-ONNX (4560 MiB) when >= 4600 MiB safe, auto-falls back to MMS-CPU (3210 MiB, ngl=99) below 4600
+    p_my_sp_hi = plan_scenario("my", UsageScenario.SPEAK_ONLY, available_vram_mib=5200)
+    assert p_my_sp_hi.selected_tier == "ultra"
+    assert p_my_sp_hi.estimated_vram_mib == 4560
+    assert p_my_sp_hi.llama_n_gpu_layers == 99
+
+    p_my_sp_mid = plan_scenario("my", UsageScenario.SPEAK_ONLY, available_vram_mib=4200)
+    assert p_my_sp_mid.selected_tier == "ultra"
+    assert p_my_sp_mid.estimated_vram_mib == 3210 <= p_my_sp_mid.safe_budget_mib
+    assert p_my_sp_mid.llama_n_gpu_layers == 99
 
     p_th_5g = plan_scenario("th", UsageScenario.LISTEN_ONLY, available_vram_mib=5000)
     assert p_th_5g.selected_tier == "ultra"
     assert p_th_5g.mt_model_key == "hy_mt3_7b_iq3_gguf"
-    assert p_th_5g.estimated_vram_mib <= 4616
+    assert p_th_5g.estimated_vram_mib == 4095 <= 4616
     assert p_th_5g.llama_n_gpu_layers == 99
 
-    # When VRAM cannot fit 7B (ngl=99 = 3062 MiB) in bidirectional/speak_only, MUST downgrade to fast Hy-MT3-1.8B ngl=99 (1898 MiB), NOT 7B ngl=24!
+    # 5 OmniASR-Primary languages (uk, he, bn, ur, ta) use single omniasr_ctc_1b_v2_gguf across BOTH tiers (4095 / 2785 MiB)
+    for omni_lang in ("uk", "he", "bn", "ur", "ta"):
+        p_omni_u = plan_scenario(omni_lang, UsageScenario.LISTEN_ONLY, available_vram_mib=6000)
+        assert p_omni_u.selected_tier == "ultra"
+        assert p_omni_u.estimated_vram_mib == 4095
+        assert p_omni_u.selected_recipe.peer_asr_primary.model_key == "omniasr_ctc_1b_v2_gguf"
+        p_omni_l = plan_scenario(omni_lang, UsageScenario.LISTEN_ONLY, available_vram_mib=3200)
+        assert p_omni_l.selected_tier == "lite"
+        assert p_omni_l.estimated_vram_mib == 2785 <= p_omni_l.safe_budget_mib
+        assert p_omni_l.selected_recipe.peer_asr_primary.model_key == "omniasr_ctc_1b_v2_gguf"
+
+    # When VRAM cannot fit 7B (ngl=99 = 3210 MiB) in bidirectional/speak_only, MUST downgrade to fast Hy-MT3-1.8B ngl=99 (1900 MiB), NOT 7B ngl=24!
     p_en_tight = plan_scenario("en", UsageScenario.BIDIRECTIONAL, available_vram_mib=3000)
     assert p_en_tight.safe_budget_mib == 2616
     assert p_en_tight.selected_tier == "lite"
     assert p_en_tight.mt_model_key == "hy_mt3_1_8b_gguf"
     assert p_en_tight.llama_n_gpu_layers == 99
-    assert p_en_tight.estimated_vram_mib <= 2616
+    assert p_en_tight.estimated_vram_mib == 1900 <= 2616
     assert any(t.tier == "ultra" and not t.allowed for t in p_en_tight.tiers)
 
-    # Tight listen_only (free=4200 -> safe=3816) CAN use 7B ngl=24 for OmniASR-300M recipes
+    # Tight listen_only (free=4200 -> safe=3816) uses ultra listen_only step-down (7B ngl=24 + CTC-1B = 3325 MiB)
     p_my_lo_tight = plan_scenario("my", UsageScenario.LISTEN_ONLY, available_vram_mib=4200)
     assert p_my_lo_tight.safe_budget_mib == 3816
-    assert p_my_lo_tight.selected_tier == "balanced"
+    assert p_my_lo_tight.selected_tier == "ultra"
     assert p_my_lo_tight.mt_model_key == "hy_mt3_7b_iq3_gguf"
     assert p_my_lo_tight.llama_n_gpu_layers == 24
     assert p_my_lo_tight.estimated_vram_mib <= 3816
@@ -330,10 +375,20 @@ def test_adaptive_vad_respects_language_profile_and_sov_guard() -> None:
 
 def test_crisp_asr_always_disables_punctuation_and_uses_portable_cache() -> None:
     import inspect
+    import call_translator.engines.crisp_asr as crisp_mod
+    import call_translator.engines.llama_runtime as llama_mod
 
     src = inspect.getsource(CrispOmniASREngine)
     assert "--no-punctuation" in src
+    assert "omniasr_ctc_1b_v2_gguf" in src
     assert "fireredpunc" not in src.lower() or "never" in src.lower() or "zero" in src.lower()
+
+    env_src = inspect.getsource(crisp_mod._build_crisp_env)
+    assert "GGML_VK_DISABLE_F16" in env_src
+
+    llama_src = inspect.getsource(llama_mod.ManagedLlamaServer)
+    for flag in ("-b", "-ub", "--no-warmup", "-fit", "-cram"):
+        assert flag in llama_src, f"Missing v0.4.2 L2 flag {flag!r} in ManagedLlamaServer"
 
 
 def test_zero_pytorch_and_compliance_and_vram_probe() -> None:

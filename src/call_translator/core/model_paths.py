@@ -372,14 +372,24 @@ _EXTRA_SPEC_LIST: tuple[ModelSpec, ...] = (
         direct_archive_url="https://github.com/CrispStrobe/CrispASR/releases/latest/download/crispasr-windows-x86_64-vulkan.zip",
     ),
     ModelSpec(
+        key="omniasr_ctc_1b_v2_gguf",
+        repo_id="cstr/omniASR-CTC-1B-v2-GGUF",
+        description="Fast Multilingual CTC ASR (OmniASR-CTC-1B-v2 Q4_K GGUF)",
+        required_files=("omniasr-ctc-1b-v2-q4_k.gguf",),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value),
+        aliases=("omniasr_ctc_1b", "omniasr_ctc_1b_v2", "omniasr_ctc"),
+        size_hint_mb=659,
+        zh_name="高速多语种语音识别模型 (OmniASR-CTC 1B)",
+    ),
+    ModelSpec(
         key="omniasr_llm_1b_gguf",
         repo_id="cstr/omniasr-llm-1b-GGUF",
-        description="Secondary High-Accuracy Multilingual ASR (OmniASR-LLM-1B Q4_K GGUF)",
+        description="Legacy Secondary Multilingual ASR (OmniASR-LLM-1B Q4_K GGUF)",
         required_files=("omniasr-llm-1b-q4_k.gguf",),
         required_tiers=(ModelTier.FLAGSHIP.value,),
         aliases=("omniasr_1b", "omniasr_llm_1b"),
         size_hint_mb=1375,
-        zh_name="第二路语音识别旗舰模型 (OmniASR-LLM 1B)",
+        zh_name="备用语音识别模型 (OmniASR-LLM 1B)",
     ),
     ModelSpec(
         key="omniasr_llm_300m_gguf",
@@ -749,10 +759,11 @@ def _candidate_local_dirs(app_root: Path | None, spec: ModelSpec) -> list[tuple[
                 for piece in env_dev.split(os.pathsep):
                     if piece.strip():
                         dev_roots.append(Path(piece.strip()))
-            lab_models_dir = base_root / "cache" / "v041_lab_models"
-            if lab_models_dir.is_dir():
-                out.append(("dev_local", lab_models_dir))
-                dev_roots.append(lab_models_dir)
+            for lab_name in ("v042_lab_models", "v041_lab_models"):
+                lab_models_dir = base_root / "cache" / lab_name
+                if lab_models_dir.is_dir():
+                    out.append(("dev_local", lab_models_dir))
+                    dev_roots.append(lab_models_dir)
             forensics_root = Path(
                 r"C:\Users\jj\.gemini\antigravity\brain\3efdd658-6738-4ba8-bf6e-e137e5d98856\scratch\test3_forensics"
             )

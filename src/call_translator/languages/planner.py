@@ -167,7 +167,7 @@ def _evaluate_recipe_for_budget(
     # 4. STRICT ngl=24 step-down ONLY in LISTEN_ONLY (never in bidirectional/speak_only, never ngl=18!)
     if (
         working.scenario == UsageScenario.LISTEN_ONLY
-        and working.tier == QualityTier.BALANCED.value
+        and working.tier == QualityTier.ULTRA.value
         and working.mt.model_key in _MT_7B_VRAM_BY_KEY
         and working.mt.n_gpu_layers > 24
     ):
@@ -268,18 +268,18 @@ def plan_scenario(
 
     evaluations = tuple(_evaluate_recipe_for_budget(r, safe_budget_mib) for r in recipes)
 
-    # Highest allowed tier (recipes are ordered ultra -> balanced -> lite)
+    # Highest allowed tier (strictly 2 tiers: ultra -> lite)
     highest_allowed = next((ev for ev in evaluations if ev.allowed), evaluations[-1])
 
-    # Parse requested_tier ("auto" or None -> highest safe default)
+    # Parse requested_tier ("auto" / legacy "balanced" / None -> highest safe default)
     req_norm: str | None
     if requested_tier is None:
         req_norm = None
     elif isinstance(requested_tier, QualityTier):
-        req_norm = requested_tier.value
+        req_norm = None if requested_tier == QualityTier.BALANCED else requested_tier.value
     else:
         raw_req = str(requested_tier).strip().lower()
-        req_norm = None if raw_req in ("", "auto") else raw_req
+        req_norm = None if raw_req in ("", "auto", QualityTier.BALANCED.value) else raw_req
 
     selected_eval = highest_allowed
     was_downgraded = False

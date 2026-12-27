@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "call-translator"
-version = "0.4.1"
+version = "0.4.2"
 description = "Purely local, API-free, zero-PyTorch real-time multilingual voice call translator (personal free non-commercial use)"
 readme = "README.md"
 requires-python = ">=3.11"

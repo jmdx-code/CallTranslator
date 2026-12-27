@@ -36,7 +36,7 @@ class AppConfig:
     model_tier: ModelTier = ModelTier.FLAGSHIP
     session_mode: SessionMode = SessionMode.BIDIRECTIONAL
     usage_scenario: UsageScenario = UsageScenario.BIDIRECTIONAL
-    quality_tier: str = "auto"  # "auto" | "ultra" | "balanced" | "lite"
+    quality_tier: str = "auto"  # "auto" | "ultra" | "lite"
     vad_preset: str = "auto_adaptive"  # "auto_adaptive" | "fast_video" | "slow_call"
 
     # Persistent audio device names (re-bound by name across PortAudio re-inits)
@@ -109,7 +109,9 @@ class AppConfig:
                 self.usage_scenario = UsageScenario(self.session_mode.value)
 
         qt = str(self.quality_tier or "auto").strip().lower()
-        if qt not in ("auto", QualityTier.ULTRA.value, QualityTier.BALANCED.value, QualityTier.LITE.value):
+        if qt == QualityTier.BALANCED.value:
+            qt = "auto"
+        elif qt not in ("auto", QualityTier.ULTRA.value, QualityTier.LITE.value):
             qt = "auto"
         self.quality_tier = qt
 

@@ -1,4 +1,4 @@
-"""Isolated LanguagePack for Tamil (ta) — SOV guard + OmniASR-1B Vulkan + Piper CPU."""
+"""Isolated LanguagePack for Tamil (ta) — SOV guard + OmniASR-CTC-1B Vulkan + Piper CPU."""
 
 from __future__ import annotations
 
@@ -42,8 +42,7 @@ class TamilRulePack(LanguageRulePack):
 
 
 _TA_CRISP_ARG = "lang_1391"  # tam_taml (FLORES id=1392 -> CrispASR idx=1391)
-_TA_OMNI_1B = make_crisp_omniasr_spec(_TA_CRISP_ARG, size="1b")
-_TA_OMNI_300M = make_crisp_omniasr_spec(_TA_CRISP_ARG, size="300m")
+_TA_OMNI_1B = make_crisp_omniasr_spec(_TA_CRISP_ARG)
 _ZH_USER_ASR = make_qwen3_asr_spec("Chinese")
 _TA_TTS = LanguageTtsSpec(
     backend="piper_onnx",
@@ -64,7 +63,7 @@ LANGUAGE_PACK = LanguagePack(
         asr_backend="crisp_omniasr",
         mt_backend="hy_mt2",
         tts_backend="piper_onnx",
-        asr_model_keys=("crispasr_runtime", "omniasr_llm_1b_gguf"),
+        asr_model_keys=("crispasr_runtime", "omniasr_ctc_1b_v2_gguf"),
         mt_model_keys=("hy_mt3_1_8b_gguf",),
         tts_model_keys=("piper_ta_in_onnx",),
         qwen3_asr_lang=None,
@@ -72,7 +71,7 @@ LANGUAGE_PACK = LanguagePack(
         vad_hangover_silence_ms=500,
         vad_max_utterance_ms=8200,
         status="production",
-        notes="SOV 语种：OmniASR-1B Vulkan 识别 + SOV句尾保护 + Hy-MT3-7B/1.8B + Piper CPU 人声",
+        notes="SOV 语种：OmniASR-CTC-1B Vulkan 极速识别 + SOV句尾保护 + Hy-MT3-7B/1.8B + Piper CPU 人声",
         espeak_lang="ta",
     ),
     vad_profile=LanguageVadProfile(
@@ -110,7 +109,6 @@ LANGUAGE_PACK = LanguagePack(
     recipes=build_omniasr_primary_recipes(
         lang_zh="泰米尔语",
         peer_omni_1b=_TA_OMNI_1B,
-        peer_omni_300m=_TA_OMNI_300M,
         user_asr=_ZH_USER_ASR,
         tts=_TA_TTS,
         tts_label="Piper-CPU",

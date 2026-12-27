@@ -110,6 +110,8 @@ class ModelManagerDialog(QDialog):
             if isinstance(quality_tier, QualityTier)
             else str(quality_tier if quality_tier is not None else self._config.quality_tier or "auto").strip().lower()
         )
+        if self._quality_tier == "balanced":
+            self._quality_tier = "auto"
         self._available_vram_mib = available_vram_mib
         self._plan: ScenarioExecutionPlan | None = None
 
@@ -367,6 +369,8 @@ class ModelManagerDialog(QDialog):
                 if isinstance(quality_tier, QualityTier)
                 else str(quality_tier or "auto").strip().lower()
             )
+            if self._quality_tier == "balanced":
+                self._quality_tier = "auto"
         self.refresh_models()
 
     def _on_scenario_selector_changed(self, _index: int) -> None:

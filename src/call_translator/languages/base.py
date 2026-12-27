@@ -96,8 +96,8 @@ class LanguageMtSpec:
     backend: str = "hy_mt2"
     model_key: str = "hy_mt3_7b_iq3_gguf"
     n_gpu_layers: int = 99
-    vram_mib: int = 3062  # 2.99 GiB proven measurement for Hy-MT3-7B-IQ3_XXS ngl=99
-    ctx_size: int = 1024
+    vram_mib: int = 3210  # 3.13 GiB post-V1 peak for Hy-MT3-7B-IQ3_XXS ngl=99 (L2 flags)
+    ctx_size: int = 768
     kv_cache_type: str = "q8_0"
     enable_dual_asr_fusion: bool = False
 
@@ -117,7 +117,7 @@ class LanguageTtsSpec:
 class ScenarioTierRecipe:
     """Concrete model recipe for one (language, UsageScenario, QualityTier) combination."""
 
-    tier: str  # "ultra" | "balanced" | "lite"
+    tier: str  # "ultra" | "lite"
     tier_name_zh: str
     scenario: UsageScenario
     description_zh: str

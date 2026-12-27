@@ -451,7 +451,6 @@ class MainWindow(QMainWindow):
         self.combo_tier.setMinimumWidth(148)
         self.combo_tier.setToolTip("根据显卡实时可用显存自动匹配最高安全档位，超出安全预算的档位会自动锁定以防爆显存")
         self.combo_tier.addItem("旗舰极准 (检测中...)", QualityTier.ULTRA.value)
-        self.combo_tier.addItem("均衡推荐", QualityTier.BALANCED.value)
         self.combo_tier.addItem("省显存轻快", QualityTier.LITE.value)
         self.combo_tier.currentIndexChanged.connect(self._on_tier_combo_changed)
         hdr_lay.addWidget(self.combo_tier)
@@ -1242,6 +1241,8 @@ class MainWindow(QMainWindow):
             # Avoid blocking cold GUI startup on synchronous nvidia-smi; async probe fills this in ~60ms
             return self._active_plan
 
+        if str(cfg.quality_tier or "").strip().lower() == "balanced":
+            cfg.quality_tier = "auto"
         req_tier: str | None = None if auto_select_highest_safe else cfg.quality_tier
         try:
             plan = plan_scenario(
@@ -1427,7 +1428,45 @@ class MainWindow(QMainWindow):
             # Snapshot pre-load idle VRAM & freeze active plan BEFORE models load
             if self._active_plan is None and self._gpu_info is not None:
                 self._refresh_execution_plan_ui(auto_select_highest_safe=(self._session.config.quality_tier == "auto"))
-            self._active_run_plan = self._active_plan
+            plan_to_run = self._active_plan
+            if plan_to_run is None:
+                plan_to_run = self._session.compute_execution_plan(
+                    available_vram_mib=(self._gpu_info.safe_budget_mib if self._gpu_info is not None else None),
+                    budget_already_adjusted=(self._gpu_info is not None),
+                )
+                self._active_plan = plan_to_run
+
+            # Fast pre-start missing-model guard BEFORE spawning heavy GPU models (skip when start/load_models mocked in tests)
+            if (
+                "start" not in self._session.__dict__
+                and "load_models" not in self._session.__dict__
+                and not self._session._has_injected_engines
+            ):
+                preflight = self._session.check_plan_models_ready(plan_to_run)
+                if not preflight.ok:
+                    missing_bullets = "\n".join(f"• {name}" for name in preflight.missing_names_zh)
+                    scen_label = self.combo_mode.currentText() or self._session.usage_scenario.value
+                    self.lbl_status_msg.setText(
+                        f"⚠️ 缺少必需模型：{'、'.join(preflight.missing_names_zh)}（未加载任何 GPU 模型）"
+                    )
+                    if not self._closing:
+                        box = QMessageBox(self)
+                        box.setIcon(QMessageBox.Icon.Warning)
+                        box.setWindowTitle("缺少必需模型")
+                        box.setText(
+                            f"启动「{scen_label}」缺少以下必需模型：\n\n{missing_bullets}\n\n"
+                            "请先在「模型中心」一键下载后再启动（本次未加载任何模型，未占用显存）。"
+                        )
+                        btn_open = box.addButton("打开模型中心", QMessageBox.ButtonRole.AcceptRole)
+                        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+                        box.exec()
+                        if box.clickedButton() is btn_open:
+                            self._open_model_manager()
+                    return
+                if preflight.fallback_notices_zh:
+                    self.lbl_status_msg.setText("ℹ️ " + "；".join(preflight.fallback_notices_zh))
+
+            self._active_run_plan = plan_to_run
             self._pre_start_gpu_info = self._gpu_info
             self._pre_start_vram_used_mib = (
                 self._gpu_info.used_mib
@@ -1745,11 +1784,26 @@ class MainWindow(QMainWindow):
             self._sync_ui_from_config()
             self._sync_language_labels()
         self._apply_session_mode_ui()
-        if label == "start" and not self._session.is_running:
+        if (
+            not self._session.is_running
+            and (label == "start" or label.startswith(("switch_mode:", "switch_tier:", "switch_lang:")))
+        ):
             self._poll_idle_vram_async(force_refresh=True, refresh_plan=True)
+            QTimer.singleShot(
+                800,
+                lambda: (
+                    self._poll_idle_vram_async(force_refresh=True, refresh_plan=True)
+                    if (not self._closing and not self._is_session_active)
+                    else None
+                ),
+            )
         self.lbl_status_msg.setText(f"操作失败 ({label})：{err}")
         if not self._closing:
-            QMessageBox.warning(self, "操作失败", f"执行 {label} 失败：\n{err}")
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("操作失败")
+            box.setText(f"执行 {label} 失败：\n{err}")
+            box.exec()
 
     def _on_mute_mic_toggled(self, checked: bool) -> None:
         self._session.set_mic_muted(checked)
@@ -2209,7 +2263,11 @@ class MainWindow(QMainWindow):
         self.bar_vram.setFormat(fmt)
 
     def _on_diagnostic_received(self, tag: str, message: str) -> None:
-        self.lbl_status_msg.setText(f"[{tag}] {message}")
+        if tag == "tts_fallback":
+            self.lbl_status_msg.setText(f"ℹ️ {message}")
+            self._add_notice_card(f"ℹ️ {message}")
+        else:
+            self.lbl_status_msg.setText(f"[{tag}] {message}")
         if self._diag_dialog is not None and self._diag_dialog.isVisible():
             self._diag_dialog.append_diagnostic(tag, message)
         if tag in ("warning", "audio_fault", "recovered", "devices_changed"):

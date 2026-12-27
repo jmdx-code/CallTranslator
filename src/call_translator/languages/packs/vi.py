@@ -1,7 +1,7 @@
 """Isolated LanguagePack for Vietnamese (vi).
 
-SEA mid-resource language: ultra tier enables Dual-ASR (Qwen3-ASR + OmniASR-1B) +
-Hy-MT3-7B-IQ3 fusion; balanced uses Qwen3-ASR + 7B; Piper ONNX CPU TTS (0 VRAM).
+SEA mid-resource language: ultra tier enables Dual-ASR (Qwen3-ASR + OmniASR-CTC-1B) +
+Hy-MT3-7B-IQ3 fusion; lite uses Qwen3-ASR + Hy-MT3-1.8B; Piper ONNX CPU TTS (0 VRAM).
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ class VietnameseRulePack(LanguageRulePack):
 
 _VI_CRISP_ARG = "lang_1552"  # vie_latn (FLORES id=1553 -> CrispASR idx=1552)
 _VI_ASR = make_qwen3_asr_spec("Vietnamese")
-_VI_OMNI_1B = make_crisp_omniasr_spec(_VI_CRISP_ARG, size="1b")
+_VI_OMNI_1B = make_crisp_omniasr_spec(_VI_CRISP_ARG)
 _ZH_USER_ASR = make_qwen3_asr_spec("Chinese")
 _VI_TTS = LanguageTtsSpec(
     backend="piper_onnx",
@@ -76,7 +76,7 @@ LANGUAGE_PACK = LanguagePack(
         vad_hangover_silence_ms=440,
         vad_max_utterance_ms=7200,
         status="production",
-        notes="东南亚中资源语种：旗舰档双路 ASR 融合 + Hy-MT3-7B，Piper CPU 0显存自然发音",
+        notes="东南亚中资源语种：旗舰档双路 ASR (OmniASR-CTC-1B) 融合 + Hy-MT3-7B，Piper CPU 0显存自然发音",
     ),
     vad_profile=LanguageVadProfile(
         base_hangover_ms=440,

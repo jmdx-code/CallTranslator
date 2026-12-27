@@ -18,17 +18,19 @@ from ..base import (
 )
 
 # ---------------------------------------------------------------------------
-# Proven real-GPU VRAM measurements (in MiB, RTX 4060 Laptop / llama-server + CrispASR)
+# Proven real-GPU VRAM measurements (in MiB, RTX 4060 Laptop post-long-clip peaks)
 # ---------------------------------------------------------------------------
-VRAM_HY_MT3_7B_IQ3_NGL99_MIB = 3062   # 2.99 GiB (Hy-MT3-7B-IQ3_XXS, KV Q8_0, -np 1 -c 1024)
-VRAM_HY_MT3_7B_IQ3_NGL24_MIB = 2330   # 2.28 GiB (STRICTLY listen_only short-output fallback)
-VRAM_HY_MT3_1_8B_MIB = 1898           # 1.85 GiB (Hy-MT3-1.8B-Q8_0, full GPU ngl=99, fast fallback)
+VRAM_HY_MT3_7B_IQ3_NGL99_MIB = 3210   # 3.13 GiB (Hy-MT3-7B-IQ3_XXS L2: -c 768 -b 256 -ub 128 q8_0 post-V1 peak)
+VRAM_HY_MT3_7B_IQ3_NGL24_MIB = 2440   # 2.38 GiB (STRICTLY listen_only short-output fallback)
+VRAM_HY_MT3_1_8B_MIB = 1900           # 1.86 GiB (Hy-MT3-1.8B-Q8_0, full GPU ngl=99, fast fallback)
 # Legacy Hy-MT2 constants kept for reference/compatibility only (not used in active recipes)
 VRAM_HY_MT2_7B_IQ3_NGL99_MIB = 3144   # 3.07 GiB (legacy Hy-MT2-7B-UD-IQ3_XXS)
 VRAM_HY_MT2_7B_IQ3_NGL24_MIB = 2386   # 2.33 GiB (legacy Hy-MT2-7B-UD-IQ3_XXS)
 VRAM_HY_MT2_1_8B_MIB = 1536           # 1.50 GiB (legacy Hy-MT2-1.8B-Q4_K_M)
-VRAM_OMNIASR_1B_MIB = 1420            # 1.39 GiB (CrispASR --server Vulkan; measured +1380 MiB + safety margin)
-VRAM_OMNIASR_300M_MIB = 1180          # 1.15 GiB (CrispASR --server Vulkan)
+VRAM_OMNIASR_CTC_1B_MIB = 885         # 0.86 GiB (OmniASR-CTC-1B-v2-Q4_K post-V1 peak, GGML_VK_DISABLE_F16=1, 47-110ms)
+# Legacy OmniASR-LLM constants kept for reference/compatibility only (not used in active recipes)
+VRAM_OMNIASR_1B_MIB = 1420            # 1.39 GiB (legacy OmniASR-LLM-1B)
+VRAM_OMNIASR_300M_MIB = 1180          # 1.15 GiB (legacy OmniASR-LLM-300M)
 VRAM_FREOCOCO_CPU_MIB = 0             # 0 GiB (ONNX CPU, ~40ms)
 VRAM_QWEN3_ASR_CPU_MIB = 0            # 0 GiB (pure CPU -dev none -ngl 0 --no-mmproj-offload, ~369ms warm)
 VRAM_QWEN3_ASR_GPU_MIB = 1640         # 1.60 GiB (only if explicitly forced to GPU)
@@ -92,9 +94,11 @@ def make_qwen3_asr_spec(lang_name: str, *, device: str = "cpu") -> LanguageAsrSp
 def make_crisp_omniasr_spec(
     crisp_lang_arg: str,
     *,
-    size: str = "1b",
+    size: str = "ctc_1b",
 ) -> LanguageAsrSpec:
-    if size == "300m":
+    """Create a CrispASR OmniASR spec. Defaults to fast low-VRAM OmniASR-CTC-1B-v2 (885 MiB)."""
+    norm = (size or "ctc_1b").strip().lower()
+    if norm in ("llm_300m", "300m"):
         return LanguageAsrSpec(
             backend="crisp_omniasr",
             model_key="omniasr_llm_300m_gguf",
@@ -103,11 +107,20 @@ def make_crisp_omniasr_spec(
             crisp_lang_arg=crisp_lang_arg,
             extra_model_keys=("crispasr_runtime",),
         )
+    if norm == "llm_1b":
+        return LanguageAsrSpec(
+            backend="crisp_omniasr",
+            model_key="omniasr_llm_1b_gguf",
+            device="gpu",
+            vram_mib=VRAM_OMNIASR_1B_MIB,
+            crisp_lang_arg=crisp_lang_arg,
+            extra_model_keys=("crispasr_runtime",),
+        )
     return LanguageAsrSpec(
         backend="crisp_omniasr",
-        model_key="omniasr_llm_1b_gguf",
+        model_key="omniasr_ctc_1b_v2_gguf",
         device="gpu",
-        vram_mib=VRAM_OMNIASR_1B_MIB,
+        vram_mib=VRAM_OMNIASR_CTC_1B_MIB,
         crisp_lang_arg=crisp_lang_arg,
         extra_model_keys=("crispasr_runtime",),
     )
@@ -132,7 +145,7 @@ def make_mt_7b_iq3(
         model_key="hy_mt3_7b_iq3_gguf",
         n_gpu_layers=eff_ngl,
         vram_mib=vram,
-        ctx_size=1024,
+        ctx_size=768,
         kv_cache_type="q8_0",
         enable_dual_asr_fusion=enable_dual_asr_fusion,
     )
@@ -145,7 +158,7 @@ def make_mt_1_8b(*, n_gpu_layers: int = 99) -> LanguageMtSpec:
         model_key="hy_mt3_1_8b_gguf",
         n_gpu_layers=eff_ngl,
         vram_mib=VRAM_HY_MT3_1_8B_MIB if eff_ngl > 0 else 0,
-        ctx_size=1024,
+        ctx_size=768,
         kv_cache_type="q8_0",
         enable_dual_asr_fusion=False,
     )
@@ -215,6 +228,8 @@ def build_recipe(
     low_vram_tts_fallback: LanguageTtsSpec | None = None,
     low_vram_tts_threshold_mib: int = 0,
 ) -> ScenarioTierRecipe:
+    if tier not in (QualityTier.ULTRA, QualityTier.LITE):
+        raise ValueError(f"Unsupported tier={tier!r}; strictly 2 tiers (ultra, lite) are allowed.")
     if scenario in (UsageScenario.BIDIRECTIONAL, UsageScenario.SPEAK_ONLY):
         if 0 < mt.n_gpu_layers < 99:
             raise ValueError(
@@ -343,27 +358,18 @@ def build_sea_dual_asr_recipes(
     tts: LanguageTtsSpec,
     tts_label: str,
 ) -> dict[UsageScenario, tuple[ScenarioTierRecipe, ...]]:
-    """SEA Dual-ASR recipes: Dual-ASR on listen_only ultra; full-GPU ngl=99 everywhere (zero ngl=24!)."""
+    """Strictly 2-tier SEA Dual-ASR recipes: Dual-ASR (OmniASR-CTC-1B) on listen_only ultra; full-GPU ngl=99."""
     return {
         UsageScenario.LISTEN_ONLY: (
             build_recipe(
                 tier=QualityTier.ULTRA,
                 tier_name_zh="旗舰极准",
                 scenario=UsageScenario.LISTEN_ONLY,
-                description_zh="双路融合识别 (Qwen3-ASR CPU + OmniASR-1B) + Hy-MT3-7B-IQ3 (ngl=99) 全显存融合直译",
-                summary_formula="Qwen3-ASR(CPU) + OmniASR-1B + Hy-MT3-7B-IQ3 (ngl=99)",
+                description_zh="双路融合识别 (Qwen3-ASR CPU + OmniASR-CTC-1B) + Hy-MT3-7B-IQ3 (ngl=99) 全显存极速融合直译",
+                summary_formula="Qwen3-ASR(CPU) + OmniASR-CTC-1B + Hy-MT3-7B-IQ3 (ngl=99)",
                 peer_asr_primary=peer_asr,
                 peer_asr_secondary=peer_omni_1b,
                 mt=make_mt_7b_iq3(n_gpu_layers=99, enable_dual_asr_fusion=True),
-            ),
-            build_recipe(
-                tier=QualityTier.BALANCED,
-                tier_name_zh="均衡推荐",
-                scenario=UsageScenario.LISTEN_ONLY,
-                description_zh="单路 Qwen3-ASR(CPU 0显存) + Hy-MT3-7B-IQ3 (ngl=99) 高速高准直译",
-                summary_formula="Qwen3-ASR(CPU) + Hy-MT3-7B-IQ3 (ngl=99)",
-                peer_asr_primary=peer_asr,
-                mt=make_mt_7b_iq3(n_gpu_layers=99),
             ),
             build_recipe(
                 tier=QualityTier.LITE,
@@ -428,39 +434,31 @@ def build_omniasr_primary_recipes(
     *,
     lang_zh: str,
     peer_omni_1b: LanguageAsrSpec,
-    peer_omni_300m: LanguageAsrSpec,
     user_asr: LanguageAsrSpec,
     tts: LanguageTtsSpec,
     tts_label: str = "Piper-CPU",
+    peer_omni_300m: LanguageAsrSpec | None = None,
 ) -> dict[UsageScenario, tuple[ScenarioTierRecipe, ...]]:
-    """OmniASR-primary recipes (uk/he/bn/ur/ta): ngl=24 ONLY in listen_only balanced; ngl=99 in bi/speak."""
+    """Strictly 2-tier OmniASR-CTC-1B primary recipes (uk/he/bn/ur/ta): single ASR model across tiers."""
+    del peer_omni_300m
     return {
         UsageScenario.LISTEN_ONLY: (
             build_recipe(
                 tier=QualityTier.ULTRA,
                 tier_name_zh="旗舰极准",
                 scenario=UsageScenario.LISTEN_ONLY,
-                description_zh="OmniASR-1B (Vulkan GPU) + Hy-MT3-7B-IQ3 (ngl=99) 全显存高精度直译",
-                summary_formula="OmniASR-1B + Hy-MT3-7B-IQ3 (ngl=99)",
+                description_zh="OmniASR-CTC-1B (Vulkan 极速) + Hy-MT3-7B-IQ3 (ngl=99) 全显存高精度直译",
+                summary_formula="OmniASR-CTC-1B + Hy-MT3-7B-IQ3 (ngl=99)",
                 peer_asr_primary=peer_omni_1b,
                 mt=make_mt_7b_iq3(n_gpu_layers=99),
-            ),
-            build_recipe(
-                tier=QualityTier.BALANCED,
-                tier_name_zh="均衡推荐",
-                scenario=UsageScenario.LISTEN_ONLY,
-                description_zh="OmniASR-300M + Hy-MT3-7B-IQ3 (ngl=24) 仅听译短输出省显存直译（显存充裕自动升 ngl=99）",
-                summary_formula="OmniASR-300M + Hy-MT3-7B-IQ3 (ngl=24)",
-                peer_asr_primary=peer_omni_300m,
-                mt=make_mt_7b_iq3(n_gpu_layers=24),
             ),
             build_recipe(
                 tier=QualityTier.LITE,
                 tier_name_zh="省显存轻快",
                 scenario=UsageScenario.LISTEN_ONLY,
-                description_zh="OmniASR-300M + Hy-MT3-1.8B (ngl=99) 低显存快译",
-                summary_formula="OmniASR-300M + Hy-MT3-1.8B (ngl=99)",
-                peer_asr_primary=peer_omni_300m,
+                description_zh="OmniASR-CTC-1B (Vulkan 极速) + Hy-MT3-1.8B (ngl=99) 低显存快译",
+                summary_formula="OmniASR-CTC-1B + Hy-MT3-1.8B (ngl=99)",
+                peer_asr_primary=peer_omni_1b,
                 mt=make_mt_1_8b(n_gpu_layers=99),
             ),
         ),
@@ -469,20 +467,9 @@ def build_omniasr_primary_recipes(
                 tier=QualityTier.ULTRA,
                 tier_name_zh="旗舰极准",
                 scenario=UsageScenario.BIDIRECTIONAL,
-                description_zh=f"Qwen3-ASR(CPU) + OmniASR-1B + Hy-MT3-7B-IQ3 (ngl=99) + {tts_label} {lang_zh}人声",
-                summary_formula=f"Qwen3-ASR(CPU) + OmniASR-1B + Hy-MT3-7B-IQ3 (ngl=99) + {tts_label}",
+                description_zh=f"Qwen3-ASR(CPU) + OmniASR-CTC-1B + Hy-MT3-7B-IQ3 (ngl=99) + {tts_label} {lang_zh}人声",
+                summary_formula=f"Qwen3-ASR(CPU) + OmniASR-CTC-1B + Hy-MT3-7B-IQ3 (ngl=99) + {tts_label}",
                 peer_asr_primary=peer_omni_1b,
-                user_asr=user_asr,
-                mt=make_mt_7b_iq3(n_gpu_layers=99),
-                tts=tts,
-            ),
-            build_recipe(
-                tier=QualityTier.BALANCED,
-                tier_name_zh="均衡推荐",
-                scenario=UsageScenario.BIDIRECTIONAL,
-                description_zh=f"Qwen3-ASR(CPU) + OmniASR-300M + Hy-MT3-7B-IQ3 (ngl=99) + {tts_label} {lang_zh}人声",
-                summary_formula=f"Qwen3-ASR(CPU) + OmniASR-300M + Hy-MT3-7B-IQ3 (ngl=99) + {tts_label}",
-                peer_asr_primary=peer_omni_300m,
                 user_asr=user_asr,
                 mt=make_mt_7b_iq3(n_gpu_layers=99),
                 tts=tts,
@@ -491,9 +478,9 @@ def build_omniasr_primary_recipes(
                 tier=QualityTier.LITE,
                 tier_name_zh="省显存轻快",
                 scenario=UsageScenario.BIDIRECTIONAL,
-                description_zh=f"Qwen3-ASR(CPU) + OmniASR-300M + Hy-MT3-1.8B (ngl=99) + {tts_label}，6GB 显存流畅运行",
-                summary_formula=f"Qwen3-ASR(CPU) + OmniASR-300M + Hy-MT3-1.8B (ngl=99) + {tts_label}",
-                peer_asr_primary=peer_omni_300m,
+                description_zh=f"Qwen3-ASR(CPU) + OmniASR-CTC-1B + Hy-MT3-1.8B (ngl=99) + {tts_label}，4GB 显存流畅运行",
+                summary_formula=f"Qwen3-ASR(CPU) + OmniASR-CTC-1B + Hy-MT3-1.8B (ngl=99) + {tts_label}",
+                peer_asr_primary=peer_omni_1b,
                 user_asr=user_asr,
                 mt=make_mt_1_8b(n_gpu_layers=99),
                 tts=tts,

@@ -38,7 +38,6 @@ _TIER_ZH_MAP: dict[str, str] = {
     "low_vram": "省显存档",
     "cpu_fallback": "CPU 备用",
     "ultra": "旗舰极准",
-    "balanced": "均衡推荐",
     "lite": "省显存轻快",
 }
 
@@ -119,7 +118,11 @@ class SetupWizardDialog(QDialog):
             plan = plan_scenario(
                 self._remote_lang,
                 self._scenario,
-                requested_tier=self._config.quality_tier,
+                requested_tier=(
+                    "auto"
+                    if str(self._config.quality_tier or "").strip().lower() == "balanced"
+                    else self._config.quality_tier
+                ),
                 local_lang=self._local_lang,
             )
             return [resolve_model_status(k) for k in plan.required_model_keys]
@@ -354,7 +357,11 @@ class SetupWizardDialog(QDialog):
             local_lang=self._local_lang,
             remote_lang=self._remote_lang,
             scenario=self._scenario,
-            quality_tier=self._config.quality_tier,
+            quality_tier=(
+                "auto"
+                if str(self._config.quality_tier or "").strip().lower() == "balanced"
+                else self._config.quality_tier
+            ),
             parent=self,
         )
         dlg.models_updated.connect(self.refresh_model_table)

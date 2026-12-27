@@ -873,7 +873,7 @@ class HyMT2Translator:
         model_path: Path | str | None = None,
         model_key: str | None = None,
         n_gpu_layers: int | None = None,
-        ctx_size: int = 1024,
+        ctx_size: int = 768,
         threads: int = 4,
         kv_cache_type: str = "q8_0",
         flash_attn: bool = True,

@@ -145,13 +145,13 @@ jobs:
 
           $llamaTag = "${{ steps.llama.outputs.tag }}"
           $notesLines = @(
-            "## 通话翻译（CallTranslator）$tag — Hy-MT3 旗舰翻译升级 · 28 语种独立包 · 纯 ONNX 轻外壳",
+            "## 通话翻译（CallTranslator）$tag — 2× 极速双路识别 · 显存再降 1.1 GB · 极简两档架构",
             "",
-            "### 本版亮点（v0.4.1）",
-            "- **主线翻译引擎全面升级至 `Hy-MT3`**：旗舰/均衡档升级至 **`Hy-MT3-7B-IQ3_XXS`**（仅 2.99 GiB 显存，搭载官方 `P2a` 个性化双路融合模板，大幅减少口语同音错字误译且零前缀泄露），低显存轻快档升级至 **`Hy-MT3-1.8B-Q8_0`**（1.85 GiB 显存），6~8 GB 显卡即可满速跑通全 GPU (`ngl=99`) 旗舰档（双路 ASR + 7B 仅约 4.4 GB）！",
-            "- **三大固定使用场景 + 28 个严格隔离的独立语言包**：支持 **「双向通话」**、**「仅译对方」**、**「仅译我说的话」**，涵盖中文 + 27 种外语（缅/英/泰/越/日/韩/印尼/俄/法/德/西/葡/意/荷/波/捷/土/阿/印地/波斯/乌/希伯来/孟加拉/乌尔都/泰米尔/马来/菲律宾），每语种独立 VAD 语序保护、术语表与文本规则互不干扰。",
-            "- **Qwen3-ASR 纯 CPU 0 显存 + 显存感知防误锁**：主中文/多语种 ASR 运行于纯 CPU（0 MiB 显存、~380ms 热响应），释放 1.6 GB 显存；通话运行中冻结初始可用显存预算，不再因自身模型已加载而误报显存不足。",
-            "- **自适应语速/底噪 VAD 与 Windows Job Object 零孤儿进程**：增强快速口语与配乐场景的精准断句，子进程（`llama-server` / `crispasr`）绑定 Windows Job Object，关闭即自动彻底释放显存与进程，零 PyTorch、零国产云端/依赖、严禁 `fireredpunc`（ONNX Runtime DirectML + llama.cpp Vulkan ``$llamaTag``，便携壳约 **$portableMB MB**）。",
+            "### 本版亮点（v0.4.2）",
+            '- **极速低显存 `OmniASR-CTC-1B-v2` 全面替换旧版 `OmniASR-LLM`**：下载体积直降 52%（仅 **659 MB**），实测识别延迟从 836ms 骤降至 **47~110ms（7× 提速）**、端到端总延迟缩短至 **0.48~0.86s（2× 提速）**，单路显存暴降超 1.1 GB，并强制启用 `GGML_VK_DISABLE_F16=1` 保障全语种 Vulkan 稳定无溢出。',
+            '- **`llama-server` 显存精调（L2 黄金参数）**：启用 `-c 768 -b 256 -ub 128 --no-warmup -fit off -cram 128`，实测零精度损失下再省 **400~590 MiB** 显存；缅语双路旗舰档总显存压至 **约 4.0 GB（`3.64 GiB` 空载 / `4.37 GiB` 连续长句峰值）**，6~8 GB 主流显卡留足余量。',
+            '- **全线极简两档位（旗舰极准 / 省显存轻快）**：精简冗余中间档位、彻底告别同语种重复下载多套 ASR 模型，旧版 `balanced` 配置自动无感迁移至 `auto` 最高安全档。',
+            "- **启动失败原子回滚 & 缅语发音零报错兜底**：启动前 5ms 内预检缺失模型（绝不先加载 3 GB 翻译模型再报错），任何启动异常自动彻底卸载已加载引擎释放显存；缅语未下载 F5 拟真音色时自动无缝回退已缓存的 MMS CPU 发音（零 PyTorch、零国产云端/依赖、严禁 ``fireredpunc``，ONNX Runtime DirectML + llama.cpp Vulkan ``$llamaTag``，便携壳约 **$portableMB MB**）。",
             "",
             "### 下载说明",
             "1. **首次使用**：下载下方的 **``CallTranslator-v$ver-portable-nomodel.zip``**，解压后双击 ``Launch_CallTranslator.bat`` 即可。",

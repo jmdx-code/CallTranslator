@@ -31,7 +31,7 @@ from ..audio.playback import PlaybackController
 from ..audio.vad import TwoStageSileroVAD
 from ..core.compliance import configure_offline_env, install_f5_stubs
 from ..core.config import AppConfig, get_user_data_dir
-from ..core.model_paths import all_required_models_cached, resolve_model_status
+from ..core.model_paths import ALL_MODEL_SPECS, all_required_models_cached, resolve_model_status
 from ..core.types import (
     AudioDeviceInfo,
     Direction,
@@ -51,6 +51,8 @@ from ..core.types import (
 from ..core.vram import GpuVramInfo, probe_gpu_vram
 from ..engines.chinese_asr import ChineseASREngine, Qwen3ASREngine, can_use_qwen3_asr
 from ..engines.crisp_asr import CrispOmniASREngine, can_use_crisp_asr
+from ..engines.f5_onnx_tts import can_use_f5_onnx
+from ..engines.mms_onnx_tts import can_use_mms_onnx
 from ..engines.multilingual_tts import MultilingualTTSEngine
 from ..engines.myanmar_asr_onnx import MyanmarASROnnxEngine, resolve_myanmar_asr_onnx_dir
 from ..engines.translator import AsymmetricTranslator, HyMT2Translator, ZhToMyResult, can_use_hy_mt2
@@ -60,6 +62,20 @@ from ..languages.planner import plan_scenario
 from ..languages.registry import get_language_pack, get_language_profile, get_rule_pack
 from ..text.echo_guard import EchoGuard
 from ..text.glossary import GlossaryStore
+
+
+@dataclass(slots=True)
+class PlanModelPreflight:
+    """Fast pre-start model availability & graceful-fallback check result."""
+
+    missing_keys: tuple[str, ...] = ()
+    missing_names_zh: tuple[str, ...] = ()
+    fallback_notices_zh: tuple[str, ...] = ()
+    use_my_mms_fallback: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return len(self.missing_keys) == 0
 
 
 @dataclass(slots=True)
@@ -318,6 +334,11 @@ class TranslationSession:
         loc = (local_lang or self.local_lang).strip().lower() or "zh"
         scen = normalize_usage_scenario(scenario if scenario is not None else self.usage_scenario)
         req_tier = self.config.quality_tier if requested_tier is None else requested_tier
+        req_norm = (
+            req_tier.value if isinstance(req_tier, QualityTier) else str(req_tier or "auto").strip().lower()
+        )
+        if req_norm == "balanced":
+            req_tier = "auto"
         return plan_scenario(
             rem,
             scen,
@@ -472,6 +493,129 @@ class TranslationSession:
         except TypeError:
             return bool(all_required_models_cached(tier))
 
+    def check_plan_models_ready(
+        self,
+        plan: ScenarioExecutionPlan | None = None,
+        *,
+        force_cpu: bool = False,
+    ) -> PlanModelPreflight:
+        """Fast pre-start availability check for the active ScenarioExecutionPlan.
+
+        Runs BEFORE loading any heavy GPU models so missing artifacts fail fast
+        with zero VRAM allocated, and detects safe cached fallbacks (such as
+        falling back from missing F5-Myanmar ONNX to cached MMS-Myanmar ONNX).
+        """
+        active_plan = plan or self.compute_execution_plan()
+        recipe = active_plan.selected_recipe
+        loc_lang = self.local_lang
+        rem_lang = self.remote_lang
+        loc_prof = get_language_profile(loc_lang)
+        rem_prof = get_language_profile(rem_lang)
+        has_gpu = (not force_cpu) and has_gpu_accelerator()
+
+        missing_keys: list[str] = []
+        missing_names: list[str] = []
+        fallback_notices: list[str] = []
+        use_my_mms_fallback = False
+
+        def _add_missing(key: str) -> None:
+            k = (key or "").strip()
+            if not k or k in missing_keys:
+                return
+            missing_keys.append(k)
+            spec = ALL_MODEL_SPECS.get(k)
+            zh_name = (spec.zh_name if spec and spec.zh_name else (spec.description if spec else k)) or k
+            missing_names.append(zh_name)
+
+        def _myanmar_asr_ready() -> bool:
+            if resolve_model_status("myanmar_asr_onnx").is_ready:
+                return True
+            try:
+                resolve_myanmar_asr_onnx_dir(None)
+                return True
+            except Exception:
+                return False
+
+        # 1. Peer ASR primary (secondary Dual-ASR is optional/degradable at runtime)
+        if active_plan.load_peer_asr and self._myanmar_asr is None:
+            p_spec = recipe.peer_asr_primary
+            p_backend = p_spec.backend if p_spec is not None else rem_prof.asr_backend
+            if p_backend in ("myanmar_asr_onnx", "myanmar_conformer_ctc"):
+                if not _myanmar_asr_ready():
+                    _add_missing("myanmar_asr_onnx")
+            elif p_backend == "crisp_omniasr" and p_spec is not None:
+                if not can_use_crisp_asr(model_key=p_spec.model_key):
+                    if not resolve_model_status("crispasr_runtime").is_ready:
+                        _add_missing("crispasr_runtime")
+                    if p_spec.model_key and not resolve_model_status(p_spec.model_key).is_ready:
+                        _add_missing(p_spec.model_key)
+            elif p_backend == "qwen3_asr" or (p_spec is not None and p_spec.model_key == "qwen3_asr_0_6b_gguf"):
+                if not (self._chinese_asr is not None and isinstance(self._chinese_asr, Qwen3ASREngine)):
+                    if not can_use_qwen3_asr() and not resolve_model_status("qwen3_asr_0_6b_gguf").is_ready:
+                        _add_missing("qwen3_asr_0_6b_gguf")
+            elif p_spec is not None and p_spec.model_key:
+                if not resolve_model_status(p_spec.model_key).is_ready:
+                    _add_missing(p_spec.model_key)
+
+        # 2. User ASR
+        if active_plan.load_user_asr and self._chinese_asr is None:
+            u_spec = recipe.user_asr
+            if loc_prof.asr_backend == "myanmar_conformer_ctc":
+                if not _myanmar_asr_ready():
+                    _add_missing("myanmar_asr_onnx")
+            elif u_spec is not None and u_spec.model_key == "qwen3_asr_0_6b_gguf":
+                if not can_use_qwen3_asr() and not resolve_model_status("qwen3_asr_0_6b_gguf").is_ready:
+                    _add_missing("qwen3_asr_0_6b_gguf")
+            elif u_spec is not None and u_spec.model_key:
+                if not resolve_model_status(u_spec.model_key).is_ready:
+                    _add_missing(u_spec.model_key)
+
+        # 3. Translator
+        if self._translator is None:
+            desired_mt_key = recipe.mt.model_key
+            if can_use_hy_mt2(model_key=desired_mt_key):
+                pass
+            elif desired_mt_key != "hy_mt3_1_8b_gguf" and can_use_hy_mt2(model_key="hy_mt3_1_8b_gguf"):
+                fallback_notices.append("未下载旗舰翻译模型，已自动使用已缓存的 Hy-MT3 1.8B 翻译模型")
+            else:
+                _add_missing(desired_mt_key)
+
+        # 4. Target TTS
+        if active_plan.load_tts and self._tts is None:
+            tts_spec = recipe.tts
+            if rem_lang == "my":
+                wants_mms = (
+                    force_cpu
+                    or not has_gpu
+                    or (tts_spec is not None and tts_spec.backend in ("mms_onnx", "mms", "mms_tts"))
+                )
+                mms_ready = can_use_mms_onnx("my")
+                if wants_mms:
+                    if not mms_ready:
+                        _add_missing("mms_tts_mya_onnx")
+                else:
+                    f5_ready = can_use_f5_onnx()
+                    if f5_ready:
+                        pass
+                    elif mms_ready:
+                        use_my_mms_fallback = True
+                        fallback_notices.append("未下载 F5 拟真音色，已自动使用已缓存的 MMS 语音合成")
+                    else:
+                        _add_missing((tts_spec.model_key if tts_spec and tts_spec.model_key else "") or "f5_myanmar_onnx")
+            elif tts_spec is not None and tts_spec.model_key:
+                tts_ready = resolve_model_status(tts_spec.model_key).is_ready
+                if not tts_ready and tts_spec.backend in ("mms", "mms_onnx", "mms_tts"):
+                    tts_ready = can_use_mms_onnx(rem_lang)
+                if not tts_ready:
+                    _add_missing(tts_spec.model_key)
+
+        return PlanModelPreflight(
+            missing_keys=tuple(missing_keys),
+            missing_names_zh=tuple(missing_names),
+            fallback_notices_zh=tuple(fallback_notices),
+            use_my_mms_fallback=use_my_mms_fallback,
+        )
+
     def load_models(
         self,
         tier: ModelTier | None = None,
@@ -502,9 +646,14 @@ class TranslationSession:
         elif force_cpu:
             req_qt = QualityTier.LITE.value
         elif tier == ModelTier.LOW_VRAM and self.config.quality_tier == "auto":
-            req_qt = QualityTier.BALANCED.value
+            req_qt = QualityTier.LITE.value
         else:
             req_qt = self.config.quality_tier
+        req_qt_norm = (
+            req_qt.value if isinstance(req_qt, QualityTier) else str(req_qt or "auto").strip().lower()
+        )
+        if req_qt_norm == "balanced":
+            req_qt = "auto"
 
         plan_avail_vram = 0 if force_cpu else available_vram_mib
         plan = plan_scenario(
@@ -570,6 +719,14 @@ class TranslationSession:
         whisper_key = "turbo" if target_tier == ModelTier.FLAGSHIP else "small"
         tts_steps = self.config.effective_tts_steps()
 
+        # Fail fast BEFORE loading any heavy GPU models if required artifacts are missing
+        preflight = self.check_plan_models_ready(plan, force_cpu=force_cpu)
+        if not preflight.ok:
+            missing_desc = "、".join(preflight.missing_names_zh)
+            raise FileNotFoundError(
+                f"缺少启动必需模型：{missing_desc}。请先在「模型中心」下载后再启动（未加载任何 GPU 模型）。"
+            )
+
         self._emit_diagnostic(
             "models",
             f"Loading [{target_scenario.value} / {plan.selected_tier}] "
@@ -578,175 +735,223 @@ class TranslationSession:
         if plan.was_downgraded and plan.downgrade_reason:
             self._emit_diagnostic("vram_guard", plan.downgrade_reason)
 
-        # 1. Peer ASR Primary (Direction B: ONLY in bidirectional / listen_only)
-        if plan.load_peer_asr and self._myanmar_asr is None:
-            p_spec = recipe.peer_asr_primary
-            p_backend = p_spec.backend if p_spec is not None else rem_prof.asr_backend
-            if p_spec is not None:
-                p_dev = "cpu" if (not has_gpu or str(p_spec.device).lower() == "cpu") else "cuda"
-            else:
-                p_dev = "cpu" if (not has_gpu or p_backend == "qwen3_asr") else "cuda"
-            if p_backend in ("myanmar_asr_onnx", "myanmar_conformer_ctc"):
-                try:
-                    onnx_dir = resolve_myanmar_asr_onnx_dir(None)
-                    self._myanmar_asr = MyanmarASROnnxEngine(model_dir=onnx_dir, device=p_dev)
-                except FileNotFoundError:
-                    from ..engines.myanmar_asr import MyanmarASREngine
+        engine_attrs = ("_chinese_asr", "_myanmar_asr", "_peer_asr_secondary", "_translator", "_tts")
+        pre_existing_attrs = {attr for attr in engine_attrs if getattr(self, attr, None) is not None}
 
-                    self._myanmar_asr = MyanmarASREngine(device=p_dev)
-            elif p_backend == "crisp_omniasr" and p_spec is not None and can_use_crisp_asr(model_key=p_spec.model_key):
-                self._myanmar_asr = CrispOmniASREngine(
-                    model_key=p_spec.model_key,
-                    device=p_dev,
-                    default_lang=rem_lang,
-                    crisp_lang_arg=p_spec.crisp_lang_arg,
-                )
-            elif self._chinese_asr is not None and isinstance(self._chinese_asr, Qwen3ASREngine):
-                self._myanmar_asr = self._chinese_asr
-            elif can_use_qwen3_asr():
-                self._myanmar_asr = Qwen3ASREngine(device=p_dev)
-            elif rem_lang == "zh":
-                self._myanmar_asr = ChineseASREngine(
-                    tier_or_model=whisper_key,
-                    device=p_dev,
-                    initial_prompt=self.config.chinese_asr_initial_prompt,
-                    hotwords=self.config.chinese_asr_hotwords,
-                )
-            else:
-                self._myanmar_asr = Qwen3ASREngine(device=p_dev)
-
-        # 1b. Peer ASR Secondary for Dual-ASR Parallel Execution (e.g. CrispOmniASREngine on GPU)
-        if plan.load_peer_asr and plan.uses_dual_asr and self._peer_asr_secondary is None:
-            sec_spec = recipe.peer_asr_secondary
-            if sec_spec is not None and sec_spec.backend == "crisp_omniasr":
-                sec_dev = "cpu" if (not has_gpu or sec_spec.device == "cpu") else "cuda"
-                if can_use_crisp_asr(model_key=sec_spec.model_key):
+        try:
+            # 1. Peer ASR Primary (Direction B: ONLY in bidirectional / listen_only)
+            if plan.load_peer_asr and self._myanmar_asr is None:
+                p_spec = recipe.peer_asr_primary
+                p_backend = p_spec.backend if p_spec is not None else rem_prof.asr_backend
+                if p_spec is not None:
+                    p_dev = "cpu" if (not has_gpu or str(p_spec.device).lower() == "cpu") else "cuda"
+                else:
+                    p_dev = "cpu" if (not has_gpu or p_backend == "qwen3_asr") else "cuda"
+                if p_backend in ("myanmar_asr_onnx", "myanmar_conformer_ctc"):
                     try:
-                        self._peer_asr_secondary = CrispOmniASREngine(
-                            model_key=sec_spec.model_key,
-                            device=sec_dev,
-                            default_lang=rem_lang,
-                            crisp_lang_arg=sec_spec.crisp_lang_arg,
-                        )
-                        self._emit_diagnostic(
-                            "models",
-                            f"Dual-ASR ready: secondary CrispOmniASR ({sec_spec.model_key}, {sec_spec.crisp_lang_arg})",
-                        )
-                    except Exception as sec_exc:
+                        onnx_dir = resolve_myanmar_asr_onnx_dir(None)
+                        self._myanmar_asr = MyanmarASROnnxEngine(model_dir=onnx_dir, device=p_dev)
+                    except FileNotFoundError:
+                        from ..engines.myanmar_asr import MyanmarASREngine
+
+                        self._myanmar_asr = MyanmarASREngine(device=p_dev)
+                elif p_backend == "crisp_omniasr" and p_spec is not None and can_use_crisp_asr(model_key=p_spec.model_key):
+                    self._myanmar_asr = CrispOmniASREngine(
+                        model_key=p_spec.model_key,
+                        device=p_dev,
+                        default_lang=rem_lang,
+                        crisp_lang_arg=p_spec.crisp_lang_arg,
+                    )
+                elif self._chinese_asr is not None and isinstance(self._chinese_asr, Qwen3ASREngine):
+                    self._myanmar_asr = self._chinese_asr
+                elif can_use_qwen3_asr():
+                    self._myanmar_asr = Qwen3ASREngine(device=p_dev)
+                elif rem_lang == "zh":
+                    self._myanmar_asr = ChineseASREngine(
+                        tier_or_model=whisper_key,
+                        device=p_dev,
+                        initial_prompt=self.config.chinese_asr_initial_prompt,
+                        hotwords=self.config.chinese_asr_hotwords,
+                    )
+                else:
+                    self._myanmar_asr = Qwen3ASREngine(device=p_dev)
+
+            # 1b. Peer ASR Secondary for Dual-ASR Parallel Execution (e.g. CrispOmniASREngine on GPU)
+            if plan.load_peer_asr and plan.uses_dual_asr and self._peer_asr_secondary is None:
+                sec_spec = recipe.peer_asr_secondary
+                if sec_spec is not None and sec_spec.backend == "crisp_omniasr":
+                    sec_dev = "cpu" if (not has_gpu or sec_spec.device == "cpu") else "cuda"
+                    if can_use_crisp_asr(model_key=sec_spec.model_key):
+                        try:
+                            self._peer_asr_secondary = CrispOmniASREngine(
+                                model_key=sec_spec.model_key,
+                                device=sec_dev,
+                                default_lang=rem_lang,
+                                crisp_lang_arg=sec_spec.crisp_lang_arg,
+                            )
+                            self._emit_diagnostic(
+                                "models",
+                                f"Dual-ASR ready: secondary CrispOmniASR ({sec_spec.model_key}, {sec_spec.crisp_lang_arg})",
+                            )
+                        except Exception as sec_exc:
+                            self._emit_diagnostic(
+                                "warning",
+                                f"Dual-ASR secondary CrispOmniASR unavailable ({sec_exc}); continuing with primary ASR.",
+                            )
+                    else:
                         self._emit_diagnostic(
                             "warning",
-                            f"Dual-ASR secondary CrispOmniASR unavailable ({sec_exc}); continuing with primary ASR.",
+                            f"Dual-ASR secondary artifact ({sec_spec.model_key}) not downloaded yet; using primary ASR only.",
                         )
+
+            # 2. User ASR (Direction A: ONLY in bidirectional / speak_only; shares Qwen3 when both sides use it)
+            if plan.load_user_asr and self._chinese_asr is None:
+                u_spec = recipe.user_asr
+                if u_spec is not None:
+                    u_dev = "cpu" if (not has_gpu or str(u_spec.device).lower() == "cpu") else "cuda"
                 else:
-                    self._emit_diagnostic(
-                        "warning",
-                        f"Dual-ASR secondary artifact ({sec_spec.model_key}) not downloaded yet; using primary ASR only.",
+                    u_dev = "cpu" if (not has_gpu or loc_prof.asr_backend == "qwen3_asr") else "cuda"
+                if loc_prof.asr_backend == "myanmar_conformer_ctc":
+                    try:
+                        onnx_dir = resolve_myanmar_asr_onnx_dir(None)
+                        self._chinese_asr = MyanmarASROnnxEngine(model_dir=onnx_dir, device=u_dev)
+                    except FileNotFoundError:
+                        from ..engines.myanmar_asr import MyanmarASREngine
+
+                        self._chinese_asr = MyanmarASREngine(device=u_dev)
+                elif (
+                    plan.load_peer_asr
+                    and isinstance(self._myanmar_asr, Qwen3ASREngine)
+                    and loc_prof.asr_backend == "qwen3_asr"
+                ):
+                    self._emit_diagnostic("models", "Sharing single Qwen3-ASR-0.6B-Q8_0 instance across both directions.")
+                    self._chinese_asr = self._myanmar_asr
+                elif can_use_qwen3_asr():
+                    self._emit_diagnostic("models", f"Using Qwen3-ASR-0.6B-Q8_0 GGUF (device={u_dev}) for User ASR ({loc_lang}).")
+                    self._chinese_asr = Qwen3ASREngine(
+                        device=u_dev,
+                        initial_prompt=self.config.chinese_asr_initial_prompt,
+                        hotwords=self.config.chinese_asr_hotwords,
+                    )
+                else:
+                    self._chinese_asr = ChineseASREngine(
+                        tier_or_model=whisper_key,
+                        device=u_dev,
+                        initial_prompt=self.config.chinese_asr_initial_prompt,
+                        hotwords=self.config.chinese_asr_hotwords,
                     )
 
-        # 2. User ASR (Direction A: ONLY in bidirectional / speak_only; shares Qwen3 when both sides use it)
-        if plan.load_user_asr and self._chinese_asr is None:
-            u_spec = recipe.user_asr
-            if u_spec is not None:
-                u_dev = "cpu" if (not has_gpu or str(u_spec.device).lower() == "cpu") else "cuda"
-            else:
-                u_dev = "cpu" if (not has_gpu or loc_prof.asr_backend == "qwen3_asr") else "cuda"
-            if loc_prof.asr_backend == "myanmar_conformer_ctc":
-                try:
-                    onnx_dir = resolve_myanmar_asr_onnx_dir(None)
-                    self._chinese_asr = MyanmarASROnnxEngine(model_dir=onnx_dir, device=u_dev)
-                except FileNotFoundError:
-                    from ..engines.myanmar_asr import MyanmarASREngine
+            # 3. Translator (Hy-MT3-7B-IQ3 or Hy-MT3-1.8B with exact planner -ngl & KV Q8_0)
+            if self._translator is None:
+                mt_spec = recipe.mt
+                desired_mt_key = mt_spec.model_key
+                chosen_mt_key: str | None = None
+                if can_use_hy_mt2(model_key=desired_mt_key):
+                    chosen_mt_key = desired_mt_key
+                elif desired_mt_key != "hy_mt3_1_8b_gguf" and can_use_hy_mt2(model_key="hy_mt3_1_8b_gguf"):
+                    chosen_mt_key = "hy_mt3_1_8b_gguf"
+                    self._emit_diagnostic(
+                        "warning",
+                        f"Planned MT '{desired_mt_key}' not cached yet; falling back to 'hy_mt3_1_8b_gguf'.",
+                    )
 
-                    self._chinese_asr = MyanmarASREngine(device=u_dev)
-            elif (
-                plan.load_peer_asr
-                and isinstance(self._myanmar_asr, Qwen3ASREngine)
-                and loc_prof.asr_backend == "qwen3_asr"
-            ):
-                self._emit_diagnostic("models", "Sharing single Qwen3-ASR-0.6B-Q8_0 instance across both directions.")
-                self._chinese_asr = self._myanmar_asr
-            elif can_use_qwen3_asr():
-                self._emit_diagnostic("models", f"Using Qwen3-ASR-0.6B-Q8_0 GGUF (device={u_dev}) for User ASR ({loc_lang}).")
-                self._chinese_asr = Qwen3ASREngine(
-                    device=u_dev,
-                    initial_prompt=self.config.chinese_asr_initial_prompt,
-                    hotwords=self.config.chinese_asr_hotwords,
-                )
-            else:
-                self._chinese_asr = ChineseASREngine(
-                    tier_or_model=whisper_key,
-                    device=u_dev,
-                    initial_prompt=self.config.chinese_asr_initial_prompt,
-                    hotwords=self.config.chinese_asr_hotwords,
-                )
+                if chosen_mt_key is not None:
+                    mt_ngl = 0 if (not has_gpu or mt_spec.n_gpu_layers == 0) else mt_spec.n_gpu_layers
+                    mt_dev = "cpu" if mt_ngl == 0 else "cuda"
+                    self._emit_diagnostic(
+                        "models",
+                        f"Using {chosen_mt_key} (ngl={mt_ngl}, kv={mt_spec.kv_cache_type}) for {loc_lang}<->{rem_lang} MT.",
+                    )
+                    self._translator = HyMT2Translator(
+                        device=mt_dev,
+                        model_key=chosen_mt_key,
+                        n_gpu_layers=mt_ngl,
+                        ctx_size=mt_spec.ctx_size,
+                        kv_cache_type=mt_spec.kv_cache_type,
+                    )
+                else:
+                    self._translator = AsymmetricTranslator(device=default_device)
 
-        # 3. Translator (Hy-MT3-7B-IQ3 or Hy-MT3-1.8B with exact planner -ngl & KV Q8_0)
-        if self._translator is None:
-            mt_spec = recipe.mt
-            desired_mt_key = mt_spec.model_key
-            chosen_mt_key: str | None = None
-            if can_use_hy_mt2(model_key=desired_mt_key):
-                chosen_mt_key = desired_mt_key
-            elif desired_mt_key != "hy_mt3_1_8b_gguf" and can_use_hy_mt2(model_key="hy_mt3_1_8b_gguf"):
-                chosen_mt_key = "hy_mt3_1_8b_gguf"
-                self._emit_diagnostic(
-                    "warning",
-                    f"Planned MT '{desired_mt_key}' not cached yet; falling back to 'hy_mt3_1_8b_gguf'.",
-                )
-
-            if chosen_mt_key is not None:
-                mt_ngl = 0 if (not has_gpu or mt_spec.n_gpu_layers == 0) else mt_spec.n_gpu_layers
-                mt_dev = "cpu" if mt_ngl == 0 else "cuda"
-                self._emit_diagnostic(
-                    "models",
-                    f"Using {chosen_mt_key} (ngl={mt_ngl}, kv={mt_spec.kv_cache_type}) for {loc_lang}<->{rem_lang} MT.",
-                )
-                self._translator = HyMT2Translator(
-                    device=mt_dev,
-                    model_key=chosen_mt_key,
-                    n_gpu_layers=mt_ngl,
-                    ctx_size=mt_spec.ctx_size,
-                    kv_cache_type=mt_spec.kv_cache_type,
-                )
-            else:
-                self._translator = AsymmetricTranslator(device=default_device)
-
-        # 4. Target TTS (Direction A output: ONLY in bidirectional / speak_only)
-        if plan.load_tts and self._tts is None:
-            tts_spec = recipe.tts
-            tts_prep = rem_pack.prepare_for_tts if rem_pack is not None else get_rule_pack(rem_lang).prepare_for_tts
-            if rem_lang == "my":
-                use_mms = (
-                    force_cpu
-                    or not has_gpu
-                    or (tts_spec is not None and tts_spec.backend in ("mms_onnx", "mms", "mms_tts"))
-                )
-                tts_backend = "mms" if use_mms else "f5"
-                tts_dev = "cpu" if use_mms else "cuda"
-                self._tts = MyanmarTTSEngine(
-                    backend=tts_backend,
-                    device=tts_dev,
-                    steps=tts_steps,
-                    cfg_strength=self.config.tts_cfg_strength,
-                    speed=self.config.tts_speed,
-                )
-                if tts_backend == "f5":
+            # 4. Target TTS (Direction A output: ONLY in bidirectional / speak_only)
+            if plan.load_tts and self._tts is None:
+                tts_spec = recipe.tts
+                tts_prep = rem_pack.prepare_for_tts if rem_pack is not None else get_rule_pack(rem_lang).prepare_for_tts
+                if rem_lang == "my":
+                    use_mms = (
+                        force_cpu
+                        or not has_gpu
+                        or (tts_spec is not None and tts_spec.backend in ("mms_onnx", "mms", "mms_tts"))
+                        or preflight.use_my_mms_fallback
+                    )
+                    if preflight.use_my_mms_fallback:
+                        self._emit_diagnostic(
+                            "tts_fallback",
+                            "未下载 F5 拟真音色，已自动使用已缓存的 MMS 语音合成",
+                        )
+                    tts_backend = "mms" if use_mms else "f5"
+                    tts_dev = "cpu" if use_mms else "cuda"
                     try:
-                        self._tts.synthesize("ပါ", steps=4)
-                    except Exception:
-                        pass
+                        self._tts = MyanmarTTSEngine(
+                            backend=tts_backend,
+                            device=tts_dev,
+                            steps=tts_steps,
+                            cfg_strength=self.config.tts_cfg_strength,
+                            speed=self.config.tts_speed,
+                        )
+                    except FileNotFoundError:
+                        if tts_backend == "f5" and can_use_mms_onnx("my"):
+                            self._emit_diagnostic(
+                                "tts_fallback",
+                                "未下载 F5 拟真音色，已自动使用已缓存的 MMS 语音合成",
+                            )
+                            tts_backend = "mms"
+                            self._tts = MyanmarTTSEngine(
+                                backend="mms",
+                                device="cpu",
+                                steps=tts_steps,
+                                cfg_strength=self.config.tts_cfg_strength,
+                                speed=self.config.tts_speed,
+                            )
+                        else:
+                            raise
+                    if tts_backend == "f5":
+                        try:
+                            self._tts.synthesize("ပါ", steps=4)
+                        except Exception:
+                            pass
+                else:
+                    tts_dev = "cpu" if (not has_gpu or (tts_spec is not None and tts_spec.device == "cpu")) else "cuda"
+                    self._tts = MultilingualTTSEngine(
+                        lang_code=rem_lang,
+                        tier=target_tier,
+                        device=tts_dev,
+                        steps=tts_steps,
+                        cfg_strength=self.config.tts_cfg_strength,
+                        speed=self.config.tts_speed,
+                        tts_spec=tts_spec,
+                        text_preprocessor=tts_prep,
+                    )
+        except Exception:
+            # Atomic rollback: NEVER leave partially loaded llama-server / crispasr engines leaked in VRAM
+            if not self._has_injected_engines:
+                self.unload_models()
             else:
-                tts_dev = "cpu" if (not has_gpu or (tts_spec is not None and tts_spec.device == "cpu")) else "cuda"
-                self._tts = MultilingualTTSEngine(
-                    lang_code=rem_lang,
-                    tier=target_tier,
-                    device=tts_dev,
-                    steps=tts_steps,
-                    cfg_strength=self.config.tts_cfg_strength,
-                    speed=self.config.tts_speed,
-                    tts_spec=tts_spec,
-                    text_preprocessor=tts_prep,
-                )
+                closed_ids: set[int] = set()
+                for attr in engine_attrs:
+                    if attr in pre_existing_attrs:
+                        continue
+                    eng = getattr(self, attr, None)
+                    if eng is not None:
+                        if id(eng) not in closed_ids:
+                            closed_ids.add(id(eng))
+                            try:
+                                eng.close()
+                            except Exception:
+                                pass
+                        setattr(self, attr, None)
+                gc.collect()
+                clear_torch_cache_if_loaded()
+            raise
 
         self._loaded_tier = target_tier
         self._loaded_mode = target_mode
@@ -866,9 +1071,9 @@ class TranslationSession:
         self.switch_scenario(new_mode)
 
     def switch_quality_tier(self, new_quality_tier: QualityTier | str) -> ScenarioExecutionPlan:
-        """Safely switch VRAM-aware quality tier ('auto' | 'ultra' | 'balanced' | 'lite') without OOM."""
+        """Safely switch VRAM-aware quality tier ('auto' | 'ultra' | 'lite') without OOM."""
         norm = new_quality_tier.value if isinstance(new_quality_tier, QualityTier) else str(new_quality_tier or "auto").strip().lower()
-        if norm not in ("auto", QualityTier.ULTRA.value, QualityTier.BALANCED.value, QualityTier.LITE.value):
+        if norm not in ("auto", QualityTier.ULTRA.value, QualityTier.LITE.value):
             norm = "auto"
 
         plan = self.compute_execution_plan(requested_tier=norm)
@@ -918,7 +1123,7 @@ class TranslationSession:
             new_tier = ModelTier(str(new_tier))
         qt_map = {
             ModelTier.FLAGSHIP: QualityTier.ULTRA.value,
-            ModelTier.LOW_VRAM: QualityTier.BALANCED.value,
+            ModelTier.LOW_VRAM: QualityTier.LITE.value,
             ModelTier.CPU_FALLBACK: QualityTier.LITE.value,
         }
         self.config.quality_tier = qt_map.get(new_tier, "auto")
@@ -1153,6 +1358,8 @@ class TranslationSession:
         try:
             self.load_models(self.config.model_tier)
         except Exception as exc:
+            if not self._has_injected_engines:
+                self.unload_models()
             self._set_state(PipelineState.ERROR, f"Model load failed: {exc}")
             self._emit_error(f"Model load failed: {exc}", exc)
             raise
@@ -1206,7 +1413,7 @@ class TranslationSession:
                 with self._audio_io_lock:
                     self._open_audio_streams()
             except Exception as exc:
-                self.stop()
+                self.stop(unload_models=True)
                 self._set_state(PipelineState.ERROR, f"Audio stream open failed: {exc}")
                 self._emit_error(f"Audio stream open failed: {exc}", exc)
                 raise

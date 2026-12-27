@@ -43,7 +43,7 @@ class FilipinoRulePack(LanguageRulePack):
 
 _TL_CRISP_ARG = "lang_1429"  # tgl_latn (FLORES id=1430 -> CrispASR idx=1429)
 _TL_ASR = make_qwen3_asr_spec("Filipino")
-_TL_OMNI_1B = make_crisp_omniasr_spec(_TL_CRISP_ARG, size="1b")
+_TL_OMNI_1B = make_crisp_omniasr_spec(_TL_CRISP_ARG)
 _ZH_USER_ASR = make_qwen3_asr_spec("Chinese")
 _TL_TTS = LanguageTtsSpec(
     backend="mms_onnx",
@@ -72,7 +72,7 @@ LANGUAGE_PACK = LanguagePack(
         vad_hangover_silence_ms=440,
         vad_max_utterance_ms=7200,
         status="production",
-        notes="东南亚语种：Qwen3-ASR（旗舰支持双路 OmniASR-1B 融合）+ Hy-MT3-7B + MMS-ONNX 0显存发音",
+        notes="东南亚语种：Qwen3-ASR（旗舰支持双路 OmniASR-CTC-1B 融合）+ Hy-MT3-7B + MMS-ONNX 0显存发音",
         espeak_lang="tl",
     ),
     vad_profile=LanguageVadProfile(

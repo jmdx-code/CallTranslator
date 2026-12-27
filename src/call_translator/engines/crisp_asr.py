@@ -176,12 +176,26 @@ OMNIASR_FLORES_LANG_IDS: dict[str, str] = {
 _LANG_IDX_RE = re.compile(r"^lang_\d+$")
 
 _OMNIASR_MODEL_FILES: dict[str, tuple[str, str]] = {
+    "ctc_1b": ("omniasr_ctc_1b_v2_gguf", "omniasr-ctc-1b-v2-q4_k.gguf"),
+    "omniasr_ctc_1b_v2_gguf": ("omniasr_ctc_1b_v2_gguf", "omniasr-ctc-1b-v2-q4_k.gguf"),
+    "ctc_300m": ("omniasr_ctc_300m_v2_gguf", "omniasr-ctc-300m-v2-q4_k.gguf"),
+    "omniasr_ctc_300m_v2_gguf": ("omniasr_ctc_300m_v2_gguf", "omniasr-ctc-300m-v2-q4_k.gguf"),
     "1b": ("omniasr_llm_1b_gguf", "omniasr-llm-1b-q4_k.gguf"),
     "omniasr_llm_1b_gguf": ("omniasr_llm_1b_gguf", "omniasr-llm-1b-q4_k.gguf"),
     "300m": ("omniasr_llm_300m_gguf", "omniasr-llm-300m-v2-q4_k.gguf"),
     "omniasr_llm_300m_gguf": ("omniasr_llm_300m_gguf", "omniasr-llm-300m-v2-q4_k.gguf"),
     "omniasr_llm_300m_v2_gguf": ("omniasr_llm_300m_gguf", "omniasr-llm-300m-v2-q4_k.gguf"),
 }
+
+
+def _detect_crisp_backend(model_path: Path, model_key: str = "") -> tuple[str, bool]:
+    """Return (crispasr --backend name, is_ctc) inferred from GGUF filename / model key."""
+    hint = f"{model_path.name} {model_key}".lower()
+    if "ctc" in hint:
+        if "300m" in hint:
+            return "omniasr-300m", True
+        return "omniasr", True
+    return "omniasr-llm", False
 
 _DEV_FORENSICS_ROOT = Path(
     r"C:\Users\jj\.gemini\antigravity\brain\3efdd658-6738-4ba8-bf6e-e137e5d98856\scratch\test3_forensics"
@@ -255,11 +269,11 @@ def resolve_crispasr_exe(app_root: Path | None = None) -> Path | None:
 
 
 def resolve_omniasr_model_path(
-    model_key: str = "omniasr_llm_1b_gguf",
+    model_key: str = "omniasr_ctc_1b_v2_gguf",
     model_path: Path | str | None = None,
     app_root: Path | None = None,
 ) -> Path:
-    """Resolve local OmniASR-LLM GGUF file path (1B or 300M-v2)."""
+    """Resolve local OmniASR GGUF file path (default: OmniASR-CTC-1B-v2 Q4_K; legacy LLM supported)."""
     if model_path is not None:
         p = Path(model_path)
         if p.is_file():
@@ -270,11 +284,13 @@ def resolve_omniasr_model_path(
                 return ggufs[0]
         raise FileNotFoundError(f"OmniASR GGUF model not found at {p}")
 
-    norm = (model_key or "omniasr_llm_1b_gguf").strip().lower()
-    canonical_key, fname = _OMNIASR_MODEL_FILES.get(norm, (norm, "omniasr-llm-1b-q4_k.gguf"))
+    norm = (model_key or "omniasr_ctc_1b_v2_gguf").strip().lower()
+    canonical_key, fname = _OMNIASR_MODEL_FILES.get(norm, (norm, "omniasr-ctc-1b-v2-q4_k.gguf"))
 
     try:
         resolved_dir = resolve_model_path(canonical_key, app_root=app_root)
+        if resolved_dir.is_file():
+            return resolved_dir
         cand = resolved_dir / fname
         if cand.is_file():
             return cand
@@ -284,7 +300,8 @@ def resolve_omniasr_model_path(
     except Exception:
         pass
 
-    models_root = (Path(app_root) / "models") if app_root is not None else get_models_dir()
+    root = Path(app_root) if app_root is not None else get_app_root()
+    models_root = (root / "models") if app_root is not None else get_models_dir()
     candidates: list[Path] = [
         models_root / canonical_key / fname,
         models_root / "omniasr_gguf" / fname,
@@ -292,6 +309,7 @@ def resolve_omniasr_model_path(
     if not getattr(sys, "frozen", False) and not is_strict_portable_mode():
         candidates.extend(
             [
+                root / "cache" / "v042_lab_models" / fname,
                 _DEV_FORENSICS_ROOT / "models" / "omniasr_llm_1b_gguf" / fname,
                 _DEV_FORENSICS_ROOT / "models" / "omniasr_llm_300m_v2_gguf" / fname,
             ]
@@ -305,7 +323,7 @@ def resolve_omniasr_model_path(
     )
 
 
-def can_use_crisp_asr(model_key: str = "omniasr_llm_1b_gguf", app_root: Path | None = None) -> bool:
+def can_use_crisp_asr(model_key: str = "omniasr_ctc_1b_v2_gguf", app_root: Path | None = None) -> bool:
     """Return True when both crispasr.exe and the requested OmniASR GGUF model are locally available."""
     try:
         if resolve_crispasr_exe(app_root=app_root) is None:
@@ -355,6 +373,9 @@ def _build_crisp_env(cache_dir: Path) -> dict[str, str]:
     cache_str = str(cache_dir)
     env["CRISPASR_CACHE_DIR"] = cache_str
     env["XDG_CACHE_HOME"] = cache_str
+    # Unconditionally disable Vulkan FP16 matmul so 48-layer OmniASR-CTC-1B never overflows to 0 tokens
+    # (runs at ~79.6x realtime / ~107ms warm HTTP with ~883 MiB Dedicated VRAM on RTX 4060).
+    env["GGML_VK_DISABLE_F16"] = "1"
     # Explicitly prevent any implicit network/punctuation downloads
     env["HF_HUB_OFFLINE"] = "1"
     env["HF_HUB_DISABLE_TELEMETRY"] = "1"
@@ -487,7 +508,7 @@ class CrispOmniASREngine:
     def __init__(
         self,
         *,
-        model_key: str = "omniasr_llm_1b_gguf",
+        model_key: str = "omniasr_ctc_1b_v2_gguf",
         model_path: Path | str | None = None,
         crisp_exe: Path | str | None = None,
         device: str = "cuda",
@@ -504,6 +525,7 @@ class CrispOmniASREngine:
         self.crisp_exe = exe
         self.model_key = str(model_key)
         self.model_path = resolve_omniasr_model_path(model_key=model_key, model_path=model_path)
+        self.backend, self._is_ctc = _detect_crisp_backend(self.model_path, self.model_key)
         self.device = "cpu" if str(device).strip().lower() == "cpu" else "vulkan"
         self.default_lang = (default_lang or "my").strip().lower()
         self.default_lang_arg = (
@@ -553,19 +575,28 @@ class CrispOmniASREngine:
                 pass
 
     def _build_base_flags(self, lang_arg: str) -> list[str]:
+        # Pass basename `-m <filename>` with `cwd=model_path.parent` so Windows non-ASCII parent dirs
+        # never fail C `fopen()` inside crispasr.exe.
         flags = [
             "--backend",
-            "omniasr-llm",
+            self.backend,
             "-m",
-            str(self.model_path),
-            "-l",
-            lang_arg,
-            "--no-punctuation",  # HARD COMPLIANCE: NEVER run or download fireredpunc!
-            "--cache-dir",
-            str(self.cache_dir),
-            "-t",
-            str(self.threads),
+            self.model_path.name,
         ]
+        if self._is_ctc:
+            # Multilingual CTC uses a shared 10,288-token vocab; disable Whisper LID lookup completely.
+            flags.extend(["-l", "auto", "--lid-backend", "off"])
+        else:
+            flags.extend(["-l", lang_arg, "-n", "160", "-ck", "12", "-mc", "0"])
+        flags.extend(
+            [
+                "--no-punctuation",  # HARD COMPLIANCE: NEVER run or download fireredpunc!
+                "--cache-dir",
+                str(self.cache_dir),
+                "-t",
+                str(self.threads),
+            ]
+        )
         if self.device == "cpu":
             flags.append("-ng")
         else:
@@ -592,7 +623,7 @@ class CrispOmniASREngine:
         self._stderr_tail.clear()
         proc = subprocess.Popen(
             cmd,
-            cwd=str(self.crisp_exe.parent),
+            cwd=str(self.model_path.parent),
             env=self._env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -642,17 +673,15 @@ class CrispOmniASREngine:
                 pass
 
     def _ensure_server_lang_locked(self, lang_arg: str) -> None:
-        """Ensure persistent crispasr --server is bound to `lang_arg`.
+        """Ensure persistent crispasr --server is running (and bound to `lang_arg` for LLM models).
 
-        crispasr --server locks OmniASR's FLORES lang token to its startup `-l` flag,
-        so switching languages cleanly restarts the persistent server on the new `-l`.
+        Multilingual CTC (`--backend omniasr` / `omniasr-300m`) is language-agnostic across all
+        1,600+ languages so no restart is needed on language switch; legacy `omniasr-llm` locks
+        its FLORES lang token at startup so switching languages cleanly restarts the server.
         """
-        if (
-            self._proc is not None
-            and self._proc.poll() is None
-            and self._server_lang_arg == lang_arg
-        ):
-            return
+        if self._proc is not None and self._proc.poll() is None:
+            if self._is_ctc or self._server_lang_arg == lang_arg:
+                return
         self._stop_server()
         self._start_server(lang_arg=lang_arg, startup_timeout_s=self._startup_timeout_s)
 
@@ -733,7 +762,7 @@ class CrispOmniASREngine:
 
             res = subprocess.run(
                 cmd,
-                cwd=str(self.crisp_exe.parent),
+                cwd=str(self.model_path.parent),
                 env=self._env,
                 capture_output=True,
                 text=True,

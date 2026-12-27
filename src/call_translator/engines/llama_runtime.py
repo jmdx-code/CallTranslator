@@ -186,13 +186,18 @@ class ManagedLlamaServer:
         mmproj_path: Path | str | None = None,
         device: str = "cuda",
         n_gpu_layers: int | None = None,
-        ctx_size: int = 1024,
+        ctx_size: int = 768,
         threads: int = 4,
         parallel: int = 1,
+        batch_size: int | None = None,
+        ubatch_size: int | None = None,
         cache_type_k: str | None = None,
         cache_type_v: str | None = None,
         flash_attn: str | bool | None = None,
         reasoning_budget: int | None = None,
+        no_warmup: bool = True,
+        fit_off: bool = True,
+        cache_ram_mib: int | None = 128,
         server_exe: Path | str | None = None,
         startup_timeout_s: float = 60.0,
     ):
@@ -218,10 +223,27 @@ class ManagedLlamaServer:
         self.ctx_size = max(512, int(ctx_size))
         self.threads = max(1, int(threads))
         self.parallel = max(1, int(parallel))
+        # Winning L2 Vulkan VRAM optimization for text MT models (-b 256 -ub 128 saves ~403-591 MiB peak scratch);
+        # leave multimodal (mmproj) batch sizes at llama-server defaults unless explicitly overridden.
+        if batch_size is not None:
+            self.batch_size: int | None = max(32, int(batch_size))
+        elif self.mmproj_path is None:
+            self.batch_size = 256
+        else:
+            self.batch_size = None
+        if ubatch_size is not None:
+            self.ubatch_size: int | None = max(32, int(ubatch_size))
+        elif self.mmproj_path is None:
+            self.ubatch_size = 128
+        else:
+            self.ubatch_size = None
         self.cache_type_k = (cache_type_k or "").strip() or None
         self.cache_type_v = (cache_type_v or "").strip() or None
         self.flash_attn = _normalize_flash_attn(flash_attn)
         self.reasoning_budget = int(reasoning_budget) if reasoning_budget is not None else None
+        self.no_warmup = bool(no_warmup)
+        self.fit_off = bool(fit_off)
+        self.cache_ram_mib = int(cache_ram_mib) if cache_ram_mib is not None else None
 
         self.port = _pick_free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
@@ -268,6 +290,10 @@ class ManagedLlamaServer:
                 if self.mmproj_path is not None:
                     cmd.append("--no-mmproj-offload")
             cmd.extend(["-np", str(self.parallel)])
+            if self.batch_size is not None:
+                cmd.extend(["-b", str(self.batch_size)])
+            if self.ubatch_size is not None:
+                cmd.extend(["-ub", str(self.ubatch_size)])
             if self.cache_type_k:
                 cmd.extend(["-ctk", self.cache_type_k])
             if self.cache_type_v:
@@ -278,6 +304,12 @@ class ManagedLlamaServer:
                 if self.reasoning_budget == 0:
                     cmd.extend(["--reasoning", "off"])
                 cmd.extend(["--reasoning-budget", str(self.reasoning_budget)])
+            if self.no_warmup:
+                cmd.append("--no-warmup")
+            if self.fit_off:
+                cmd.extend(["-fit", "off"])
+            if self.cache_ram_mib is not None:
+                cmd.extend(["-cram", str(self.cache_ram_mib)])
         return cmd
 
     def _has_optional_flags(self) -> bool:
@@ -285,10 +317,15 @@ class ManagedLlamaServer:
             self.device == "cpu"
             or self.n_gpu_layers == 0
             or self.parallel != 1
+            or self.batch_size is not None
+            or self.ubatch_size is not None
             or self.cache_type_k
             or self.cache_type_v
             or self.flash_attn is not None
             or self.reasoning_budget is not None
+            or self.no_warmup
+            or self.fit_off
+            or self.cache_ram_mib is not None
         )
 
     def _drain_stderr(self, pipe: Any) -> None:
@@ -354,6 +391,10 @@ class ManagedLlamaServer:
                 "--flash-attn",
                 "-ctk",
                 "-ctv",
+                "--no-warmup",
+                "-fit",
+                "-cram",
+                "-ub",
             )
         )
 

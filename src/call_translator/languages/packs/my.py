@@ -2,7 +2,7 @@
 
 All Burmese-specific rules (burmese_numbers TTS verbalization, syllable merging,
 SOV clause splitting, Burmese default glossary entries, and Dual-ASR freococo +
-OmniASR-LLM recipes) live strictly in this pack and never affect any other language.
+OmniASR-CTC-1B recipes) live strictly in this pack and never affect any other language.
 """
 
 from __future__ import annotations
@@ -57,8 +57,7 @@ _MY_FREOCOCO_CPU = LanguageAsrSpec(
     device="cpu",
     vram_mib=VRAM_FREOCOCO_CPU_MIB,
 )
-_MY_OMNI_1B = make_crisp_omniasr_spec(_MY_CRISP_ARG, size="1b")
-_MY_OMNI_300M = make_crisp_omniasr_spec(_MY_CRISP_ARG, size="300m")
+_MY_OMNI_CTC_1B = make_crisp_omniasr_spec(_MY_CRISP_ARG)
 _ZH_USER_ASR = make_qwen3_asr_spec("Chinese")
 
 _MY_F5_TTS = LanguageTtsSpec(
@@ -107,7 +106,7 @@ LANGUAGE_PACK = LanguagePack(
         vad_hangover_silence_ms=450,
         vad_max_utterance_ms=9000,
         status="production",
-        notes="旗舰双路互补 ASR (freococo CPU + OmniASR-LLM) + Hy-MT3-7B-IQ3 融合直译 + F5/MMS 发音",
+        notes="旗舰双路互补 ASR (freococo CPU + OmniASR-CTC-1B 极速) + Hy-MT3-7B-IQ3 融合直译 + F5/MMS 发音",
     ),
     vad_profile=LanguageVadProfile(
         base_hangover_ms=460,
@@ -147,21 +146,11 @@ LANGUAGE_PACK = LanguagePack(
                 tier=QualityTier.ULTRA,
                 tier_name_zh="旗舰极准",
                 scenario=UsageScenario.LISTEN_ONLY,
-                description_zh="双路互补识别 (freococo CPU + OmniASR-1B) + Hy-MT3-7B-IQ3 (ngl=99) 全显存融合直译",
-                summary_formula="freococo(CPU) + OmniASR-1B + Hy-MT3-7B-IQ3 (ngl=99)",
+                description_zh="双路互补识别 (freococo CPU + OmniASR-CTC-1B 极速) + Hy-MT3-7B-IQ3 (ngl=99) 全显存融合直译",
+                summary_formula="freococo(CPU) + OmniASR-CTC-1B + Hy-MT3-7B-IQ3 (ngl=99)",
                 peer_asr_primary=_MY_FREOCOCO_CPU,
-                peer_asr_secondary=_MY_OMNI_1B,
+                peer_asr_secondary=_MY_OMNI_CTC_1B,
                 mt=make_mt_7b_iq3(n_gpu_layers=99, enable_dual_asr_fusion=True),
-            ),
-            build_recipe(
-                tier=QualityTier.BALANCED,
-                tier_name_zh="均衡推荐",
-                scenario=UsageScenario.LISTEN_ONLY,
-                description_zh="双路互补识别 (freococo CPU + OmniASR-300M) + Hy-MT3-7B-IQ3 (ngl=24，显存充裕自动升 ngl=99)",
-                summary_formula="freococo(CPU) + OmniASR-300M + Hy-MT3-7B-IQ3 (ngl=24)",
-                peer_asr_primary=_MY_FREOCOCO_CPU,
-                peer_asr_secondary=_MY_OMNI_300M,
-                mt=make_mt_7b_iq3(n_gpu_layers=24, enable_dual_asr_fusion=True),
             ),
             build_recipe(
                 tier=QualityTier.LITE,
@@ -178,26 +167,13 @@ LANGUAGE_PACK = LanguagePack(
                 tier=QualityTier.ULTRA,
                 tier_name_zh="旗舰极准",
                 scenario=UsageScenario.BIDIRECTIONAL,
-                description_zh="双路缅语识别 + Qwen3-ASR(CPU) + Hy-MT3-7B-IQ3 (ngl=99) 全显存融合直译 + MMS-CPU 0显存发音",
-                summary_formula="Qwen3-ASR(CPU) + freococo(CPU) + OmniASR-1B + Hy-MT3-7B-IQ3 (ngl=99) + MMS-CPU",
+                description_zh="双路缅语识别 (freococo + OmniASR-CTC-1B) + Qwen3-ASR(CPU) + Hy-MT3-7B-IQ3 (ngl=99) + MMS-CPU 0显存发音",
+                summary_formula="Qwen3-ASR(CPU) + freococo(CPU) + OmniASR-CTC-1B + Hy-MT3-7B-IQ3 (ngl=99) + MMS-CPU",
                 peer_asr_primary=_MY_FREOCOCO_CPU,
-                peer_asr_secondary=_MY_OMNI_1B,
+                peer_asr_secondary=_MY_OMNI_CTC_1B,
                 user_asr=_ZH_USER_ASR,
                 mt=make_mt_7b_iq3(n_gpu_layers=99, enable_dual_asr_fusion=True),
                 tts=_MY_MMS_CPU_TTS,
-            ),
-            build_recipe(
-                tier=QualityTier.BALANCED,
-                tier_name_zh="均衡推荐",
-                scenario=UsageScenario.BIDIRECTIONAL,
-                description_zh="Qwen3-ASR(CPU) + freococo(CPU) + Hy-MT3-7B-IQ3 (ngl=99) + F5 自然人声（显存<4.4G自动切 MMS-CPU）",
-                summary_formula="Qwen3-ASR(CPU) + freococo(CPU) + Hy-MT3-7B-IQ3 (ngl=99) + F5-ONNX",
-                peer_asr_primary=_MY_FREOCOCO_CPU,
-                user_asr=_ZH_USER_ASR,
-                mt=make_mt_7b_iq3(n_gpu_layers=99, enable_dual_asr_fusion=False),
-                tts=_MY_F5_TTS,
-                low_vram_tts_fallback=_MY_MMS_CPU_TTS,
-                low_vram_tts_threshold_mib=4500,  # ~4.39 GiB (4412 MiB with F5 -> 3062 MiB with MMS-CPU, still ngl=99!)
             ),
             build_recipe(
                 tier=QualityTier.LITE,
@@ -216,21 +192,13 @@ LANGUAGE_PACK = LanguagePack(
                 tier=QualityTier.ULTRA,
                 tier_name_zh="旗舰极准",
                 scenario=UsageScenario.SPEAK_ONLY,
-                description_zh="只听我麦克风：Qwen3-ASR(CPU 0显存) + Hy-MT3-7B-IQ3 (ngl=99) 全显存 + F5-ONNX 自然缅语人声",
+                description_zh="只听我麦克风：Qwen3-ASR(CPU 0显存) + Hy-MT3-7B-IQ3 (ngl=99) 全显存 + F5-ONNX（显存<4.5G自动切 MMS-CPU）",
                 summary_formula="Qwen3-ASR(CPU) + Hy-MT3-7B-IQ3 (ngl=99) + F5-ONNX",
                 user_asr=_ZH_USER_ASR,
                 mt=make_mt_7b_iq3(n_gpu_layers=99),
                 tts=_MY_F5_TTS,
-            ),
-            build_recipe(
-                tier=QualityTier.BALANCED,
-                tier_name_zh="均衡推荐",
-                scenario=UsageScenario.SPEAK_ONLY,
-                description_zh="只听我麦克风：Qwen3-ASR(CPU 0显存) + Hy-MT3-7B-IQ3 (ngl=99) 全显存 + MMS-CPU 0显存发音",
-                summary_formula="Qwen3-ASR(CPU) + Hy-MT3-7B-IQ3 (ngl=99) + MMS-CPU",
-                user_asr=_ZH_USER_ASR,
-                mt=make_mt_7b_iq3(n_gpu_layers=99),
-                tts=_MY_MMS_CPU_TTS,
+                low_vram_tts_fallback=_MY_MMS_CPU_TTS,
+                low_vram_tts_threshold_mib=4600,  # ~4.49 GiB (4560 MiB with F5 -> 3210 MiB with MMS-CPU, still ngl=99!)
             ),
             build_recipe(
                 tier=QualityTier.LITE,

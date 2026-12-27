@@ -1,7 +1,7 @@
 """Isolated LanguagePack for Thai (th).
 
-SEA mid-resource language: ultra tier enables Dual-ASR (Qwen3-ASR + OmniASR-1B) +
-Hy-MT3-7B-IQ3 fusion for noisy/fast Thai speech; balanced uses single Qwen3-ASR + 7B;
+SEA mid-resource language: ultra tier enables Dual-ASR (Qwen3-ASR + OmniASR-CTC-1B) +
+Hy-MT3-7B-IQ3 fusion for noisy/fast Thai speech; lite uses Qwen3-ASR + Hy-MT3-1.8B;
 TTS uses MMS-ONNX CPU (0 VRAM).
 """
 
@@ -56,7 +56,7 @@ class ThaiRulePack(LanguageRulePack):
 
 _TH_CRISP_ARG = "lang_1432"  # tha_thai (FLORES id=1433 -> CrispASR idx=1432)
 _TH_ASR = make_qwen3_asr_spec("Thai")
-_TH_OMNI_1B = make_crisp_omniasr_spec(_TH_CRISP_ARG, size="1b")
+_TH_OMNI_1B = make_crisp_omniasr_spec(_TH_CRISP_ARG)
 _ZH_USER_ASR = make_qwen3_asr_spec("Chinese")
 _TH_TTS = LanguageTtsSpec(
     backend="mms_onnx",
@@ -85,7 +85,7 @@ LANGUAGE_PACK = LanguagePack(
         vad_hangover_silence_ms=450,
         vad_max_utterance_ms=7500,
         status="production",
-        notes="东南亚中资源语种：旗舰档支持双路 ASR (Qwen3 + OmniASR-1B) 融合，均衡档单路高性价比",
+        notes="东南亚中资源语种：旗舰档支持双路 ASR (Qwen3 + OmniASR-CTC-1B) 融合，轻快档单路省显存",
     ),
     vad_profile=LanguageVadProfile(
         base_hangover_ms=440,

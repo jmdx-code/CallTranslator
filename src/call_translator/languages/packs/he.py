@@ -1,4 +1,4 @@
-"""Isolated LanguagePack for Hebrew (he) — OmniASR-1B Vulkan + Hy-MT2 + Piper CPU."""
+"""Isolated LanguagePack for Hebrew (he) — OmniASR-CTC-1B Vulkan + Hy-MT3 + Piper CPU."""
 
 from __future__ import annotations
 
@@ -42,8 +42,7 @@ class HebrewRulePack(LanguageRulePack):
 
 
 _HE_CRISP_ARG = "lang_541"  # heb_hebr (FLORES id=542 -> CrispASR idx=541)
-_HE_OMNI_1B = make_crisp_omniasr_spec(_HE_CRISP_ARG, size="1b")
-_HE_OMNI_300M = make_crisp_omniasr_spec(_HE_CRISP_ARG, size="300m")
+_HE_OMNI_1B = make_crisp_omniasr_spec(_HE_CRISP_ARG)
 _ZH_USER_ASR = make_qwen3_asr_spec("Chinese")
 _HE_TTS = LanguageTtsSpec(
     backend="piper_onnx",
@@ -64,7 +63,7 @@ LANGUAGE_PACK = LanguagePack(
         asr_backend="crisp_omniasr",
         mt_backend="hy_mt2",
         tts_backend="piper_onnx",
-        asr_model_keys=("crispasr_runtime", "omniasr_llm_1b_gguf"),
+        asr_model_keys=("crispasr_runtime", "omniasr_ctc_1b_v2_gguf"),
         mt_model_keys=("hy_mt3_1_8b_gguf",),
         tts_model_keys=("piper_he_il_onnx",),
         qwen3_asr_lang=None,
@@ -72,7 +71,7 @@ LANGUAGE_PACK = LanguagePack(
         vad_hangover_silence_ms=440,
         vad_max_utterance_ms=7500,
         status="production",
-        notes="OmniASR-1B Vulkan 识别 + Hy-MT3-7B/1.8B 直译 + Piper CPU 0显存希伯来语人声",
+        notes="OmniASR-CTC-1B Vulkan 极速识别 + Hy-MT3-7B/1.8B 直译 + Piper CPU 0显存希伯来语人声",
         espeak_lang="he",
     ),
     vad_profile=LanguageVadProfile(
@@ -110,7 +109,6 @@ LANGUAGE_PACK = LanguagePack(
     recipes=build_omniasr_primary_recipes(
         lang_zh="希伯来语",
         peer_omni_1b=_HE_OMNI_1B,
-        peer_omni_300m=_HE_OMNI_300M,
         user_asr=_ZH_USER_ASR,
         tts=_HE_TTS,
         tts_label="Piper-CPU",

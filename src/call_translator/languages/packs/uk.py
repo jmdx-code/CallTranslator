@@ -1,4 +1,4 @@
-"""Isolated LanguagePack for Ukrainian (uk) — OmniASR-1B Vulkan + Hy-MT2 + Piper CPU."""
+"""Isolated LanguagePack for Ukrainian (uk) — OmniASR-CTC-1B Vulkan + Hy-MT3 + Piper CPU."""
 
 from __future__ import annotations
 
@@ -44,8 +44,7 @@ class UkrainianRulePack(LanguageRulePack):
 
 
 _UK_CRISP_ARG = "lang_1527"  # ukr_cyrl (FLORES id=1528 -> CrispASR idx=1527)
-_UK_OMNI_1B = make_crisp_omniasr_spec(_UK_CRISP_ARG, size="1b")
-_UK_OMNI_300M = make_crisp_omniasr_spec(_UK_CRISP_ARG, size="300m")
+_UK_OMNI_1B = make_crisp_omniasr_spec(_UK_CRISP_ARG)
 _ZH_USER_ASR = make_qwen3_asr_spec("Chinese")
 _UK_TTS = LanguageTtsSpec(
     backend="piper_onnx",
@@ -66,7 +65,7 @@ LANGUAGE_PACK = LanguagePack(
         asr_backend="crisp_omniasr",
         mt_backend="hy_mt2",
         tts_backend="piper_onnx",
-        asr_model_keys=("crispasr_runtime", "omniasr_llm_1b_gguf"),
+        asr_model_keys=("crispasr_runtime", "omniasr_ctc_1b_v2_gguf"),
         mt_model_keys=("hy_mt3_1_8b_gguf",),
         tts_model_keys=("piper_uk_ua_onnx",),
         qwen3_asr_lang=None,
@@ -74,7 +73,7 @@ LANGUAGE_PACK = LanguagePack(
         vad_hangover_silence_ms=450,
         vad_max_utterance_ms=7600,
         status="production",
-        notes="OmniASR-1B Vulkan 识别 + Hy-MT3-7B/1.8B 直译 + Piper CPU 高清乌克兰语人声",
+        notes="OmniASR-CTC-1B Vulkan 极速识别 + Hy-MT3-7B/1.8B 直译 + Piper CPU 高清乌克兰语人声",
         espeak_lang="uk",
     ),
     vad_profile=LanguageVadProfile(
@@ -112,7 +111,6 @@ LANGUAGE_PACK = LanguagePack(
     recipes=build_omniasr_primary_recipes(
         lang_zh="乌克兰语",
         peer_omni_1b=_UK_OMNI_1B,
-        peer_omni_300m=_UK_OMNI_300M,
         user_asr=_ZH_USER_ASR,
         tts=_UK_TTS,
         tts_label="Piper-CPU",
