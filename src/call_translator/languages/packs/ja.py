@@ -27,6 +27,65 @@ from ._common import (
 )
 
 _CJK_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])")
+_JA_COMPLETE_ENDINGS: tuple[str, ...] = (
+    "。",
+    "！",
+    "？",
+    "!",
+    "?",
+    "お願いします",
+    "ください",
+    "ませんでした",
+    "ました",
+    "でした",
+    "ません",
+    "ですよ",
+    "ますよ",
+    "ですね",
+    "ますね",
+    "です",
+    "ます",
+    "ない",
+    "たい",
+    "だよ",
+    "だね",
+)
+_JA_DANGLING_SUFFIXES: tuple[str, ...] = (
+    "けれども",
+    "けれど",
+    "ので",
+    "のに",
+    "て",
+    "が",
+    "を",
+    "は",
+    "に",
+    "で",
+    "と",
+    "、",
+)
+_JA_INTERNAL_TERM_RE = re.compile(r"(?:。|！|？|!|\?|ください|ませんでした|ました|でした|ません|です|ます)")
+
+
+def _ja_is_dangling(text: str) -> bool:
+    s = (text or "").strip()
+    if len(s) < 2:
+        return False
+    if any(s.endswith(end) for end in _JA_COMPLETE_ENDINGS):
+        return False
+    return any(s.endswith(suf) for suf in _JA_DANGLING_SUFFIXES)
+
+
+def _ja_split_last_boundary(text: str) -> tuple[str, str] | None:
+    s = (text or "").strip()
+    best: tuple[str, str] | None = None
+    for m in _JA_INTERNAL_TERM_RE.finditer(s):
+        cut = m.end()
+        left = s[:cut].strip()
+        right = s[cut:].strip()
+        if len(left) >= 4 and len(right) >= 6:
+            best = (left, right)
+    return best
 
 
 class JapaneseRulePack(LanguageRulePack):
@@ -44,6 +103,29 @@ class JapaneseRulePack(LanguageRulePack):
             return []
         parts = [p.strip() for p in _CJK_SENTENCE_SPLIT_RE.split(s) if p.strip()]
         return parts or [s]
+
+    def join_carried_text(self, prefix: str, next_text: str) -> str:
+        p = (prefix or "").strip()
+        n = (next_text or "").strip()
+        if not p:
+            return n
+        if not n:
+            return p
+        return f"{p}{n}"
+
+    def split_at_clause_boundary(self, text: str) -> tuple[str, str] | None:
+        return _ja_split_last_boundary(text)
+
+    def split_complete_and_dangling(self, text: str) -> tuple[str, str]:
+        s = (text or "").strip()
+        if not s:
+            return ("", "")
+        if not _ja_is_dangling(s):
+            return (s, "")
+        boundary = _ja_split_last_boundary(s)
+        if boundary is not None:
+            return boundary
+        return ("", s)
 
     def prepare_for_tts(self, text: str) -> str:
         s = unicodedata.normalize("NFC", ZERO_WIDTH_RE.sub("", text or ""))

@@ -224,6 +224,7 @@ class TwoStageSileroVAD:
         noise_floor_margin: float = 1.6,
         fast_hangover_ms: float | None = None,
         slow_hangover_ms: float | None = None,
+        clause_grace_ms: float | None = None,
         vad_profile: Any | None = None,
     ):
         self.rms_floor = float(rms_floor)
@@ -248,6 +249,13 @@ class TwoStageSileroVAD:
         self.noise_floor_margin = max(1.1, float(noise_floor_margin))
         self._fast_hangover_ms = float(fast_hangover_ms) if fast_hangover_ms is not None else 310.0
         self._slow_hangover_ms = float(slow_hangover_ms) if slow_hangover_ms is not None else max(500.0, self.hangover_silence_ms)
+        self._explicit_clause_grace = clause_grace_ms is not None
+        if clause_grace_ms is not None:
+            self.clause_grace_ms = max(0.0, float(clause_grace_ms))
+        elif self.sov_clause_guard:
+            self.clause_grace_ms = 1200.0
+        else:
+            self.clause_grace_ms = 0.0
 
         self._lock = threading.Lock()
         self._model = model if model is not None else _load_silero_onnx_cpu()
@@ -267,6 +275,7 @@ class TwoStageSileroVAD:
         self._peak_rms = 0.0
         self._internal_pause_count = 0
         self._was_in_dip = False
+        self._in_clause_grace = False
 
         # Dynamic noise-floor tracker (rolling non-speech RMS percentile + EMA)
         self._bg_rms_window: deque[float] = deque(maxlen=125)
@@ -360,6 +369,16 @@ class TwoStageSileroVAD:
             if nt is not None:
                 self.neg_threshold = float(nt)
 
+            grace_ms = _get_profile_field(vad_profile, "clause_grace_ms")
+            grace_s = _get_profile_field(vad_profile, "clause_grace_s")
+            if grace_ms is not None:
+                self.clause_grace_ms = max(0.0, float(grace_ms))
+            elif grace_s is not None:
+                self.clause_grace_ms = max(0.0, float(grace_s) * 1000.0)
+            elif not self._explicit_clause_grace:
+                # Default +1.2s clause-completion grace window for profile-backed streaming VAD
+                self.clause_grace_ms = 1200.0
+
     @property
     def in_speech(self) -> bool:
         with self._lock:
@@ -418,6 +437,7 @@ class TwoStageSileroVAD:
         self._peak_rms = 0.0
         self._internal_pause_count = 0
         self._was_in_dip = False
+        self._in_clause_grace = False
 
     def _infer_prob_locked(self, frame: np.ndarray) -> float:
         arr = np.asarray(frame, dtype=np.float32)
@@ -606,6 +626,7 @@ class TwoStageSileroVAD:
             self._low_rms_streak = 0
             self._internal_pause_count = 0
             self._was_in_dip = False
+            self._in_clause_grace = False
             self._peak_rms = max(self._frame_rms) if self._frame_rms else 0.0
         else:
             self._clear_speech_locked()
@@ -688,6 +709,7 @@ class TwoStageSileroVAD:
                 self._low_rms_streak = 0
                 self._internal_pause_count = 0
                 self._was_in_dip = False
+                self._in_clause_grace = False
                 self._peak_rms = max(self._frame_rms)
             else:
                 if self.preroll_frames > 0:
@@ -745,6 +767,19 @@ class TwoStageSileroVAD:
                 return self._finalize_segment_locked(trim_hangover=False)
 
         if total_ms >= self.max_utterance_ms:
+            abs_max_ms = self.max_utterance_ms + self.clause_grace_ms
+            if self.clause_grace_ms > 0.0 and total_ms < abs_max_ms:
+                if not self._in_clause_grace:
+                    if prob >= eff_speech_th:
+                        # Speaker is actively mid-word at hard_max_s: enter bounded clause-completion grace window
+                        self._in_clause_grace = True
+                        return None
+                else:
+                    if self._silence_ms >= 96.0 or prob < eff_neg_th:
+                        # First genuine dip inside grace window -> cut cleanly at clause end
+                        return self._finalize_segment_locked(trim_hangover=False)
+                    return None
+
             cut_idx = self._find_energy_valley_locked()
             return self._finalize_segment_locked(
                 trim_hangover=False,

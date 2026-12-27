@@ -262,6 +262,89 @@ class LanguageRulePack:
         clean = (text or "").strip()
         return [clean] if clean else []
 
+    def join_carried_text(self, prefix: str, next_text: str) -> str:
+        """Join a carried-over dangling prefix with the next utterance using this language's spacing."""
+        p = (prefix or "").strip()
+        n = (next_text or "").strip()
+        if not p:
+            return n
+        if not n:
+            return p
+        return f"{p} {n}"
+
+    def split_at_clause_boundary(self, text: str) -> tuple[str, str] | None:
+        """Optionally split ``text`` at its last internal complete-clause boundary.
+
+        Used to keep Dual-ASR ``(A, B)`` aligned when one stream splits into
+        ``(complete_prefix, dangling_tail)``. Default returns ``None`` (no-op).
+        """
+        del text
+        return None
+
+    def split_complete_and_dangling(self, text: str) -> tuple[str, str]:
+        """Split an utterance into ``(complete_prefix, dangling_tail)``.
+
+        Default is a safe no-op returning ``(clean, "")`` so languages without
+        explicit rules are never altered.
+        """
+        clean = (text or "").strip()
+        return (clean, "")
+
+    def split_dual_complete_and_dangling(
+        self,
+        text_a: str,
+        text_b: str = "",
+    ) -> tuple[tuple[str, str], tuple[str, str]]:
+        """Align Dual-ASR ``(A, B)`` into ``((comp_a, comp_b), (tail_a, tail_b))``.
+
+        Guarantees zero duplication or clause misalignment between streams A and B:
+        - If only one stream is present, splits that stream directly.
+        - If both streams agree on complete/dangling structure, returns both splits.
+        - If either stream is entirely dangling (no complete prefix), holds BOTH
+          ``(("", ""), (text_a, text_b))`` so short mid-clause clips stay intact.
+        - If one stream splits into ``(comp, tail)`` while the other does not match
+          a dangling suffix, aligns the other stream via ``split_at_clause_boundary``
+          when possible, otherwise emits/holds only the cleanly split stream so the
+          unsplit stream is never duplicated or misaligned across turns.
+        """
+        a = (text_a or "").strip()
+        b = (text_b or "").strip()
+        if not a and not b:
+            return (("", ""), ("", ""))
+        if not b:
+            comp_a, tail_a = self.split_complete_and_dangling(a)
+            return ((comp_a, ""), (tail_a, ""))
+        if not a:
+            comp_b, tail_b = self.split_complete_and_dangling(b)
+            return (("", comp_b), ("", tail_b))
+
+        comp_a, tail_a = self.split_complete_and_dangling(a)
+        comp_b, tail_b = self.split_complete_and_dangling(b)
+
+        # Both streams agree structurally (both complete, both split, or both wholly dangling)
+        if (bool(comp_a) == bool(comp_b)) and (bool(tail_a) == bool(tail_b)):
+            return ((comp_a, comp_b), (tail_a, tail_b))
+
+        # Entire short segment is dangling in one stream (no complete prefix) -> hold BOTH
+        if (tail_a and not comp_a) or (tail_b and not comp_b):
+            return (("", ""), (a, b))
+
+        # Stream A split into (comp_a, tail_a) while Stream B had no dangling suffix
+        if comp_a and tail_a and not tail_b:
+            b_split = self.split_at_clause_boundary(b)
+            if b_split is not None and b_split[0] and b_split[1]:
+                return ((comp_a, b_split[0]), (tail_a, b_split[1]))
+            return ((comp_a, ""), (tail_a, ""))
+
+        # Stream B split into (comp_b, tail_b) while Stream A had no dangling suffix
+        if comp_b and tail_b and not tail_a:
+            a_split = self.split_at_clause_boundary(a)
+            if a_split is not None and a_split[0] and a_split[1]:
+                return ((a_split[0], comp_b), (a_split[1], tail_b))
+            return (("", comp_b), ("", tail_b))
+
+        return ((comp_a, comp_b), (tail_a, tail_b))
+
     def preprocess_for_mt(self, text: str, protected_terms: set[str] | None = None) -> str:
         """Normalize spoken colloquialisms before MT without touching protected glossary terms."""
         del protected_terms
@@ -321,6 +404,19 @@ class LanguagePack:
 
     def split_clauses(self, text: str) -> list[str]:
         return self.rule_pack.split_clauses(text)
+
+    def split_complete_and_dangling(self, text: str) -> tuple[str, str]:
+        return self.rule_pack.split_complete_and_dangling(text)
+
+    def split_dual_complete_and_dangling(
+        self,
+        text_a: str,
+        text_b: str = "",
+    ) -> tuple[tuple[str, str], tuple[str, str]]:
+        return self.rule_pack.split_dual_complete_and_dangling(text_a, text_b)
+
+    def join_carried_text(self, prefix: str, next_text: str) -> str:
+        return self.rule_pack.join_carried_text(prefix, next_text)
 
     def preprocess_for_mt(self, text: str, protected_terms: set[str] | None = None) -> str:
         return self.rule_pack.preprocess_for_mt(text, protected_terms=protected_terms)

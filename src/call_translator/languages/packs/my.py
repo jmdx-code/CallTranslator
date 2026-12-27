@@ -7,6 +7,8 @@ OmniASR-CTC-1B recipes) live strictly in this pack and never affect any other la
 
 from __future__ import annotations
 
+import re
+
 from ...core.types import GlossaryDirection, QualityTier, UsageScenario
 from ...text.burmese_numbers import (
     expand_burmese_numbers_and_tags,
@@ -34,6 +36,115 @@ from ._common import (
 )
 
 
+# Valid Burmese sentence-final endings that MUST NOT be treated as dangling tails
+_MY_COMPLETE_ENDINGS: tuple[str, ...] = (
+    "မဟုတ်ပါဘူး",
+    "ပါစေနဲ့",
+    "တော်မူပါ",
+    "လိုက်ပါ",
+    "ပါတယ်",
+    "ပါဘူး",
+    "ပါစေ",
+    "ပေးပါ",
+    "စေနဲ့",
+    "ပါနဲ့",
+    "ပါ့မယ်",
+    "မှာပါ",
+    "တာပါ",
+    "တယ်",
+    "ဘူး",
+    "လား",
+    "မယ်",
+    "နော်",
+    "ဗျာ",
+    "ရှင်",
+    "ပါ",
+    "။",
+)
+
+# Burmese clause-medial/dangling suffixes that CANNOT terminate a complete sentence (longest-first)
+_MY_DANGLING_SUFFIXES: tuple[str, ...] = (
+    "ဆိုတာကို",
+    "သော်လည်း",
+    "ပေမယ့်",
+    "ကြောင့်",
+    "အတွက်",
+    "ဆိုရင်",
+    "မယ့်",
+    "မည့်",
+    "သည့်",
+    "လျှင်",
+    "နှင့်",
+    "ပြီး",
+    "တဲ့",
+    "သော",
+    "တွင်",
+    "ကို",
+    "မှာ",
+    "နဲ့",
+    "ရင်",
+    "လို့",
+    "ဖို့",
+    "ရန်",
+    "က",
+    "၌",
+    "မှ",
+    "၍",
+    "၊",
+)
+
+# Clear Burmese internal sentence/clause terminators (longest-first) for splitting long glued utterances
+_MY_INTERNAL_TERMINATORS: tuple[str, ...] = (
+    "မဟုတ်ပါဘူး",
+    "ပေးတော်မူပြီး",
+    "တော်မူပြီး",
+    "တော်မူပါ",
+    "ပါစေနဲ့",
+    "ပါတယ်",
+    "ပါဘူး",
+    "ပါစေ",
+    "လိုက်ပါ",
+    "။",
+    "၊",
+)
+
+_MY_INTERNAL_TERM_RE = re.compile(
+    "|".join(re.escape(tok) for tok in _MY_INTERNAL_TERMINATORS)
+)
+_MY_MIN_COMP_CHARS = 4
+_MY_MIN_DANGLING_TAIL_CHARS = 8
+
+
+def _my_is_dangling(text: str) -> bool:
+    s = (text or "").strip()
+    if len(s) < 2:
+        return False
+    for valid_end in _MY_COMPLETE_ENDINGS:
+        if s.endswith(valid_end):
+            return False
+    for suffix in _MY_DANGLING_SUFFIXES:
+        if s.endswith(suffix):
+            # Guard against matching a lone 1-char particle as the entire string
+            if len(suffix) == 1 and len(s) < 2:
+                return False
+            return True
+    return False
+
+
+def _my_split_last_clause_boundary(text: str) -> tuple[str, str] | None:
+    s = (text or "").strip()
+    if not s:
+        return None
+    best: tuple[str, str] | None = None
+    for m in _MY_INTERNAL_TERM_RE.finditer(s):
+        cut = m.end()
+        left = s[:cut].strip()
+        right = s[cut:].strip()
+        if len(left) >= _MY_MIN_COMP_CHARS and len(right) >= _MY_MIN_DANGLING_TAIL_CHARS:
+            best = (left, right)
+    return best
+
+
 class BurmeseRulePack(LanguageRulePack):
     """Isolated rules for Burmese / Myanmar (MY) — SOV-safe splitting & number verbalization."""
 
@@ -44,6 +155,29 @@ class BurmeseRulePack(LanguageRulePack):
 
     def split_clauses(self, text: str) -> list[str]:
         return split_burmese_clauses(text)
+
+    def join_carried_text(self, prefix: str, next_text: str) -> str:
+        p = (prefix or "").strip()
+        n = (next_text or "").strip()
+        if not p:
+            return n
+        if not n:
+            return p
+        return f"{p}{n}"
+
+    def split_at_clause_boundary(self, text: str) -> tuple[str, str] | None:
+        return _my_split_last_clause_boundary(text)
+
+    def split_complete_and_dangling(self, text: str) -> tuple[str, str]:
+        s = (text or "").strip()
+        if not s:
+            return ("", "")
+        if not _my_is_dangling(s):
+            return (s, "")
+        boundary = _my_split_last_clause_boundary(s)
+        if boundary is not None:
+            return boundary
+        return ("", s)
 
     def prepare_for_tts(self, text: str) -> str:
         return expand_burmese_numbers_and_tags(text)

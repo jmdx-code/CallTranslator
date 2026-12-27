@@ -28,6 +28,67 @@ from ._common import (
 )
 
 _KO_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s*")
+_KO_COMPLETE_ENDINGS: tuple[str, ...] = (
+    ".",
+    "!",
+    "?",
+    "。",
+    "！",
+    "？",
+    "습니다",
+    "ㅂ니다",
+    "이에요",
+    "해요",
+    "예요",
+    "어요",
+    "아요",
+    "세요",
+    "지요",
+    "네요",
+    "군요",
+    "까요",
+    "나요",
+    "죠",
+    "요",
+    "다",
+)
+_KO_DANGLING_SUFFIXES: tuple[str, ...] = (
+    "는데",
+    "지만",
+    "에서",
+    "고",
+    "면",
+    "을",
+    "를",
+    "은",
+    "는",
+    "에",
+    ",",
+)
+_KO_INTERNAL_TERM_RE = re.compile(
+    r"(?:[.!?。！？]|(?:습니다|이에요|해요|예요|어요|아요|세요)(?=\s+))"
+)
+
+
+def _ko_is_dangling(text: str) -> bool:
+    s = unicodedata.normalize("NFC", (text or "").strip())
+    if len(s) < 2:
+        return False
+    if any(s.endswith(end) for end in _KO_COMPLETE_ENDINGS):
+        return False
+    return any(s.endswith(suf) for suf in _KO_DANGLING_SUFFIXES)
+
+
+def _ko_split_last_boundary(text: str) -> tuple[str, str] | None:
+    s = unicodedata.normalize("NFC", (text or "").strip())
+    best: tuple[str, str] | None = None
+    for m in _KO_INTERNAL_TERM_RE.finditer(s):
+        cut = m.end()
+        left = s[:cut].strip()
+        right = s[cut:].strip()
+        if len(left) >= 4 and len(right) >= 6:
+            best = (left, right)
+    return best
 
 
 class KoreanRulePack(LanguageRulePack):
@@ -45,6 +106,20 @@ class KoreanRulePack(LanguageRulePack):
             return []
         parts = [p.strip() for p in _KO_SENTENCE_SPLIT_RE.split(s) if p.strip()]
         return parts or [s]
+
+    def split_at_clause_boundary(self, text: str) -> tuple[str, str] | None:
+        return _ko_split_last_boundary(text)
+
+    def split_complete_and_dangling(self, text: str) -> tuple[str, str]:
+        s = unicodedata.normalize("NFC", (text or "").strip())
+        if not s:
+            return ("", "")
+        if not _ko_is_dangling(s):
+            return (s, "")
+        boundary = _ko_split_last_boundary(s)
+        if boundary is not None:
+            return boundary
+        return ("", s)
 
     def prepare_for_tts(self, text: str) -> str:
         return clean_tts_punctuation(unicodedata.normalize("NFC", text or ""))

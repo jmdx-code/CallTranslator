@@ -96,6 +96,13 @@ class _DirBTask:
 
 
 @dataclass(slots=True)
+class _DirBFlushTask:
+    flush_gen: int
+    run_seq: int
+    created_ts: float
+
+
+@dataclass(slots=True)
 class _BackTransTask:
     utterance_id: str
     zh_source: str
@@ -217,7 +224,7 @@ class TranslationSession:
 
         # Queues & worker threads
         self._dir_a_queue: queue.Queue[_DirATask | None] = queue.Queue(maxsize=16)
-        self._dir_b_queue: queue.Queue[_DirBTask | None] = queue.Queue(maxsize=16)
+        self._dir_b_queue: queue.Queue[_DirBTask | _DirBFlushTask | None] = queue.Queue(maxsize=16)
         self._backtrans_queue: queue.Queue[_BackTransTask | None] = queue.Queue(maxsize=32)
         self._confirm_speak_queue: queue.Queue[_ApprovedSpeakTask | None] = queue.Queue(maxsize=16)
         self._workers: list[threading.Thread] = []
@@ -225,6 +232,20 @@ class TranslationSession:
         self._telemetry_thread: threading.Thread | None = None
         self._active_jobs = 0
         self._idle_cv = threading.Condition(self._lock)
+
+        # Direction B per-language dangling-clause carry-over buffer (zero cross-language bleed)
+        self._peer_pending_lock = threading.RLock()
+        self._peer_pending_a: str = ""
+        self._peer_pending_b: str = ""
+        self._peer_pending_ts: float = 0.0
+        self._peer_pending_hops: int = 0
+        self._peer_pending_lang: str = ""
+        self._peer_pending_tgt_lang: str = ""
+        self._peer_pending_timer: threading.Timer | None = None
+        self._peer_pending_gen: int = 0
+        self._peer_pending_flush_s: float = 2.5
+        self._peer_pending_max_hops: int = 2
+        self._peer_pending_max_chars: int = 240
 
         # Confirmation & subtitle session state (memory-only by default)
         self._pending: dict[str, PendingConfirmation] = {}
@@ -1003,6 +1024,7 @@ class TranslationSession:
         if was_running:
             self.stop()
 
+        self._clear_peer_pending()
         self.config.local_lang = loc
         self.config.remote_lang = rem
         if not self._injected_vad_a:
@@ -1045,6 +1067,7 @@ class TranslationSession:
         if was_running:
             self.stop()
 
+        self._clear_peer_pending()
         self.config.set_scenario(target_scen)
         if not had_models and not was_running:
             self._set_state(PipelineState.IDLE, f"Scenario set to {target_scen.value}")
@@ -1365,6 +1388,7 @@ class TranslationSession:
             raise
 
         self._session_start_ts = time.time()
+        self._clear_peer_pending()
         self._drain_worker_queues()
         if self._vad_a is not None:
             self._vad_a.reset()
@@ -1430,6 +1454,7 @@ class TranslationSession:
     def stop(self, *, unload_models: bool = False) -> None:
         """Stop capture/playback streams and pipeline workers cleanly (optionally releasing GPU VRAM)."""
         self.barge_in()
+        self._clear_peer_pending()
         with self._lock:
             self._run_seq += 1
             if not self._running and not self._workers:
@@ -1682,6 +1707,7 @@ class TranslationSession:
         """Pause/resume remote caller audio transcription & translation (Direction B)."""
         self.config.loopback_muted = bool(muted)
         if self.config.loopback_muted:
+            self._clear_peer_pending()
             if self._vad_b is not None:
                 self._vad_b.reset()
             self._loopback_rms = 0.0
@@ -2493,6 +2519,214 @@ class TranslationSession:
             except Exception:
                 pass
 
+    def _clear_peer_pending(self) -> None:
+        """Cancel any pending Direction B clause-flush timer and clear carried-over text."""
+        with self._peer_pending_lock:
+            timer = self._peer_pending_timer
+            self._peer_pending_timer = None
+            self._peer_pending_gen += 1
+            self._peer_pending_a = ""
+            self._peer_pending_b = ""
+            self._peer_pending_ts = 0.0
+            self._peer_pending_hops = 0
+            self._peer_pending_lang = ""
+            self._peer_pending_tgt_lang = ""
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _arm_peer_pending_timer_locked(self, gen: int, run_seq: int) -> None:
+        old = self._peer_pending_timer
+        self._peer_pending_timer = None
+        if old is not None:
+            try:
+                old.cancel()
+            except Exception:
+                pass
+        delay_s = max(0.05, float(self._peer_pending_flush_s))
+        timer = threading.Timer(delay_s, self._on_peer_pending_timeout, args=(gen, run_seq))
+        timer.daemon = True
+        self._peer_pending_timer = timer
+        timer.start()
+
+    def _on_peer_pending_timeout(self, expected_gen: int, expected_run_seq: int) -> None:
+        with self._peer_pending_lock:
+            if expected_gen != self._peer_pending_gen or (not self._peer_pending_a and not self._peer_pending_b):
+                return
+            self._peer_pending_timer = None
+
+        with self._lock:
+            has_workers = bool(self._workers)
+            is_running = self._running
+            cur_seq = self._run_seq
+
+        if not is_running or self.config.loopback_muted:
+            self._clear_peer_pending()
+            return
+        if has_workers and expected_run_seq != cur_seq:
+            return
+
+        if has_workers:
+            flush_task = _DirBFlushTask(
+                flush_gen=expected_gen,
+                run_seq=cur_seq,
+                created_ts=time.perf_counter(),
+            )
+            self._begin_job()
+            try:
+                self._dir_b_queue.put_nowait(flush_task)
+            except queue.Full:
+                self._end_job()
+                self._flush_peer_pending(expected_gen=expected_gen)
+        else:
+            self._flush_peer_pending(expected_gen=expected_gen)
+
+    def _flush_peer_pending(self, *, expected_gen: int | None = None) -> bool:
+        """Translate and emit any held Direction B dangling clause after timeout."""
+        with self._peer_pending_lock:
+            if expected_gen is not None and expected_gen != self._peer_pending_gen:
+                return False
+            pend_a = self._peer_pending_a
+            pend_b = self._peer_pending_b
+            src_lang = self._peer_pending_lang or self.remote_lang
+            tgt_lang = self._peer_pending_tgt_lang or self.local_lang
+            if not pend_a and not pend_b:
+                return False
+            timer = self._peer_pending_timer
+            self._peer_pending_timer = None
+            self._peer_pending_gen += 1
+            self._peer_pending_a = ""
+            self._peer_pending_b = ""
+            self._peer_pending_ts = 0.0
+            self._peer_pending_hops = 0
+            self._peer_pending_lang = ""
+            self._peer_pending_tgt_lang = ""
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+        if not self._running or self._translator is None or self.config.loopback_muted:
+            return False
+        if src_lang != self.remote_lang:
+            return False
+
+        self._emit_diagnostic(
+            "clause_flush",
+            f"Auto-flushed pending {src_lang} dangling clause after {self._peer_pending_flush_s:.1f}s timeout.",
+        )
+        self._translate_and_emit_peer(
+            utterance_id=f"peer-flush-{uuid.uuid4().hex[:8]}",
+            text_a=pend_a,
+            text_b=pend_b,
+            src_lang=src_lang,
+            tgt_lang=tgt_lang,
+            vad_ms=0.0,
+            asr_ms=0.0,
+            duration_ms=0.0,
+            created_ts=time.perf_counter(),
+        )
+        return True
+
+    def _translate_and_emit_peer(
+        self,
+        *,
+        utterance_id: str,
+        text_a: str,
+        text_b: str,
+        src_lang: str,
+        tgt_lang: str,
+        vad_ms: float,
+        asr_ms: float,
+        duration_ms: float,
+        created_ts: float,
+    ) -> None:
+        if not self._running or self._translator is None:
+            return
+        src_pack = self._get_pack_safe(src_lang)
+        clean_a = (text_a or "").strip()
+        clean_b = (text_b or "").strip()
+        src_display = clean_a or clean_b
+        if not src_display:
+            return
+
+        if (
+            self._peer_asr_secondary is not None
+            and clean_a
+            and clean_b
+            and hasattr(self._translator, "translate_dual_asr")
+        ):
+            mt_rules = src_pack.mt_rules if src_pack is not None else None
+            try:
+                dual_res = self._translator.translate_dual_asr(
+                    clean_a,
+                    clean_b,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    glossary=self.glossary,
+                    mt_rules=mt_rules,
+                )
+            except TypeError:
+                dual_res = self._translator.translate_dual_asr(
+                    clean_a,
+                    clean_b,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    glossary=self.glossary,
+                )
+            tgt_text = dual_res.tgt_text
+            glossary_hits = list(getattr(dual_res, "glossary_hits", []))
+            mt_ms = float(getattr(dual_res, "latency_ms", 0.0))
+            src_final = getattr(dual_res, "src_text", clean_a) or clean_a
+        else:
+            effective_src = clean_a if clean_a else clean_b
+            tgt_text, _en_pivot, glossary_hits, mt_ms, src_final = self._run_translate(
+                effective_src, src_lang, tgt_lang
+            )
+        if not any(ch.isalnum() for ch in tgt_text):
+            return
+        e2e_ms = round((time.perf_counter() - created_ts) * 1000.0, 2)
+        self._dir_b_e2e_ms = e2e_ms
+
+        rec = SubtitleRecord(
+            utterance_id=utterance_id,
+            direction=Direction.DIR_B_MY_TO_ZH,
+            speaker="Caller",
+            source_text=src_final or src_display,
+            translated_text=tgt_text,
+            timestamp=time.time(),
+            duration_ms=duration_ms,
+            e2e_ms=e2e_ms,
+            src_lang=src_lang,
+            tgt_lang=tgt_lang,
+        )
+        self._record_subtitle(rec)
+
+        cb_u = self.on_utterance
+        if cb_u is not None:
+            try:
+                cb_u(
+                    UtteranceEvent(
+                        utterance_id=utterance_id,
+                        direction=Direction.DIR_B_MY_TO_ZH,
+                        src_text=src_final or src_display,
+                        tgt_text=tgt_text,
+                        glossary_hits=list(glossary_hits),
+                        vad_ms=vad_ms,
+                        asr_ms=asr_ms,
+                        mt_ms=mt_ms,
+                        e2e_ms=e2e_ms,
+                        status="completed",
+                        src_lang=src_lang,
+                        tgt_lang=tgt_lang,
+                    )
+                )
+            except Exception:
+                pass
+
     def _dir_b_worker(self) -> None:
         while self._running:
             try:
@@ -2502,7 +2736,11 @@ class TranslationSession:
             if task is None:
                 break
             try:
-                self._process_dir_b_task(task)
+                if isinstance(task, _DirBFlushTask):
+                    if task.run_seq == self._run_seq:
+                        self._flush_peer_pending(expected_gen=task.flush_gen)
+                else:
+                    self._process_dir_b_task(task)
             except Exception as exc:
                 self._emit_error(f"Direction B error: {exc}", exc)
             finally:
@@ -2554,79 +2792,109 @@ class TranslationSession:
                     pass
             return
 
-        if (
-            self._peer_asr_secondary is not None
-            and disp_a
-            and disp_b
-            and hasattr(self._translator, "translate_dual_asr")
-        ):
-            mt_rules = src_pack.mt_rules if src_pack is not None else None
+        # 1. Atomically pop any pending dangling tail for the SAME remote language & disarm old timer
+        with self._peer_pending_lock:
+            old_timer = self._peer_pending_timer
+            self._peer_pending_timer = None
+            self._peer_pending_gen += 1
+            if self._peer_pending_lang == src_lang:
+                prev_a = self._peer_pending_a
+                prev_b = self._peer_pending_b
+                prev_hops = self._peer_pending_hops
+            else:
+                prev_a = ""
+                prev_b = ""
+                prev_hops = 0
+            self._peer_pending_a = ""
+            self._peer_pending_b = ""
+            self._peer_pending_ts = 0.0
+            self._peer_pending_hops = 0
+            self._peer_pending_lang = ""
+            self._peer_pending_tgt_lang = ""
+        if old_timer is not None:
             try:
-                dual_res = self._translator.translate_dual_asr(
-                    raw_for_mt or disp_a,
-                    disp_b,
-                    src_lang=src_lang,
-                    tgt_lang=tgt_lang,
-                    glossary=self.glossary,
-                    mt_rules=mt_rules,
-                )
-            except TypeError:
-                dual_res = self._translator.translate_dual_asr(
-                    raw_for_mt or disp_a,
-                    disp_b,
-                    src_lang=src_lang,
-                    tgt_lang=tgt_lang,
-                    glossary=self.glossary,
-                )
-            tgt_text = dual_res.tgt_text
-            glossary_hits = list(getattr(dual_res, "glossary_hits", []))
-            mt_ms = float(getattr(dual_res, "latency_ms", 0.0))
-            src_final = getattr(dual_res, "src_text", disp_a) or disp_a
-        else:
-            effective_src = raw_for_mt if disp_a else disp_b
-            tgt_text, _en_pivot, glossary_hits, mt_ms, src_final = self._run_translate(
-                effective_src, src_lang, tgt_lang
-            )
-        if not any(ch.isalnum() for ch in tgt_text):
-            return
-        e2e_ms = round((time.perf_counter() - task.created_ts) * 1000.0, 2)
-        self._dir_b_e2e_ms = e2e_ms
-
-        rec = SubtitleRecord(
-            utterance_id=task.utterance_id,
-            direction=Direction.DIR_B_MY_TO_ZH,
-            speaker="Caller",
-            source_text=src_final or src_display,
-            translated_text=tgt_text,
-            timestamp=time.time(),
-            duration_ms=task.segment.duration_ms,
-            e2e_ms=e2e_ms,
-            src_lang=src_lang,
-            tgt_lang=tgt_lang,
-        )
-        self._record_subtitle(rec)
-
-        cb_u = self.on_utterance
-        if cb_u is not None:
-            try:
-                cb_u(
-                    UtteranceEvent(
-                        utterance_id=task.utterance_id,
-                        direction=Direction.DIR_B_MY_TO_ZH,
-                        src_text=src_final or src_display,
-                        tgt_text=tgt_text,
-                        glossary_hits=list(glossary_hits),
-                        vad_ms=task.vad_ms,
-                        asr_ms=asr_ms,
-                        mt_ms=mt_ms,
-                        e2e_ms=e2e_ms,
-                        status="completed",
-                        src_lang=src_lang,
-                        tgt_lang=tgt_lang,
-                    )
-                )
+                old_timer.cancel()
             except Exception:
                 pass
+
+        # 2. Merge carried-over dangling prefix with current segment using language-isolated joiner
+        cur_a = (raw_for_mt or disp_a).strip()
+        cur_b = (disp_b or "").strip()
+
+        def _join_carried(prefix: str, nxt: str) -> str:
+            if not prefix:
+                return nxt
+            if not nxt:
+                return prefix
+            if src_pack is not None and hasattr(src_pack, "join_carried_text"):
+                return src_pack.join_carried_text(prefix, nxt)
+            return f"{prefix} {nxt}".strip()
+
+        merged_a = _join_carried(prev_a, cur_a)
+        merged_b = _join_carried(prev_b, cur_b) if (prev_b or cur_b) else ""
+
+        # 3. Apply strictly per-language complete-vs-dangling clause boundary split
+        if src_pack is not None and hasattr(src_pack, "split_dual_complete_and_dangling"):
+            (comp_a, comp_b), (tail_a, tail_b) = src_pack.split_dual_complete_and_dangling(merged_a, merged_b)
+        else:
+            (comp_a, comp_b), (tail_a, tail_b) = (merged_a, merged_b), ("", "")
+
+        has_comp = bool(comp_a or comp_b)
+        has_tail = bool(tail_a or tail_b)
+        tail_len = max(len(tail_a), len(tail_b))
+
+        if has_tail:
+            if not has_comp:
+                next_hops = prev_hops + 1
+                if next_hops < self._peer_pending_max_hops and tail_len <= self._peer_pending_max_chars:
+                    with self._peer_pending_lock:
+                        self._peer_pending_gen += 1
+                        gen = self._peer_pending_gen
+                        self._peer_pending_a = tail_a
+                        self._peer_pending_b = tail_b
+                        self._peer_pending_ts = time.monotonic()
+                        self._peer_pending_hops = next_hops
+                        self._peer_pending_lang = src_lang
+                        self._peer_pending_tgt_lang = tgt_lang
+                        self._arm_peer_pending_timer_locked(gen, self._run_seq)
+                    self._emit_diagnostic(
+                        "clause_hold",
+                        f"Holding dangling {src_lang} clause (hop {next_hops}): '{tail_a or tail_b}'",
+                    )
+                    return
+                # Carry-over cap reached -> force-emit full merged text immediately
+                comp_a, comp_b = merged_a, merged_b
+                tail_a = tail_b = ""
+            elif tail_len <= self._peer_pending_max_chars:
+                with self._peer_pending_lock:
+                    self._peer_pending_gen += 1
+                    gen = self._peer_pending_gen
+                    self._peer_pending_a = tail_a
+                    self._peer_pending_b = tail_b
+                    self._peer_pending_ts = time.monotonic()
+                    self._peer_pending_hops = 1
+                    self._peer_pending_lang = src_lang
+                    self._peer_pending_tgt_lang = tgt_lang
+                    self._arm_peer_pending_timer_locked(gen, self._run_seq)
+                self._emit_diagnostic(
+                    "clause_split",
+                    f"Split {src_lang} clause: emit='{comp_a or comp_b}' | carry='{tail_a or tail_b}'",
+                )
+            else:
+                # Dangling tail exceeds max carry length -> emit entire merged utterance
+                comp_a, comp_b = merged_a, merged_b
+
+        self._translate_and_emit_peer(
+            utterance_id=task.utterance_id,
+            text_a=comp_a,
+            text_b=comp_b,
+            src_lang=src_lang,
+            tgt_lang=tgt_lang,
+            vad_ms=task.vad_ms,
+            asr_ms=asr_ms,
+            duration_ms=task.segment.duration_ms,
+            created_ts=task.created_ts,
+        )
 
     # ------------------------------------------------------------------
     # Telemetry

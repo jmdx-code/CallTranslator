@@ -6,6 +6,7 @@ intentionally disabled to preserve VRAM and latency.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 
 from ...core.types import QualityTier, UsageScenario
@@ -28,6 +29,32 @@ from ._common import (
 )
 
 
+_EN_DANGLING_RE = re.compile(
+    r"(?:,\s*$|\b(?:instead\s+of|because\s+of|in\s+order\s+to|and|but|or|because|that|to|of|in|for|with|if)\s*$)",
+    re.IGNORECASE,
+)
+
+
+def _en_is_dangling(text: str) -> bool:
+    s = (text or "").strip()
+    if len(s) < 2:
+        return False
+    if s.endswith((".", "!", "?")):
+        return False
+    return bool(_EN_DANGLING_RE.search(s))
+
+
+def _en_split_last_boundary(text: str) -> tuple[str, str] | None:
+    parts = split_latin_sentences(text)
+    if len(parts) < 2:
+        return None
+    tail = parts[-1].strip()
+    comp = " ".join(parts[:-1]).strip()
+    if len(comp) >= 4 and len(tail) >= 4:
+        return (comp, tail)
+    return None
+
+
 class EnglishRulePack(LanguageRulePack):
     """Isolated rules for English (EN)."""
 
@@ -39,6 +66,20 @@ class EnglishRulePack(LanguageRulePack):
 
     def split_clauses(self, text: str) -> list[str]:
         return split_latin_sentences(text)
+
+    def split_at_clause_boundary(self, text: str) -> tuple[str, str] | None:
+        return _en_split_last_boundary(text)
+
+    def split_complete_and_dangling(self, text: str) -> tuple[str, str]:
+        s = (text or "").strip()
+        if not s:
+            return ("", "")
+        if not _en_is_dangling(s):
+            return (s, "")
+        boundary = _en_split_last_boundary(s)
+        if boundary is not None:
+            return boundary
+        return ("", s)
 
     def prepare_for_tts(self, text: str) -> str:
         return clean_tts_punctuation(unicodedata.normalize("NFC", text or ""))

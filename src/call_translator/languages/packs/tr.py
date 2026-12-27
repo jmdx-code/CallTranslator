@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
 
 from ...core.types import QualityTier, UsageScenario
@@ -24,6 +25,32 @@ from ._common import (
 )
 
 
+_TR_DANGLING_RE = re.compile(
+    r"(?:,\s*$|\b(?:ya\s+da|ve|ama|fakat|ancak|çünkü|için|ile|gibi|kadar|eğer|ki|veya|yerine|rağmen)\s*$)",
+    re.IGNORECASE,
+)
+
+
+def _tr_is_dangling(text: str) -> bool:
+    s = unicodedata.normalize("NFC", (text or "").strip())
+    if len(s) < 2:
+        return False
+    if s.endswith((".", "!", "?")):
+        return False
+    return bool(_TR_DANGLING_RE.search(s))
+
+
+def _tr_split_last_boundary(text: str) -> tuple[str, str] | None:
+    parts = split_latin_sentences(unicodedata.normalize("NFC", text or ""))
+    if len(parts) < 2:
+        return None
+    tail = parts[-1].strip()
+    comp = " ".join(parts[:-1]).strip()
+    if len(comp) >= 4 and len(tail) >= 4:
+        return (comp, tail)
+    return None
+
+
 class TurkishRulePack(LanguageRulePack):
     """Isolated rules for Turkish (TR) — preserves dotted/dotless İ/ı NFC & SOV clauses."""
 
@@ -35,6 +62,20 @@ class TurkishRulePack(LanguageRulePack):
 
     def split_clauses(self, text: str) -> list[str]:
         return split_latin_sentences(unicodedata.normalize("NFC", text or ""))
+
+    def split_at_clause_boundary(self, text: str) -> tuple[str, str] | None:
+        return _tr_split_last_boundary(text)
+
+    def split_complete_and_dangling(self, text: str) -> tuple[str, str]:
+        s = unicodedata.normalize("NFC", (text or "").strip())
+        if not s:
+            return ("", "")
+        if not _tr_is_dangling(s):
+            return (s, "")
+        boundary = _tr_split_last_boundary(s)
+        if boundary is not None:
+            return boundary
+        return ("", s)
 
     def prepare_for_tts(self, text: str) -> str:
         return clean_tts_punctuation(unicodedata.normalize("NFC", text or ""))
