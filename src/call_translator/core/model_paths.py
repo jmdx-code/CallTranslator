@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import http.client
+import inspect
 import os
 import shutil
+import socket
 import sys
 import tempfile
+import threading
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -16,6 +22,27 @@ from .compliance import configure_offline_env
 from .config import get_app_root, load_config
 from .portable import get_cache_dir, get_models_dir, is_strict_portable_mode
 from .types import ModelArtifactStatus, ModelTier, UsageScenario, normalize_usage_scenario
+
+
+class DownloadCancelledError(RuntimeError):
+    """Raised when a model download is aborted cleanly via cancel_event."""
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadProgress:
+    """Structured live byte-level download progress for UI and batch downloaders."""
+
+    model_key: str
+    model_name_zh: str
+    file_name: str
+    item_index: int
+    item_total: int
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    speed_bps: float = 0.0
+    eta_s: float | None = None
+    percent: float = 0.0
+    status_zh: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -935,6 +962,179 @@ def all_required_models_cached(
     return all(resolve_model_status(k, app_root=app_root).is_ready for k in keys)
 
 
+class _DownloadSpeedMeter:
+    """EWMA download throughput (bytes/sec), ETA (seconds), and percentage tracker."""
+
+    def __init__(self, *, alpha: float = 0.30, now: float | None = None) -> None:
+        self._alpha = max(0.05, min(0.95, float(alpha)))
+        t0 = time.monotonic() if now is None else float(now)
+        self._start_time = t0
+        self._last_time = t0
+        self._start_bytes = 0
+        self._last_bytes = 0
+        self.speed_bps: float = 0.0
+
+    def reset(self, *, initial_bytes: int = 0, now: float | None = None) -> None:
+        t0 = time.monotonic() if now is None else float(now)
+        b0 = max(0, int(initial_bytes))
+        self._start_time = t0
+        self._last_time = t0
+        self._start_bytes = b0
+        self._last_bytes = b0
+        self.speed_bps = 0.0
+
+    def update(
+        self,
+        downloaded_bytes: int,
+        total_bytes: int,
+        *,
+        now: float | None = None,
+    ) -> tuple[float, float | None, float]:
+        cur_bytes = max(0, int(downloaded_bytes))
+        tot_bytes = max(0, int(total_bytes))
+        t = time.monotonic() if now is None else float(now)
+
+        if cur_bytes < self._last_bytes:
+            # Restarted stream (e.g. after retry or new file)
+            self.reset(initial_bytes=cur_bytes, now=t)
+
+        dt = t - self._last_time
+        dbytes = cur_bytes - self._last_bytes
+        if dt >= 0.05 and dbytes > 0:
+            inst_bps = dbytes / dt
+            if self.speed_bps <= 0.0:
+                self.speed_bps = inst_bps
+            else:
+                self.speed_bps = (self._alpha * inst_bps) + ((1.0 - self._alpha) * self.speed_bps)
+            self._last_time = t
+            self._last_bytes = cur_bytes
+        elif self.speed_bps <= 0.0 and cur_bytes > self._start_bytes:
+            elapsed = t - self._start_time
+            if elapsed >= 0.05:
+                self.speed_bps = (cur_bytes - self._start_bytes) / elapsed
+
+        if tot_bytes > 0:
+            percent = max(0.0, min(100.0, (cur_bytes / tot_bytes) * 100.0))
+        else:
+            percent = 0.0
+
+        if tot_bytes > 0 and cur_bytes >= tot_bytes:
+            eta_s: float | None = 0.0
+        elif tot_bytes > 0 and self.speed_bps > 0.0:
+            eta_s = max(0.0, (tot_bytes - cur_bytes) / self.speed_bps)
+        else:
+            eta_s = None
+
+        return self.speed_bps, eta_s, percent
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelledError("已取消模型下载")
+
+
+def _is_transient_network_error(exc: BaseException) -> bool:
+    """Return True only for retryable transient network/HTTP errors (never cancel/disk-full/missing)."""
+    if isinstance(
+        exc,
+        (
+            DownloadCancelledError,
+            KeyboardInterrupt,
+            FileNotFoundError,
+            PermissionError,
+            ValueError,
+            KeyError,
+            zipfile.BadZipFile,
+        ),
+    ):
+        return False
+    if isinstance(exc, OSError):
+        if getattr(exc, "errno", None) == 28 or getattr(exc, "winerror", None) in (112, 39):
+            return False
+    if isinstance(exc, urllib.error.HTTPError):
+        return int(getattr(exc, "code", 0) or 0) in (408, 429, 500, 502, 503, 504)
+    if isinstance(
+        exc,
+        (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            socket.timeout,
+            http.client.HTTPException,
+        ),
+    ):
+        return True
+
+    # Handle httpx / requests / huggingface_hub network exceptions without hard-importing them
+    cls_name = type(exc).__name__
+    mod_name = type(exc).__module__ or ""
+    if any(pkg in mod_name for pkg in ("httpx", "httpcore", "requests", "urllib3", "huggingface_hub")):
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        if status_code is not None:
+            return int(status_code) in (408, 429, 500, 502, 503, 504)
+        transient_names = (
+            "Timeout",
+            "ConnectError",
+            "ReadError",
+            "WriteError",
+            "RemoteProtocolError",
+            "NetworkError",
+            "ConnectionError",
+            "ChunkedEncodingError",
+            "ProtocolError",
+            "ProxyError",
+            "SSLError",
+        )
+        return any(tok in cls_name for tok in transient_names)
+    return False
+
+
+def _sleep_with_cancel(seconds: float, cancel_event: threading.Event | None) -> None:
+    if seconds <= 0:
+        _check_cancelled(cancel_event)
+        return
+    if cancel_event is not None:
+        if cancel_event.wait(timeout=seconds):
+            raise DownloadCancelledError("已取消模型下载")
+    else:
+        time.sleep(seconds)
+
+
+def _dispatch_download_progress(
+    progress_cb: Callable[..., Any] | None,
+    progress: DownloadProgress,
+    *,
+    prefer_structured: bool = False,
+) -> None:
+    """Dispatch DownloadProgress to structured 1-arg callbacks or legacy 2-arg (key, msg) callbacks."""
+    if progress_cb is None:
+        return
+    try:
+        sig = inspect.signature(progress_cb)
+        pos_params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+        if len(pos_params) == 1 and not has_varargs:
+            progress_cb(progress)
+            return
+        if len(pos_params) >= 2 and not has_varargs:
+            progress_cb(progress.model_key, progress.status_zh)
+            return
+    except (TypeError, ValueError):
+        pass
+
+    if prefer_structured:
+        progress_cb(progress)
+        return
+    try:
+        progress_cb(progress.model_key, progress.status_zh)
+    except TypeError:
+        progress_cb(progress)
+
+
 def _emit_progress(progress_cb: Callable[..., Any] | None, key: str, message: str) -> None:
     if progress_cb is None:
         return
@@ -963,9 +1163,12 @@ def _copy_and_verify_files(
     file_map: dict[str, Path],
     target_dir: Path,
     required_files: tuple[str, ...],
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
     for fname in required_files:
+        _check_cancelled(cancel_event)
         src_file = file_map.get(fname)
         if src_file is None or not src_file.is_file():
             raise FileNotFoundError(f"缺少必要模型文件: {fname}")
@@ -976,11 +1179,19 @@ def _copy_and_verify_files(
         if src_file.resolve() == dest_file.resolve():
             continue
         tmp_dest = target_dir / f".{fname}.part"
-        shutil.copy2(src_file, tmp_dest)
-        if tmp_dest.stat().st_size <= 0:
+        try:
+            with src_file.open("rb") as src_fh, tmp_dest.open("wb") as dst_fh:
+                while True:
+                    _check_cancelled(cancel_event)
+                    chunk = src_fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    dst_fh.write(chunk)
+            if tmp_dest.stat().st_size <= 0:
+                raise ValueError(f"复制后的模型文件为空 (0 字节): {dest_file}")
+            os.replace(tmp_dest, dest_file)
+        finally:
             tmp_dest.unlink(missing_ok=True)
-            raise ValueError(f"复制后的模型文件为空 (0 字节): {dest_file}")
-        os.replace(tmp_dest, dest_file)
 
     for fname in required_files:
         final_file = target_dir / fname
@@ -1014,54 +1225,186 @@ def download_model(
     hf_model_repo: str | None = None,
     app_root: Path | None = None,
     progress_cb: Callable[..., Any] | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+    max_retries: int = 2,
+    item_index: int = 1,
+    item_total: int = 1,
+    retry_backoff_s: float = 1.5,
+    _prefer_structured: bool = False,
 ) -> ModelArtifactStatus:
-    """Resumable HuggingFace or direct-archive download materialized into <models_dir>/<key>/."""
+    """Resumable HuggingFace or direct-archive download materialized into <models_dir>/<key>/.
+
+    Supports live byte-level ``DownloadProgress`` callbacks (EWMA speed + ETA),
+    clean ``cancel_event`` abort with ``.part`` cleanup, and automatic retries on
+    transient network errors. Fully backward-compatible with legacy 2-arg
+    ``progress_cb(key, message)`` callers.
+    """
+    _check_cancelled(cancel_event)
     spec = get_model_spec(key)
     models_root = _get_models_root(app_root)
     target_dir = models_root / spec.key
+    model_name_zh = spec.zh_name or spec.key
+    default_file_name = (
+        spec.required_files[0]
+        if len(spec.required_files) == 1
+        else f"{len(spec.required_files)} 个文件"
+    )
+    hint_total_bytes = max(0, int(spec.size_hint_mb)) * 1024 * 1024
+    eff_retries = max(0, int(max_retries))
+    idx = max(1, int(item_index))
+    tot_items = max(idx, int(item_total))
+
+    def _emit(
+        status_zh: str,
+        *,
+        file_name: str = default_file_name,
+        downloaded_bytes: int = 0,
+        total_bytes: int = hint_total_bytes,
+        speed_bps: float = 0.0,
+        eta_s: float | None = None,
+        percent: float = 0.0,
+    ) -> None:
+        prog = DownloadProgress(
+            model_key=spec.key,
+            model_name_zh=model_name_zh,
+            file_name=file_name,
+            item_index=idx,
+            item_total=tot_items,
+            downloaded_bytes=max(0, int(downloaded_bytes)),
+            total_bytes=max(0, int(total_bytes)),
+            speed_bps=max(0.0, float(speed_bps)),
+            eta_s=eta_s,
+            percent=max(0.0, min(100.0, float(percent))),
+            status_zh=status_zh,
+        )
+        _dispatch_download_progress(progress_cb, prog, prefer_structured=_prefer_structured)
 
     if spec.direct_archive_url:
         cache_root = (Path(app_root) / "cache") if app_root is not None else get_cache_dir()
         dl_dir = cache_root / "downloads"
         dl_dir.mkdir(parents=True, exist_ok=True)
         archive_path = dl_dir / f"{spec.key}.zip"
-        _emit_progress(progress_cb, spec.key, f"正在下载运行库压缩包 {spec.zh_name or spec.key}...")
-        req = urllib.request.Request(
-            spec.direct_archive_url,
-            headers={"User-Agent": "CallTranslator/0.4"},
-        )
+        archive_file_name = f"{spec.key}.zip"
         tmp_zip = dl_dir / f".{spec.key}.zip.part"
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp, tmp_zip.open("wb") as fh:
-                shutil.copyfileobj(resp, fh)
-            os.replace(tmp_zip, archive_path)
-            _emit_progress(progress_cb, spec.key, f"正在解压并校验 {spec.zh_name or spec.key}...")
-            tmp_extract_root = cache_root / "tmp"
-            tmp_extract_root.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=str(tmp_extract_root)) as ext_dir_str:
-                ext_dir = Path(ext_dir_str)
-                with zipfile.ZipFile(archive_path, "r") as zf:
-                    zf.extractall(ext_dir)
-                file_map: dict[str, Path] = {}
-                missing: list[str] = []
-                for fname in spec.required_files:
-                    found = _find_file_in_source(ext_dir, fname)
-                    if found is None:
-                        missing.append(fname)
-                    else:
-                        file_map[fname] = found
-                if missing:
-                    raise FileNotFoundError(
-                        f"压缩包解压完成但缺少必要文件: {', '.join(missing)}"
+
+        for attempt in range(eff_retries + 1):
+            _check_cancelled(cancel_event)
+            meter = _DownloadSpeedMeter()
+            _emit(
+                f"正在下载运行库压缩包 {model_name_zh}...",
+                file_name=archive_file_name,
+                downloaded_bytes=0,
+                total_bytes=hint_total_bytes,
+                percent=0.0,
+            )
+            req = urllib.request.Request(
+                spec.direct_archive_url,
+                headers={"User-Agent": "CallTranslator/0.4"},
+            )
+            downloaded = 0
+            total_bytes = hint_total_bytes
+            last_emit_ts = 0.0
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    header_len = resp.headers.get("Content-Length") if resp.headers else None
+                    if header_len:
+                        try:
+                            parsed_len = int(header_len)
+                            if parsed_len > 0:
+                                total_bytes = parsed_len
+                        except ValueError:
+                            pass
+                    with tmp_zip.open("wb") as fh:
+                        while True:
+                            _check_cancelled(cancel_event)
+                            chunk = resp.read(64 * 1024)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            downloaded += len(chunk)
+                            now = time.monotonic()
+                            speed_bps, eta_s, pct = meter.update(downloaded, total_bytes, now=now)
+                            if (now - last_emit_ts) >= 0.10 or (total_bytes > 0 and downloaded >= total_bytes):
+                                last_emit_ts = now
+                                _emit(
+                                    f"正在下载 {model_name_zh}...",
+                                    file_name=archive_file_name,
+                                    downloaded_bytes=downloaded,
+                                    total_bytes=total_bytes,
+                                    speed_bps=speed_bps,
+                                    eta_s=eta_s,
+                                    percent=pct,
+                                )
+                _check_cancelled(cancel_event)
+                if not tmp_zip.is_file() or tmp_zip.stat().st_size <= 0:
+                    raise ValueError(f"下载的压缩包为空 (0 字节): {spec.direct_archive_url}")
+                os.replace(tmp_zip, archive_path)
+                break
+            except Exception as exc:
+                tmp_zip.unlink(missing_ok=True)
+                if isinstance(exc, DownloadCancelledError):
+                    raise
+                if attempt < eff_retries and _is_transient_network_error(exc):
+                    _emit(
+                        f"网络波动，正在进行第 {attempt + 1}/{eff_retries} 次自动重试 {model_name_zh}...",
+                        file_name=archive_file_name,
+                        downloaded_bytes=0,
+                        total_bytes=total_bytes,
+                        percent=0.0,
                     )
-                _copy_and_verify_files(file_map, target_dir, spec.required_files)
-            _emit_progress(progress_cb, spec.key, f"已完成 {spec.zh_name or spec.key}")
-        finally:
-            tmp_zip.unlink(missing_ok=True)
+                    _sleep_with_cancel(min(retry_backoff_s * (attempt + 1), 3.0), cancel_event)
+                    continue
+                raise
+            finally:
+                tmp_zip.unlink(missing_ok=True)
+
+        _check_cancelled(cancel_event)
+        archive_size = archive_path.stat().st_size if archive_path.is_file() else hint_total_bytes
+        _emit(
+            f"正在解压并校验 {model_name_zh}...",
+            file_name=archive_file_name,
+            downloaded_bytes=archive_size,
+            total_bytes=archive_size,
+            percent=99.0,
+            eta_s=0.0,
+        )
+        tmp_extract_root = cache_root / "tmp"
+        tmp_extract_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(tmp_extract_root)) as ext_dir_str:
+            ext_dir = Path(ext_dir_str)
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                zf.extractall(ext_dir)
+            _check_cancelled(cancel_event)
+            file_map: dict[str, Path] = {}
+            missing: list[str] = []
+            for fname in spec.required_files:
+                found = _find_file_in_source(ext_dir, fname)
+                if found is None:
+                    missing.append(fname)
+                else:
+                    file_map[fname] = found
+            if missing:
+                raise FileNotFoundError(
+                    f"压缩包解压完成但缺少必要文件: {', '.join(missing)}"
+                )
+            _copy_and_verify_files(
+                file_map, target_dir, spec.required_files, cancel_event=cancel_event
+            )
+        final_bytes = sum((target_dir / f).stat().st_size for f in spec.required_files)
+        _emit(
+            f"已完成 {model_name_zh}",
+            file_name=archive_file_name,
+            downloaded_bytes=final_bytes,
+            total_bytes=final_bytes,
+            percent=100.0,
+            eta_s=0.0,
+        )
         return resolve_model_status(spec.key, app_root=app_root)
 
     import huggingface_hub
     import huggingface_hub.constants as hf_constants
+    from huggingface_hub.utils import tqdm as hf_tqdm_base
 
     if app_root is not None:
         hf_hub_cache = Path(app_root) / "cache" / "huggingface" / "hub"
@@ -1088,23 +1431,137 @@ def download_model(
     else:
         allow_patterns = list(spec.required_files)
 
-    _emit_progress(progress_cb, spec.key, f"正在连接 HuggingFace 下载 {repo_id}...")
     prev_const_offline = getattr(hf_constants, "HF_HUB_OFFLINE", False)
     configure_offline_env(False)
     hf_constants.HF_HUB_OFFLINE = False
 
     try:
-        snapshot_dir = Path(
-            huggingface_hub.snapshot_download(
-                repo_id=repo_id,
-                cache_dir=str(hf_hub_cache),
-                allow_patterns=allow_patterns,
-            )
-        )
-        _emit_progress(progress_cb, spec.key, f"正在校验并写入本地模型目录 {target_dir.name}...")
+        snapshot_dir: Path | None = None
+        for attempt in range(eff_retries + 1):
+            _check_cancelled(cancel_event)
+            meter = _DownloadSpeedMeter()
+            meter_lock = threading.Lock()
+            last_emit_holder = [0.0]
 
-        file_map: dict[str, Path] = {}
-        missing: list[str] = []
+            _emit(
+                f"正在连接 HuggingFace 下载 {repo_id}...",
+                file_name=default_file_name,
+                downloaded_bytes=0,
+                total_bytes=hint_total_bytes,
+                percent=0.0,
+            )
+
+            class _HfProgressTqdm(hf_tqdm_base):
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    self._bar_name = str(kwargs.get("name", "") or "")
+                    self._is_byte_bar = (
+                        kwargs.get("unit") == "B"
+                        and self._bar_name != "huggingface_hub.snapshot_download.transfer"
+                    )
+                    self._tracked_n = max(0, int(kwargs.get("initial") or 0))
+                    kwargs["disable"] = True
+                    super().__init__(*args, **kwargs)
+                    if self._is_byte_bar and self._tracked_n > 0:
+                        with meter_lock:
+                            meter.reset(initial_bytes=self._tracked_n)
+                    _check_cancelled(cancel_event)
+
+                def _resolve_file_label(self) -> str:
+                    raw_desc = str(getattr(self, "desc", "") or "").strip()
+                    if (
+                        raw_desc
+                        and not raw_desc.startswith("Reconstructing")
+                        and not raw_desc.startswith("Downloading")
+                        and not raw_desc.startswith("Fetching")
+                    ):
+                        return raw_desc
+                    return default_file_name
+
+                def update(self, n: int | float | None = 1) -> bool | None:
+                    _check_cancelled(cancel_event)
+                    delta = int(n or 0)
+                    if delta > 0:
+                        self._tracked_n += delta
+                    res = super().update(n)
+                    if self._is_byte_bar:
+                        super_n = int(getattr(self, "n", 0) or 0)
+                        downloaded = max(self._tracked_n, super_n)
+                        self.n = downloaded
+                        tot = max(0, int(getattr(self, "total", 0) or 0))
+                        eff_tot = tot if tot > 0 else hint_total_bytes
+                        with meter_lock:
+                            now = time.monotonic()
+                            speed_bps, eta_s, pct = meter.update(downloaded, eff_tot, now=now)
+                            should_emit = (
+                                (now - last_emit_holder[0]) >= 0.10
+                                or (eff_tot > 0 and downloaded >= eff_tot)
+                                or (last_emit_holder[0] == 0.0 and downloaded > 0)
+                            )
+                            if should_emit:
+                                last_emit_holder[0] = now
+                        if should_emit:
+                            _emit(
+                                f"正在下载 {model_name_zh}...",
+                                file_name=self._resolve_file_label(),
+                                downloaded_bytes=downloaded,
+                                total_bytes=eff_tot,
+                                speed_bps=speed_bps,
+                                eta_s=eta_s,
+                                percent=pct,
+                            )
+                    return res
+
+                def refresh(self, *args: Any, **kwargs: Any) -> bool | None:
+                    _check_cancelled(cancel_event)
+                    return super().refresh(*args, **kwargs)
+
+            try:
+                try:
+                    snap_path = huggingface_hub.snapshot_download(
+                        repo_id=repo_id,
+                        cache_dir=str(hf_hub_cache),
+                        allow_patterns=allow_patterns,
+                        tqdm_class=_HfProgressTqdm,
+                    )
+                except TypeError as type_err:
+                    if "tqdm_class" in str(type_err):
+                        snap_path = huggingface_hub.snapshot_download(
+                            repo_id=repo_id,
+                            cache_dir=str(hf_hub_cache),
+                            allow_patterns=allow_patterns,
+                        )
+                    else:
+                        raise
+                snapshot_dir = Path(snap_path)
+                break
+            except Exception as exc:
+                if isinstance(exc, DownloadCancelledError):
+                    raise
+                if attempt < eff_retries and _is_transient_network_error(exc):
+                    _emit(
+                        f"网络波动，正在进行第 {attempt + 1}/{eff_retries} 次自动重试 {model_name_zh}...",
+                        file_name=default_file_name,
+                        downloaded_bytes=0,
+                        total_bytes=hint_total_bytes,
+                        percent=0.0,
+                    )
+                    _sleep_with_cancel(min(retry_backoff_s * (attempt + 1), 3.0), cancel_event)
+                    continue
+                raise
+
+        _check_cancelled(cancel_event)
+        assert snapshot_dir is not None
+        _emit(
+            f"正在校验并写入本地模型目录 {target_dir.name}...",
+            file_name=default_file_name,
+            downloaded_bytes=hint_total_bytes,
+            total_bytes=hint_total_bytes,
+            percent=99.0,
+            eta_s=0.0,
+        )
+
+        file_map = {}
+        missing = []
         for fname in spec.required_files:
             found = _find_file_in_source(snapshot_dir, fname, hf_subpath=spec.hf_subpath)
             if found is None:
@@ -1116,13 +1573,68 @@ def download_model(
                 f"仓库 {repo_id} 下载完成但缺少必要文件: {', '.join(missing)}"
             )
 
-        _copy_and_verify_files(file_map, target_dir, spec.required_files)
-        _emit_progress(progress_cb, spec.key, f"已完成 {spec.zh_name or spec.key}")
+        _copy_and_verify_files(
+            file_map, target_dir, spec.required_files, cancel_event=cancel_event
+        )
+        final_bytes = sum((target_dir / f).stat().st_size for f in spec.required_files)
+        _emit(
+            f"已完成 {model_name_zh}",
+            file_name=default_file_name,
+            downloaded_bytes=final_bytes,
+            total_bytes=final_bytes,
+            percent=100.0,
+            eta_s=0.0,
+        )
     finally:
         hf_constants.HF_HUB_OFFLINE = prev_const_offline
         configure_offline_env(True)
 
     return resolve_model_status(spec.key, app_root=app_root)
+
+
+def download_models_batch(
+    model_keys: Iterable[str],
+    *,
+    hf_model_repo: str | None = None,
+    progress_cb: Callable[..., Any] | None = None,
+    cancel_event: threading.Event | None = None,
+    app_root: Path | None = None,
+    max_retries: int = 2,
+    skip_ready: bool = True,
+    retry_backoff_s: float = 1.5,
+) -> list[ModelArtifactStatus]:
+    """Download multiple model artifacts sequentially with unified 1..N DownloadProgress & cancellation."""
+    _check_cancelled(cancel_event)
+    dedup_keys: list[str] = []
+    for raw_key in model_keys:
+        canon = get_model_spec(raw_key).key
+        if canon not in dedup_keys:
+            dedup_keys.append(canon)
+
+    initial_statuses: dict[str, ModelArtifactStatus] = {
+        k: resolve_model_status(k, app_root=app_root) for k in dedup_keys
+    }
+    to_download = [
+        k for k in dedup_keys if (not skip_ready) or (not initial_statuses[k].is_ready)
+    ]
+    total_to_dl = len(to_download)
+
+    for idx, key in enumerate(to_download, start=1):
+        _check_cancelled(cancel_event)
+        initial_statuses[key] = download_model(
+            key,
+            hf_model_repo=hf_model_repo,
+            app_root=app_root,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            max_retries=max_retries,
+            item_index=idx,
+            item_total=total_to_dl,
+            retry_backoff_s=retry_backoff_s,
+            _prefer_structured=True,
+        )
+
+    return [initial_statuses[k] for k in dedup_keys]
 
 
 def import_local_model(

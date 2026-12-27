@@ -240,7 +240,7 @@ def test_compliance_includes_sherpa_onnx_and_detects_import(tmp_path: Path) -> N
 def test_types_multilang_and_version_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert call_translator.__version__ == "0.4.2"
+    assert call_translator.__version__ == "0.4.3"
 
     # Backward compatible Direction & GlossaryDirection + arbitrary language pairs
     assert Direction.DIR_A_ZH_TO_MY == "zh_to_my"

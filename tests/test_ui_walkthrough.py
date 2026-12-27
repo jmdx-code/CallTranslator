@@ -733,7 +733,9 @@ def test_record_subtitles_resets_across_close_and_editable_zh_confirm_recovery(
         )
         assert card_err.btn_approve.isEnabled() is True
         assert card_err.btn_cancel.isEnabled() is True
-        assert "失败" in win.lbl_status_msg.text()
+        status_err = win.lbl_status_msg.text()
+        assert any(tok in status_err for tok in ("失败", "遇到意外问题", "恢复"))
+        assert "RuntimeError" not in status_err and "Traceback" not in status_err
         with session._lock:
             assert "conf_zh_err_1" in session._pending
 
@@ -1383,12 +1385,14 @@ def test_myanmar_f5_missing_gracefully_falls_back_to_cached_mms_onnx(
         session.unload_models()
 
 
-def test_main_window_preflight_blocks_start_and_recovers_vram_after_failure(
+def test_main_window_auto_download_on_start_cancel_error_and_vram_recovery(
     qt_app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """MainWindow blocks start on missing models, surfaces tts_fallback, and recovers VRAM after failure."""
+    """MainWindow auto-downloads missing models on Start -> auto-starts, handles cancel/error calmly, recovers VRAM."""
+    import call_translator.core.model_paths as mp_mod
     import call_translator.core.vram as vram_mod
     import call_translator.ui.main_window as mw_mod
+    from call_translator.core.model_paths import DownloadCancelledError, DownloadProgress
     from call_translator.core.types import UsageScenario
     from call_translator.core.vram import GpuVramInfo
     from call_translator.pipeline.session import PlanModelPreflight
@@ -1428,48 +1432,196 @@ def test_main_window_preflight_blocks_start_and_recovers_vram_after_failure(
         win.show()
         _pump_events(qt_app, 0.08)
 
-        # 1. Missing model preflight blocks start cleanly with 0 GPU models loaded
+        start_calls: list[dict] = []
+        error_boxes: list[tuple[str, str, str]] = []
+
+        def _fake_start(*args, **kwargs) -> None:
+            start_calls.append({"args": args, "kwargs": kwargs})
+            session._running = True
+            session._state = PipelineState.RUNNING
+
+        def _fake_msg_exec(msg_box: QMessageBox) -> int:
+            error_boxes.append((msg_box.windowTitle(), msg_box.text(), msg_box.detailedText()))
+            return 0
+
+        monkeypatch.setattr(session, "start", _fake_start)
+        monkeypatch.setattr(QMessageBox, "exec", _fake_msg_exec)
         monkeypatch.setattr(
             session,
             "check_plan_models_ready",
             lambda *_a, **_kw: PlanModelPreflight(
-                missing_keys=("f5_myanmar_onnx",),
-                missing_names_zh=("F5 缅甸语拟真音色",),
+                missing_keys=("omniasr_ctc_1b_v2_gguf",),
+                missing_names_zh=("OmniASR-CTC-1B 多语种语音识别",),
             ),
         )
-        prompt_shown: list[str] = []
 
-        def _fake_exec(msg_box: QMessageBox) -> int:
-            prompt_shown.append(f"{msg_box.windowTitle()}: {msg_box.text()}")
-            return 0
+        # Flow A: Missing model -> AutoDownloadProgressDialog downloads with live speed/ETA -> auto-continues into session.start()!
+        def _fake_batch_ok(keys, *, progress_cb=None, **_kw):
+            assert list(keys) == ["omniasr_ctc_1b_v2_gguf"]
+            if progress_cb is not None:
+                progress_cb(
+                    DownloadProgress(
+                        model_key="omniasr_ctc_1b_v2_gguf",
+                        model_name_zh="OmniASR-CTC-1B 多语种语音识别",
+                        file_name="omniasr-ctc-1b-v2-q4_k.gguf",
+                        item_index=1,
+                        item_total=1,
+                        downloaded_bytes=256 * 1024 * 1024,
+                        total_bytes=659 * 1024 * 1024,
+                        speed_bps=18.4 * 1024 * 1024,
+                        eta_s=22.0,
+                        percent=38.8,
+                        status_zh="正在下载 OmniASR-CTC-1B...",
+                    )
+                )
+                progress_cb(
+                    DownloadProgress(
+                        model_key="omniasr_ctc_1b_v2_gguf",
+                        model_name_zh="OmniASR-CTC-1B 多语种语音识别",
+                        file_name="omniasr-ctc-1b-v2-q4_k.gguf",
+                        item_index=1,
+                        item_total=1,
+                        downloaded_bytes=659 * 1024 * 1024,
+                        total_bytes=659 * 1024 * 1024,
+                        speed_bps=20.0 * 1024 * 1024,
+                        eta_s=0.0,
+                        percent=100.0,
+                        status_zh="已完成",
+                    )
+                )
+            return []
 
-        monkeypatch.setattr(QMessageBox, "exec", _fake_exec)
-
+        monkeypatch.setattr(mp_mod, "download_models_batch", _fake_batch_ok)
         win.btn_start_stop.click()
-        _pump_events(qt_app, 0.06)
+        assert _wait_until(qt_app, lambda: len(start_calls) == 1 and not win._is_starting, timeout_s=4.0)
+        assert error_boxes == []
 
-        assert len(prompt_shown) == 1
-        assert "F5 缅甸语拟真音色" in prompt_shown[0]
-        assert "未加载任何 GPU 模型" in win.lbl_status_msg.text()
-        assert win._is_starting is False
+        # Reset session back to Idle for Flow B & Flow C
+        session._running = False
+        session._state = PipelineState.IDLE
+        win._active_run_plan = None
+        win._is_starting = False
+        win._set_busy(False)
+        start_calls.clear()
+
+        # Flow B: User cancels download -> calm Idle ("已取消模型下载"), ZERO error popup, session.start() NOT called
+        def _fake_batch_cancel(*_a, **_kw):
+            raise DownloadCancelledError("已取消下载")
+
+        monkeypatch.setattr(mp_mod, "download_models_batch", _fake_batch_cancel)
+        win.btn_start_stop.click()
+        _pump_events(qt_app, 0.12)
+        assert start_calls == []
+        assert error_boxes == []
+        assert "取消" in win.lbl_status_msg.text()
         assert session.is_running is False
 
-        # 2. tts_fallback diagnostic updates status bar and adds notice card
+        # Flow C: Download fails with network error -> friendly Chinese dialog with tech details tucked away
+        def _fake_batch_net_err(*_a, **_kw):
+            raise ConnectionError("HTTPSConnectionPool(host='huggingface.co'): Read timed out")
+
+        monkeypatch.setattr(mp_mod, "download_models_batch", _fake_batch_net_err)
+        win.btn_start_stop.click()
+        _pump_events(qt_app, 0.12)
+        assert start_calls == []
+        assert len(error_boxes) == 1
+        _title, friendly_txt, detail_txt = error_boxes[0]
+        assert "网络" in friendly_txt
+        assert "HTTPSConnectionPool" not in friendly_txt
+        assert "HTTPSConnectionPool" in detail_txt
+
+        # Flow D: tts_fallback diagnostic updates status bar and adds notice card
         win._on_diagnostic_received("tts_fallback", "未下载 F5 拟真音色，已自动使用已缓存的 MMS 语音合成")
         _pump_events(qt_app, 0.05)
         assert "MMS 语音合成" in win.lbl_status_msg.text()
         assert win._feed_inner.findChild(object, "card_notice") is not None
 
-        # 3. Post-failure async action recovery unlocks controls and refreshes VRAM
+        # Flow E: Post-failure async action recovery unlocks controls and refreshes VRAM
         probe_calls.clear()
         win._is_starting = True
         win._active_run_plan = session.compute_execution_plan(available_vram_mib=6000)
-        win._on_async_action_failed("start", "simulated startup error")
+        win._on_async_action_failed("start", "RuntimeError: VK_ERROR_OUT_OF_DEVICE_MEMORY")
         assert _wait_until(qt_app, lambda: any(probe_calls), timeout_s=2.5)
         assert win._is_starting is False
         assert win._active_run_plan is None
         assert win.combo_tier.isEnabled() is True
         assert win.combo_mode.isEnabled() is True
+        assert len(error_boxes) == 2
+        assert "显存不足" in error_boxes[-1][1]
+        assert "VK_ERROR_OUT_OF_DEVICE_MEMORY" in error_boxes[-1][2]
     finally:
         win.close()
         _pump_events(qt_app, 0.05)
+
+
+def test_user_friendly_error_messages_and_auto_download_dialog_ui(qt_app: QApplication) -> None:
+    """format_user_friendly_error_zh translates all technical errors cleanly & AutoDownloadProgressDialog renders live telemetry."""
+    import errno
+    from call_translator.core.model_paths import DownloadCancelledError, DownloadProgress
+    from call_translator.ui.download_dialog import AutoDownloadProgressDialog
+    from call_translator.ui.error_messages import build_friendly_error_box, format_user_friendly_error_zh
+
+    cases = [
+        (ConnectionError("Max retries exceeded with url: /resolve/main"), "网络"),
+        (OSError(errno.ENOSPC, "No space left on device"), "磁盘剩余空间不足"),
+        (OSError("[WinError 112] There is not enough space on the disk"), "磁盘剩余空间不足"),
+        (PermissionError("[WinError 5] Access is denied"), "写入权限"),
+        (RuntimeError("PortAudioError: Error opening InputStream WASAPI loopback"), "音频"),
+        (RuntimeError("CUDA out of memory / VK_ERROR_OUT_OF_DEVICE_MEMORY"), "显存不足"),
+        (FileNotFoundError("Missing model file: omniasr-ctc-1b-v2-q4_k.gguf"), "模型"),
+        (DownloadCancelledError("cancelled by user"), "已取消"),
+    ]
+    for exc, expected_zh in cases:
+        friendly, detail = format_user_friendly_error_zh(exc, action_zh="start")
+        assert expected_zh in friendly, f"Expected {expected_zh!r} in {friendly!r}"
+        assert detail, "Technical details must be preserved for collapsible section"
+        assert "Traceback" not in friendly
+
+    box = build_friendly_error_box(
+        None,
+        "启动失败",
+        ConnectionError("getaddrinfo failed for huggingface.co"),
+        action_zh="start",
+    )
+    assert "网络" in box.text()
+    assert "getaddrinfo" not in box.text()
+    assert "getaddrinfo" in box.detailedText()
+
+    # Verify AutoDownloadProgressDialog renders live MB/s, downloaded/total MB, ETA, and progress bar
+    dlg = AutoDownloadProgressDialog(
+        ["omniasr_ctc_1b_v2_gguf", "hy_mt3_7b_iq3_gguf"],
+        missing_names_zh=["OmniASR-CTC-1B", "Hy-MT3-7B"],
+        scenario_label="仅译对方说话",
+        auto_start=False,
+    )
+    try:
+        dlg.apply_progress(
+            DownloadProgress(
+                model_key="omniasr_ctc_1b_v2_gguf",
+                model_name_zh="OmniASR-CTC-1B",
+                file_name="omniasr-ctc-1b-v2-q4_k.gguf",
+                item_index=1,
+                item_total=2,
+                downloaded_bytes=int(245.2 * 1024 * 1024),
+                total_bytes=int(659.0 * 1024 * 1024),
+                speed_bps=18.4 * 1024 * 1024,
+                eta_s=22.0,
+                percent=37.2,
+                status_zh="正在下载 OmniASR-CTC-1B...",
+            )
+        )
+        assert "(1/2)" in dlg.lbl_current_model.text()
+        assert "OmniASR-CTC-1B" in dlg.lbl_current_model.text()
+        assert "omniasr-ctc-1b-v2-q4_k.gguf" in dlg.lbl_current_file.text()
+        assert "18.4 MB/s" in dlg.lbl_speed.text()
+        assert "245.2 MB" in dlg.lbl_size.text() and "659.0 MB" in dlg.lbl_size.text()
+        assert "剩余约 22 秒" in dlg.lbl_eta.text()
+        assert dlg.progress_bar.value() == 372
+        assert "37.2%" in dlg.progress_bar.format()
+
+        # Cancel button sets cancel_event
+        assert dlg.cancel_event.is_set() is False
+        dlg.btn_cancel.click()
+        assert dlg.cancel_event.is_set() is True
+    finally:
+        dlg.close()

@@ -29,14 +29,25 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core import model_paths as _model_paths
 from ..core.config import AppConfig, load_config, save_config
 from ..core.model_paths import (
     ALL_MODEL_SPECS,
+    DownloadCancelledError,
+    DownloadProgress,
     cleanup_unused_models,
     download_model,
     estimate_reclaimable_bytes,
     import_local_model,
     resolve_model_status,
+)
+from .error_messages import (
+    build_friendly_status_line,
+    format_bytes_zh,
+    format_eta_zh,
+    format_speed_zh,
+    is_cancelled_error,
+    show_friendly_error_dialog,
 )
 from ..core.portable import get_models_dir
 from ..core.types import (
@@ -62,9 +73,10 @@ _SOURCE_ZH_MAP: dict[str, str] = {
 
 
 class _ManagerSignalBridge(QObject):
-    download_progress = Signal(int, int, str)
+    download_progress = Signal(object)
     download_finished = Signal(list)
-    download_failed = Signal(str)
+    download_cancelled = Signal()
+    download_failed = Signal(object)
     update_checked = Signal(bool, str)
 
 
@@ -116,6 +128,7 @@ class ModelManagerDialog(QDialog):
         self._plan: ScenarioExecutionPlan | None = None
 
         self._downloading = False
+        self._cancel_event = threading.Event()
         self._checking_update = False
         self._required_keys: tuple[str, ...] = ()
         self._statuses: list[ModelArtifactStatus] = []
@@ -126,6 +139,9 @@ class ModelManagerDialog(QDialog):
         )
         self._bridge.download_finished.connect(
             self._on_download_finished, Qt.ConnectionType.QueuedConnection
+        )
+        self._bridge.download_cancelled.connect(
+            self._on_download_cancelled, Qt.ConnectionType.QueuedConnection
         )
         self._bridge.download_failed.connect(
             self._on_download_failed, Qt.ConnectionType.QueuedConnection
@@ -281,10 +297,28 @@ class ModelManagerDialog(QDialog):
 
         mod_lay.addLayout(action_row)
 
+        dl_progress_row = QHBoxLayout()
+        dl_progress_row.setSpacing(8)
+
         self.progress_download = QProgressBar(grp_models)
         self.progress_download.setObjectName("progress_mm_download")
+        self.progress_download.setRange(0, 1000)
         self.progress_download.setVisible(False)
-        mod_lay.addWidget(self.progress_download)
+        dl_progress_row.addWidget(self.progress_download, 1)
+
+        self.btn_cancel_download = QPushButton("取消下载", grp_models)
+        self.btn_cancel_download.setObjectName("btn_mm_cancel_download")
+        self.btn_cancel_download.setVisible(False)
+        self.btn_cancel_download.clicked.connect(self.cancel_download)
+        dl_progress_row.addWidget(self.btn_cancel_download)
+        mod_lay.addLayout(dl_progress_row)
+
+        self.lbl_download_metrics = QLabel("", grp_models)
+        self.lbl_download_metrics.setObjectName("lbl_mm_download_metrics")
+        self.lbl_download_metrics.setStyleSheet("color: #7DD3FC; font-size: 12px; font-weight: 600;")
+        self.lbl_download_metrics.setVisible(False)
+        self.lbl_download_metrics.setWordWrap(True)
+        mod_lay.addWidget(self.lbl_download_metrics)
 
         self.lbl_cleanup_info = QLabel("", grp_models)
         self.lbl_cleanup_info.setObjectName("lbl_mm_cleanup_info")
@@ -570,6 +604,7 @@ class ModelManagerDialog(QDialog):
 
         hf_repo = self.edit_hf_model_repo.text().strip() or self._config.hf_model_repo
         self._downloading = True
+        self._cancel_event.clear()
         self.btn_download_missing.setEnabled(False)
         self.btn_import_local.setEnabled(False)
         self.btn_import_file.setEnabled(False)
@@ -577,52 +612,104 @@ class ModelManagerDialog(QDialog):
         self.btn_refresh.setEnabled(False)
 
         self.progress_download.setVisible(True)
-        self.progress_download.setRange(0, len(missing_keys))
+        self.progress_download.setRange(0, 1000)
         self.progress_download.setValue(0)
         self.progress_download.setFormat(f"准备下载 {len(missing_keys)} 个缺失模型...")
-        self._set_status_banner(f"⏳ 正在通过 HuggingFace 断点续传下载 {len(missing_keys)} 个模型...", "info")
+        self.btn_cancel_download.setEnabled(True)
+        self.btn_cancel_download.setText("取消下载")
+        self.btn_cancel_download.setVisible(True)
+        self.lbl_download_metrics.setText("⚡ 速度：计算中...  |  📦 已下载：准备中...  |  ⏱️ 估算中...")
+        self.lbl_download_metrics.setVisible(True)
+        self._set_status_banner(f"⏳ 正在通过断点续传下载 {len(missing_keys)} 个模型...", "info")
 
         def _worker() -> None:
-            results: list[ModelArtifactStatus] = []
             try:
-                total = len(missing_keys)
-                for idx, key in enumerate(missing_keys):
-                    self._bridge.download_progress.emit(idx, total, f"正在下载 {key}...")
-                    st = download_model(
-                        key,
-                        hf_model_repo=hf_repo,
-                        app_root=self._app_root,
-                        progress_cb=lambda _k, msg, i=idx, t=total: (
-                            self._bridge.download_progress.emit(i, t, msg)
-                        ),
-                    )
-                    results.append(st)
-                    self._bridge.download_progress.emit(idx + 1, total, f"已完成 {key}")
-                self._bridge.download_finished.emit(results)
+                results = _model_paths.download_models_batch(
+                    missing_keys,
+                    hf_model_repo=hf_repo,
+                    app_root=self._app_root,
+                    cancel_event=self._cancel_event,
+                    progress_cb=lambda prog: self._bridge.download_progress.emit(prog),
+                )
+                if self._cancel_event.is_set():
+                    self._bridge.download_cancelled.emit()
+                else:
+                    self._bridge.download_finished.emit(list(results))
+            except DownloadCancelledError:
+                self._bridge.download_cancelled.emit()
             except Exception as exc:
-                self._bridge.download_failed.emit(str(exc))
+                if self._cancel_event.is_set() or is_cancelled_error(exc):
+                    self._bridge.download_cancelled.emit()
+                else:
+                    self._bridge.download_failed.emit(exc)
 
         threading.Thread(target=_worker, name="ModelManagerDownloadWorker", daemon=True).start()
 
-    def _on_download_progress(self, current: int, total: int, msg: str) -> None:
-        self.progress_download.setRange(0, max(1, total))
-        self.progress_download.setValue(min(current, max(1, total)))
-        self.progress_download.setFormat(f"{msg} ({current}/{total})")
+    def cancel_download(self) -> None:
+        if not self._downloading:
+            return
+        self._cancel_event.set()
+        self.btn_cancel_download.setEnabled(False)
+        self.btn_cancel_download.setText("正在取消...")
+        self._set_status_banner("⏳ 正在安全中止下载并清理临时文件...", "warning")
 
-    def _on_download_finished(self, results: list) -> None:
+    def _on_download_progress(self, prog: object) -> None:
+        if isinstance(prog, DownloadProgress) or hasattr(prog, "speed_bps"):
+            idx = max(1, int(getattr(prog, "item_index", 1) or 1))
+            total = max(idx, int(getattr(prog, "item_total", 1) or 1))
+            model_name = str(getattr(prog, "model_name_zh", "") or getattr(prog, "model_key", "") or "模型")
+            file_name = str(getattr(prog, "file_name", "") or "")
+            downloaded = max(0, int(getattr(prog, "downloaded_bytes", 0) or 0))
+            total_bytes = max(0, int(getattr(prog, "total_bytes", 0) or 0))
+            speed_bps = max(0.0, float(getattr(prog, "speed_bps", 0.0) or 0.0))
+            eta_s = getattr(prog, "eta_s", None)
+            percent = max(0.0, min(100.0, float(getattr(prog, "percent", 0.0) or 0.0)))
+            status_zh = str(getattr(prog, "status_zh", "") or "").strip()
+
+            if total_bytes > 0 or percent > 0.0:
+                self.progress_download.setRange(0, 1000)
+                self.progress_download.setValue(int(round(percent * 10.0)))
+                self.progress_download.setFormat(f"({idx}/{total}) {model_name} · {percent:.1f}%")
+            else:
+                self.progress_download.setRange(0, 0)
+                self.progress_download.setFormat(f"({idx}/{total}) {model_name} · {status_zh or '连接中...'}")
+
+            size_txt = (
+                f"{format_bytes_zh(downloaded)} / {format_bytes_zh(total_bytes)}"
+                if total_bytes > 0
+                else (format_bytes_zh(downloaded) if downloaded > 0 else "准备中...")
+            )
+            file_part = f" · {file_name}" if file_name else ""
+            self.lbl_download_metrics.setText(
+                f"⚡ {format_speed_zh(speed_bps)}  |  📦 {size_txt}  |  ⏱️ {format_eta_zh(eta_s)}{file_part}"
+            )
+        else:
+            self.progress_download.setFormat(str(prog))
+
+    def _finish_download_ui_reset(self) -> None:
         self._downloading = False
         self.progress_download.setVisible(False)
+        self.btn_cancel_download.setVisible(False)
+        self.lbl_download_metrics.setVisible(False)
         self.btn_refresh.setEnabled(True)
         self.refresh_models()
+
+    def _on_download_finished(self, results: list) -> None:
+        self._finish_download_ui_reset()
         self._set_status_banner(f"✅ 模型下载与校验完成（共处理 {len(results)} 个模型）。", "success")
         self.models_updated.emit()
 
-    def _on_download_failed(self, err: str) -> None:
-        self._downloading = False
-        self.progress_download.setVisible(False)
-        self.btn_refresh.setEnabled(True)
-        self.refresh_models()
-        self._set_status_banner(f"❌ 下载失败（支持再次点击续传）：{err}", "error")
+    def _on_download_cancelled(self) -> None:
+        self._finish_download_ui_reset()
+        self._set_status_banner("ℹ️ 已取消模型下载（已下载部分已保留，下次点击可继续下载）。", "warning")
+
+    def _on_download_failed(self, exc: object) -> None:
+        self._finish_download_ui_reset()
+        err_src: BaseException | str = exc if isinstance(exc, BaseException) else str(exc)
+        friendly_line = build_friendly_status_line(err_src, action_zh="download")
+        self._set_status_banner(f"❌ {friendly_line}", "error")
+        if self.isVisible():
+            show_friendly_error_dialog(self, "模型下载未完成", err_src, action_zh="download")
 
     def _on_import_folder_clicked(self) -> None:
         key = self._selected_model_key()
@@ -762,3 +849,8 @@ class ModelManagerDialog(QDialog):
         self.lbl_update_status.setText(message)
         color = "#34D399" if ok and "最新" in message else ("#FBBF24" if ok else "#F87171")
         self.lbl_update_status.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._downloading:
+            self.cancel_download()
+        super().closeEvent(event)

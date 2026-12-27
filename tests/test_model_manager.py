@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -212,7 +213,9 @@ def test_download_model_materializes_into_models_dir_and_restores_offline(
     bootstrap_portable_env(ensure_dirs=True)
     configure_offline_env(True)
 
+    import time
     import huggingface_hub
+    import time
     import huggingface_hub.constants as hf_constants
 
     hf_constants.HF_HUB_OFFLINE = True
@@ -466,3 +469,177 @@ def test_model_manager_dialog_ui_walkthrough(
         dlg.close()
         _pump(qt_app, 4)
         qInstallMessageHandler(old_handler)
+
+
+def test_download_progress_byte_speed_eta_and_batch_skip_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """download_models_batch skips ready models, emits EWMA speed_bps/eta_s via tqdm_class, restores offline."""
+    import time
+    import huggingface_hub
+    import time
+    import huggingface_hub.constants as hf_constants
+    from call_translator.core.model_paths import DownloadProgress, download_models_batch
+
+    portable_root = tmp_path / "PortableBatchDL"
+    monkeypatch.setenv("CALL_TRANSLATOR_PORTABLE_ROOT", str(portable_root))
+    bootstrap_portable_env(ensure_dirs=True)
+    configure_offline_env(True)
+    hf_constants.HF_HUB_OFFLINE = True
+
+    # Pre-populate piper_en_us_onnx so skip_ready=True skips it and counts only 1 missing model
+    _create_dummy_model_files(get_models_dir() / "piper_en_us_onnx", "piper_en_us_onnx", payload=b"READY" * 64)
+
+    def _fake_snapshot_download(repo_id: str, cache_dir: str | None = None, tqdm_class=None, **_kwargs):
+        assert tqdm_class is not None
+        bar = tqdm_class(total=2 * 1024 * 1024, unit="B", desc="myanmar_asr_ctc.onnx")
+        bar.update(512 * 1024)
+        time.sleep(0.06)
+        bar.update(1024 * 1024)
+        time.sleep(0.06)
+        bar.update(512 * 1024)
+        bar.close()
+
+        snap = Path(cache_dir) / f"models--{repo_id.replace('/', '--')}" / "snapshots" / "rev1"
+        _create_dummy_model_files(snap / "asr" / "myanmar_conformer_onnx", "myanmar_asr_onnx", payload=b"ONNX" * 512)
+        return str(snap)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _fake_snapshot_download)
+
+    events: list[DownloadProgress] = []
+    results = download_models_batch(
+        ["piper_en_us_onnx", "myanmar_asr_onnx", "myanmar_asr_onnx"],
+        progress_cb=lambda p: events.append(p),
+        skip_ready=True,
+    )
+
+    assert len(results) == 2
+    assert all(st.is_ready for st in results)
+    assert events and all(isinstance(e, DownloadProgress) for e in events)
+    assert all(e.model_key == "myanmar_asr_onnx" and e.item_index == 1 and e.item_total == 1 for e in events)
+    assert any(e.downloaded_bytes > 0 and e.speed_bps > 0.0 and e.eta_s is not None for e in events)
+    assert events[-1].percent == 100.0
+    assert os.environ.get("HF_HUB_OFFLINE") == "1"
+    assert hf_constants.HF_HUB_OFFLINE is True
+
+
+def test_direct_archive_streaming_progress_cancel_and_part_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct zip download emits byte progress/speed/ETA and cleans .part on cancel_event abort."""
+    import io
+    import threading
+    import time
+    import urllib.request
+    import zipfile
+    from call_translator.core.model_paths import DownloadCancelledError, DownloadProgress
+
+    portable_root = tmp_path / "PortableZipDL"
+    monkeypatch.setenv("CALL_TRANSLATOR_PORTABLE_ROOT", str(portable_root))
+    bootstrap_portable_env(ensure_dirs=True)
+
+    # Build a valid in-memory zip containing all required crispasr_runtime files (> 256 KiB total)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for idx_f, req_name in enumerate(ALL_MODEL_SPECS["crispasr_runtime"].required_files):
+            payload = (b"MZ" + b"\x90" * (256 * 1024)) if idx_f == 0 else b"DLL_STUB"
+            zf.writestr(f"crispasr-win/{req_name}", payload)
+    zip_bytes = buf.getvalue()
+
+    class _FakeStreamResp:
+        def __init__(self, data: bytes, cancel_after_chunks: int | None = None, ev: threading.Event | None = None):
+            self._data = data
+            self._pos = 0
+            self._chunks = 0
+            self._cancel_after = cancel_after_chunks
+            self._ev = ev
+            self.headers = {"Content-Length": str(len(data))}
+
+        def read(self, size: int = 65536) -> bytes:
+            if self._pos >= len(self._data):
+                return b""
+            chunk = self._data[self._pos : self._pos + size]
+            self._pos += len(chunk)
+            self._chunks += 1
+            time.sleep(0.02)
+            if self._cancel_after is not None and self._chunks >= self._cancel_after and self._ev is not None:
+                self._ev.set()
+            return chunk
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    # 1. Cancel mid-stream -> raises DownloadCancelledError, cleans .part file, does NOT materialize model
+    cancel_ev = threading.Event()
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: _FakeStreamResp(zip_bytes, cancel_after_chunks=2, ev=cancel_ev),
+    )
+    with pytest.raises(DownloadCancelledError):
+        download_model("crispasr_runtime", cancel_event=cancel_ev, max_retries=0, _prefer_structured=True)
+
+    part_file = get_cache_dir() / "downloads" / ".crispasr_runtime.zip.part"
+    assert not part_file.exists(), "Partial .part file must be cleaned up on cancel"
+    assert not (get_models_dir() / "crispasr_runtime" / "crispasr.exe").exists()
+
+    # 2. Clean streaming completion -> emits live speed_bps + ETA + extracts crispasr.exe
+    events: list[DownloadProgress] = []
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: _FakeStreamResp(zip_bytes),
+    )
+    st = download_model(
+        "crispasr_runtime",
+        progress_cb=lambda p: events.append(p),
+        _prefer_structured=True,
+    )
+    assert st.is_ready is True
+    assert (get_models_dir() / "crispasr_runtime" / "crispasr.exe").is_file()
+    assert any(e.downloaded_bytes > 0 and e.speed_bps > 0.0 for e in events)
+    assert events[-1].percent == 100.0
+    assert not part_file.exists()
+
+
+def test_download_model_retries_transient_error_and_stops_on_disk_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient network error auto-retries and succeeds; ENOSPC disk-full aborts immediately with 0 retries."""
+    import errno
+    import time
+    import huggingface_hub
+
+    portable_root = tmp_path / "PortableRetryDL"
+    monkeypatch.setenv("CALL_TRANSLATOR_PORTABLE_ROOT", str(portable_root))
+    bootstrap_portable_env(ensure_dirs=True)
+
+    attempts = {"n": 0}
+
+    def _flaky_snapshot(repo_id: str, cache_dir: str | None = None, **_kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise ConnectionError("temporary reset by peer")
+        snap = Path(cache_dir) / f"models--{repo_id.replace('/', '--')}" / "snapshots" / "ok"
+        _create_dummy_model_files(snap / "asr" / "myanmar_conformer_onnx", "myanmar_asr_onnx", payload=b"RETRY_OK")
+        return str(snap)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _flaky_snapshot)
+    st = download_model("myanmar_asr_onnx", max_retries=2, retry_backoff_s=0.01)
+    assert st.is_ready is True
+    assert attempts["n"] == 2
+
+    # Disk-full ENOSPC must NOT retry
+    disk_attempts = {"n": 0}
+
+    def _disk_full_snapshot(*_args, **_kwargs):
+        disk_attempts["n"] += 1
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _disk_full_snapshot)
+    with pytest.raises(OSError):
+        download_model("piper_en_us_onnx", max_retries=2, retry_backoff_s=0.01)
+    assert disk_attempts["n"] == 1

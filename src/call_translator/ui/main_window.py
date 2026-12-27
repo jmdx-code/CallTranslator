@@ -8,6 +8,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QStandardItemModel
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -58,6 +60,12 @@ from ..languages.planner import plan_scenario
 from ..languages.registry import LANGUAGE_PROFILES, get_language_profile
 from ..pipeline.session import TranslationSession
 from ..text.glossary import GlossaryStore, get_glossary_path_for_lang, get_glossary_path_for_pair
+from .download_dialog import AutoDownloadProgressDialog
+from .error_messages import (
+    build_friendly_status_line,
+    is_cancelled_error,
+    show_friendly_error_dialog,
+)
 from .subtitle_overlay import SubtitleOverlay
 from .theme import get_app_icon, make_bilingual_font
 
@@ -327,6 +335,7 @@ class MainWindow(QMainWindow):
         self._diag_dialog: object | None = None
         self._glossary_dialog: object | None = None
         self._model_manager_dialog: object | None = None
+        self._active_download_dialog: AutoDownloadProgressDialog | None = None
 
         self._overlay = SubtitleOverlay(
             opacity=self._config.overlay_opacity,
@@ -1436,54 +1445,83 @@ class MainWindow(QMainWindow):
                 )
                 self._active_plan = plan_to_run
 
-            # Fast pre-start missing-model guard BEFORE spawning heavy GPU models (skip when start/load_models mocked in tests)
-            if (
-                "start" not in self._session.__dict__
-                and "load_models" not in self._session.__dict__
-                and not self._session._has_injected_engines
-            ):
+            # Fast pre-start missing-model check BEFORE loading heavy GPU models.
+            # Skip only when start/load_models are mocked without an explicit preflight hook (e.g. CI smoke tests).
+            should_preflight = (
+                "check_plan_models_ready" in self._session.__dict__
+                or (
+                    "start" not in self._session.__dict__
+                    and "load_models" not in self._session.__dict__
+                    and not self._session._has_injected_engines
+                )
+            )
+            if should_preflight:
                 preflight = self._session.check_plan_models_ready(plan_to_run)
                 if not preflight.ok:
-                    missing_bullets = "\n".join(f"• {name}" for name in preflight.missing_names_zh)
-                    scen_label = self.combo_mode.currentText() or self._session.usage_scenario.value
-                    self.lbl_status_msg.setText(
-                        f"⚠️ 缺少必需模型：{'、'.join(preflight.missing_names_zh)}（未加载任何 GPU 模型）"
-                    )
-                    if not self._closing:
-                        box = QMessageBox(self)
-                        box.setIcon(QMessageBox.Icon.Warning)
-                        box.setWindowTitle("缺少必需模型")
-                        box.setText(
-                            f"启动「{scen_label}」缺少以下必需模型：\n\n{missing_bullets}\n\n"
-                            "请先在「模型中心」一键下载后再启动（本次未加载任何模型，未占用显存）。"
-                        )
-                        btn_open = box.addButton("打开模型中心", QMessageBox.ButtonRole.AcceptRole)
-                        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
-                        box.exec()
-                        if box.clickedButton() is btn_open:
-                            self._open_model_manager()
+                    self._start_auto_download_and_launch(plan_to_run, preflight)
                     return
                 if preflight.fallback_notices_zh:
                     self.lbl_status_msg.setText("ℹ️ " + "；".join(preflight.fallback_notices_zh))
 
-            self._active_run_plan = plan_to_run
-            self._pre_start_gpu_info = self._gpu_info
-            self._pre_start_vram_used_mib = (
-                self._gpu_info.used_mib
-                if (self._gpu_info is not None and self._gpu_info.used_mib >= 0)
-                else -1
-            )
-            self._is_starting = True
-            self._set_busy(True)
-            self._render_frozen_running_plan()
-            scen = self._session.usage_scenario
-            if scen == UsageScenario.LISTEN_ONLY:
-                self.btn_start_stop.setText("⏳ 按需加载听译模型...")
-            elif scen == UsageScenario.SPEAK_ONLY:
-                self.btn_start_stop.setText("⏳ 按需加载说译模型...")
-            else:
-                self.btn_start_stop.setText("⏳ 正在加载双向模型...")
-            self._run_worker("start", lambda: self._session.start(with_audio_io=True))
+            self._begin_session_start(plan_to_run)
+
+    def _start_auto_download_and_launch(self, plan_to_run: ScenarioExecutionPlan, preflight: Any) -> None:
+        """Auto-download missing required models with live speed/ETA, then seamlessly start translation."""
+        scen_label = self.combo_mode.currentText() or self._session.usage_scenario.value
+        names_preview = "、".join(preflight.missing_names_zh)
+        self.lbl_status_msg.setText(
+            f"⬇️ 正在自动下载缺失模型（共 {len(preflight.missing_keys)} 项）：{names_preview}"
+        )
+        dlg = AutoDownloadProgressDialog(
+            preflight.missing_keys,
+            missing_names_zh=preflight.missing_names_zh,
+            scenario_label=scen_label,
+            hf_model_repo=self._session.config.hf_model_repo,
+            parent=self,
+        )
+        self._active_download_dialog = dlg
+        try:
+            res = dlg.exec()
+        finally:
+            self._active_download_dialog = None
+
+        if dlg.was_cancelled:
+            self.lbl_status_msg.setText("已取消模型下载")
+            return
+        if dlg.error_exc is not None:
+            self.lbl_status_msg.setText(build_friendly_status_line(dlg.error_exc, action_zh="download"))
+            if not self._closing:
+                show_friendly_error_dialog(self, "模型下载未完成", dlg.error_exc, action_zh="download")
+            return
+        if res != int(QDialog.DialogCode.Accepted):
+            self.lbl_status_msg.setText("已取消模型下载")
+            return
+
+        if self._model_manager_dialog is not None and self._model_manager_dialog.isVisible():
+            self._model_manager_dialog.refresh_models()
+        self.lbl_status_msg.setText("✅ 所需模型已下载完成，正在自动启动翻译...")
+        self._begin_session_start(plan_to_run)
+
+    def _begin_session_start(self, plan_to_run: ScenarioExecutionPlan) -> None:
+        """Freeze active VRAM plan and spawn the background session.start worker."""
+        self._active_run_plan = plan_to_run
+        self._pre_start_gpu_info = self._gpu_info
+        self._pre_start_vram_used_mib = (
+            self._gpu_info.used_mib
+            if (self._gpu_info is not None and self._gpu_info.used_mib >= 0)
+            else -1
+        )
+        self._is_starting = True
+        self._set_busy(True)
+        self._render_frozen_running_plan()
+        scen = self._session.usage_scenario
+        if scen == UsageScenario.LISTEN_ONLY:
+            self.btn_start_stop.setText("⏳ 按需加载听译模型...")
+        elif scen == UsageScenario.SPEAK_ONLY:
+            self.btn_start_stop.setText("⏳ 按需加载说译模型...")
+        else:
+            self.btn_start_stop.setText("⏳ 正在加载双向模型...")
+        self._run_worker("start", lambda: self._session.start(with_audio_io=True))
 
     def _on_mode_combo_changed(self, _index: int) -> None:
         if self._busy_action:
@@ -1797,13 +1835,12 @@ class MainWindow(QMainWindow):
                     else None
                 ),
             )
-        self.lbl_status_msg.setText(f"操作失败 ({label})：{err}")
+        if is_cancelled_error(err):
+            self.lbl_status_msg.setText("已取消当前操作")
+            return
+        self.lbl_status_msg.setText(build_friendly_status_line(err, action_zh=label))
         if not self._closing:
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle("操作失败")
-            box.setText(f"执行 {label} 失败：\n{err}")
-            box.exec()
+            show_friendly_error_dialog(self, "操作未完成", err, action_zh=label)
 
     def _on_mute_mic_toggled(self, checked: bool) -> None:
         self._session.set_mic_muted(checked)
@@ -2274,8 +2311,9 @@ class MainWindow(QMainWindow):
             self._populate_quick_audio_bar()
             self._refresh_monitor_conflict_ui()
 
-    def _on_error_received(self, message: str, _exc: object) -> None:
-        self.lbl_status_msg.setText(f"错误：{message}")
+    def _on_error_received(self, message: str, exc: object) -> None:
+        source: BaseException | str = exc if isinstance(exc, BaseException) else message
+        self.lbl_status_msg.setText(build_friendly_status_line(source))
 
     # ------------------------------------------------------------------
     # Subtitle Export / Clear & Child Dialogs
