@@ -212,6 +212,7 @@ class CrispASRResult:
     lang_arg: str
     latency_ms: float
     audio_duration_s: float = 0.0
+    hallucination_filtered: bool = False
 
     @property
     def merged_text(self) -> str:
@@ -368,14 +369,17 @@ def _portable_crisp_cache_dir() -> Path:
     return cache_dir
 
 
-def _build_crisp_env(cache_dir: Path) -> dict[str, str]:
+def _build_crisp_env(cache_dir: Path, *, is_ctc: bool = True) -> dict[str, str]:
     env = os.environ.copy()
     cache_str = str(cache_dir)
     env["CRISPASR_CACHE_DIR"] = cache_str
     env["XDG_CACHE_HOME"] = cache_str
-    # Unconditionally disable Vulkan FP16 matmul so 48-layer OmniASR-CTC-1B never overflows to 0 tokens
-    # (runs at ~79.6x realtime / ~107ms warm HTTP with ~883 MiB Dedicated VRAM on RTX 4060).
-    env["GGML_VK_DISABLE_F16"] = "1"
+    # Scope Vulkan FP16 disable strictly to 48-layer OmniASR-CTC models (avoids FP16 overflow to 0
+    # tokens while preserving full FP16 speed for OmniASR-LLM models, avoiding 5.6s spikes).
+    if is_ctc:
+        env["GGML_VK_DISABLE_F16"] = "1"
+    else:
+        env.pop("GGML_VK_DISABLE_F16", None)
     # Explicitly prevent any implicit network/punctuation downloads
     env["HF_HUB_OFFLINE"] = "1"
     env["HF_HUB_DISABLE_TELEMETRY"] = "1"
@@ -467,7 +471,15 @@ _NON_LATIN_LETTER_RE = re.compile(
 
 
 def _filter_wrong_script_hallucination(text: str, lang_code: str) -> str:
-    """Reject noisy-clip hallucinations emitted in an unrelated script while preserving ASCII/English loanwords."""
+    """Reject noisy-clip hallucinations emitted in an unrelated script.
+
+    For non-Latin target languages (e.g. my, th, ja, ko, ru, uk, ar, fa, he, hi, bn, ur, ta):
+    - Sentences containing at least one expected-script character are preserved (including mixed
+      English loanwords, brand names, and numbers such as 'Facebook ကို...' or 'OK ပါ').
+    - Outputs with ZERO expected-script characters containing either another non-Latin script
+      (Lao/Devanagari/CJK) OR pure Latin/Latin-extended diacritics (e.g. Wolof phone-call
+      hallucinations like 'senegal ñi esate sutaasjla') are rejected.
+    """
     if not text:
         return ""
     code = (lang_code or "").strip().lower()
@@ -475,8 +487,8 @@ def _filter_wrong_script_hallucination(text: str, lang_code: str) -> str:
     if exp_re is not None:
         if exp_re.search(text):
             return text
-        # Zero expected-script chars: reject if it contains any OTHER non-Latin script (e.g. Lao/CJK on Burmese)
-        if _NON_LATIN_LETTER_RE.search(text):
+        # Zero expected-script chars: reject both unrelated non-Latin scripts AND pure-Latin hallucinations
+        if _NON_LATIN_LETTER_RE.search(text) or _LATIN_LETTER_RE.search(text):
             return ""
         return text
     if code in _LATIN_SCRIPT_LANGS:
@@ -536,7 +548,8 @@ class CrispOmniASREngine:
         self.threads = max(1, int(threads))
         self.timeout_s = max(5.0, float(timeout_s))
         self.cache_dir = _portable_crisp_cache_dir()
-        self._env = _build_crisp_env(self.cache_dir)
+        self._env = _build_crisp_env(self.cache_dir, is_ctc=self._is_ctc)
+        self.last_hallucination_filtered: bool = False
 
         self._lock = threading.Lock()
         self._closed = False
@@ -794,6 +807,7 @@ class CrispOmniASREngine:
     ) -> CrispASRResult:
         """Transcribe 16 kHz mono float32 audio via CrispASR OmniASR-LLM."""
         t0 = time.perf_counter()
+        self.last_hallucination_filtered = False
         lang_code = (language or self.default_lang).strip().lower()
         lang_arg = (
             resolve_crisp_lang_arg(crisp_lang_arg)
@@ -844,7 +858,16 @@ class CrispOmniASREngine:
             else:
                 raw_txt = self._transcribe_via_cli_locked(wav_bytes, lang_arg)
 
-        cleaned = _clean_crisp_text(raw_txt, lang_code)
+        collapsed = _collapse_repetitions(raw_txt)
+        filtered = _filter_wrong_script_hallucination(collapsed, lang_code) if collapsed else ""
+        was_hallucination_filtered = bool(collapsed) and not bool(filtered)
+        self.last_hallucination_filtered = was_hallucination_filtered
+        if not filtered:
+            cleaned = ""
+        elif lang_code == "my":
+            cleaned = _collapse_repetitions(merge_burmese_syllables(filtered))
+        else:
+            cleaned = filtered
         return CrispASRResult(
             text=cleaned,
             raw_text=raw_txt.strip(),
@@ -852,6 +875,7 @@ class CrispOmniASREngine:
             lang_arg=lang_arg,
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             audio_duration_s=audio_dur_s,
+            hallucination_filtered=was_hallucination_filtered,
         )
 
     def close(self) -> None:

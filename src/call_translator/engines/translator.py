@@ -1280,6 +1280,7 @@ class HyMT2Translator:
         mt_rules: Any | None = None,
         mt_prompt_hint: str | None = None,
         post_rule_fn: Callable[[str], str] | None = None,
+        noisy_asr_repair: bool = False,
         _split_depth: int = 0,
     ) -> TranslationResult:
         """Direct single-hop multilingual translation across all Hy-MT2 languages."""
@@ -1321,7 +1322,7 @@ class HyMT2Translator:
                     glossary_hits=list(dict.fromkeys([*r1.glossary_hits, *r2.glossary_hits])),
                     latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 )
-        if src == "my" and tgt == "zh" and not sys_hint and not user_hint and _split_depth == 0:
+        if src == "my" and tgt == "zh" and not sys_hint and not user_hint and not noisy_asr_repair and _split_depth == 0:
             try:
                 res_b = self.translate_my_to_zh(clean, glossary=glossary, beam_size=beam_size)
                 tgt_text = post_rule_fn(res_b.tgt_zh) if post_rule_fn is not None else res_b.tgt_zh
@@ -1377,7 +1378,64 @@ class HyMT2Translator:
 
         use_zh_prompt = (src == "zh") or (tgt == "zh")
         hint_prefix = f"{user_hint}\n" if user_hint else ""
-        if use_zh_prompt:
+        if noisy_asr_repair:
+            src_zh_name, src_en_name = _resolve_hy_mt2_lang_names(src, mt_rules=mt_rules)
+            repair_hint_pairs: list[tuple[str, str]] = [(e.src_term, e.tgt_term) for e in matched_rules[:12]]
+            if glossary is not None and src == "my" and tgt == "zh":
+                seen_src_terms = {s for s, _ in repair_hint_pairs}
+                for entry in glossary.list_entries(GlossaryDirection.ZH_TO_MY, enabled_only=True):
+                    if entry.tgt_term in working_src and entry.tgt_term not in seen_src_terms:
+                        repair_hint_pairs.append((entry.tgt_term, entry.src_term))
+                        seen_src_terms.add(entry.tgt_term)
+            if tgt == "zh":
+                task_lines: list[str] = [
+                    f"1、以上为一句{src_zh_name}口语的自动语音识别文本，可能存在同音错字、漏字或误听。",
+                    "2、请根据整句语义和口语逻辑隐式纠正语音识别错误，避免对明显错词生硬直译或音译成不存在的人名地名。",
+                    "3、译文须自然流畅、忠实说话人本意，不要遗漏或无故反转肯定/否定语义。",
+                ]
+                next_idx = 4
+                if user_hint:
+                    task_lines.append(f"{next_idx}、{user_hint}")
+                    next_idx += 1
+                if repair_hint_pairs:
+                    term_str = "；".join(f"{s} 翻译成 {t}" for s, t in repair_hint_pairs[:12])
+                    task_lines.append(f"{next_idx}、参考术语对照：{term_str}。")
+                    next_idx += 1
+                task_lines.append(
+                    f"{next_idx}、将【待翻译文本】翻译为简体中文，只需要输出最终翻译后的结果，不要任何额外解释。"
+                )
+                tasks_block = "\n".join(task_lines)
+                prompt = (
+                    "【待翻译文本】\n"
+                    f"{working_src}\n\n"
+                    "【翻译任务】\n"
+                    f"{tasks_block}"
+                )
+            else:
+                task_lines = [
+                    f"1. The above is an automatic speech recognition transcript of a spoken {src_en_name} utterance, which may contain homophone errors, omissions, or misheard words.",
+                    "2. Implicitly repair ASR errors using sentence context and spoken logic; avoid translating corrupted words literally or fabricating nonexistent proper names.",
+                    f"3. Produce a natural, fluent {tgt_en_name} translation faithful to the speaker's intent without dropping or flipping negation.",
+                ]
+                next_idx = 4
+                if user_hint:
+                    task_lines.append(f"{next_idx}. {user_hint}")
+                    next_idx += 1
+                if repair_hint_pairs:
+                    term_str = "; ".join(f"{s} -> {t}" for s, t in repair_hint_pairs[:12])
+                    task_lines.append(f"{next_idx}. Reference terminology: {term_str}.")
+                    next_idx += 1
+                task_lines.append(
+                    f"{next_idx}. Translate the [Source Text] into {tgt_en_name}. Output ONLY the final translation without extra explanation."
+                )
+                tasks_block = "\n".join(task_lines)
+                prompt = (
+                    "[Source Text]\n"
+                    f"{working_src}\n\n"
+                    "[Translation Task]\n"
+                    f"{tasks_block}"
+                )
+        elif use_zh_prompt:
             if matched_rules:
                 term_lines = "\n".join(f"{e.src_term} 翻译成 {e.tgt_term}" for e in matched_rules[:12])
                 prompt = (
@@ -1418,6 +1476,7 @@ class HyMT2Translator:
                         mt_rules=mt_rules,
                         mt_prompt_hint=mt_prompt_hint,
                         post_rule_fn=post_rule_fn,
+                        noisy_asr_repair=noisy_asr_repair,
                         _split_depth=_split_depth + 1,
                     )
                     r2 = self.translate(
@@ -1428,6 +1487,7 @@ class HyMT2Translator:
                         mt_rules=mt_rules,
                         mt_prompt_hint=mt_prompt_hint,
                         post_rule_fn=post_rule_fn,
+                        noisy_asr_repair=noisy_asr_repair,
                         _split_depth=_split_depth + 1,
                     )
                     joiner = "" if tgt in _UNSPACED_LANGS else " "

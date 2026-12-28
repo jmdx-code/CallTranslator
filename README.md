@@ -58,7 +58,7 @@
 ## 快速开始（解压即用）
 
 ### 1. 直接从 GitHub Releases 下载轻外壳绿色便携包（约 165 MB）
-- 前往 👉 **[GitHub Releases 最新版本页面](https://github.com/jmdx-code/CallTranslator/releases/latest)**，下载 **`CallTranslator-v0.4.5-portable-nomodel.zip`**。
+- 前往 👉 **[GitHub Releases 最新版本页面](https://github.com/jmdx-code/CallTranslator/releases/latest)**，下载 **`CallTranslator-v0.4.6-portable-nomodel.zip`**。
 - 后续版本更新可直接在软件内点击右上角 **「🔄 检查更新」** 自动完成热更新。
 
 ### 2. 解压并按需下载你需要的语言模型

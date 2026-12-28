@@ -398,3 +398,18 @@ def test_zero_pytorch_and_compliance_and_vram_probe() -> None:
     info = probe_gpu_vram()
     assert isinstance(info, GpuVramInfo)
     assert info.safe_budget_mib >= 0
+
+
+def test_narrowband_skip_secondary_asr_strictly_isolated_to_my() -> None:
+    import call_translator
+    from call_translator.languages.registry import reload_language_packs
+
+    assert call_translator.__version__ == "0.4.6"
+    packs = reload_language_packs()
+    assert len(packs) == 28
+    assert packs["my"].narrowband_skip_secondary_asr is True
+    for code, pack in packs.items():
+        if code != "my":
+            assert pack.narrowband_skip_secondary_asr is False, (
+                f"Expected narrowband_skip_secondary_asr=False for {code!r}"
+            )

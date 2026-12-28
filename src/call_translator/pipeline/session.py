@@ -28,7 +28,7 @@ from ..audio.devices import (
     refresh_devices,
 )
 from ..audio.playback import PlaybackController
-from ..audio.vad import TwoStageSileroVAD, gentle_low_rms_gain
+from ..audio.vad import TwoStageSileroVAD, gentle_low_rms_gain, is_narrowband_phone_audio
 from ..core.compliance import configure_offline_env, install_f5_stubs
 from ..core.config import AppConfig, get_user_data_dir
 from ..core.model_paths import ALL_MODEL_SPECS, all_required_models_cached, resolve_model_status
@@ -264,6 +264,8 @@ class TranslationSession:
         self._peer_pending_hops: int = 0
         self._peer_pending_lang: str = ""
         self._peer_pending_tgt_lang: str = ""
+        self._peer_pending_degraded: bool = False
+        self._last_peer_asr_degraded: bool = False
         self._peer_pending_timer: threading.Timer | None = None
         self._peer_pending_gen: int = 0
         self._peer_pending_flush_s: float = 2.5
@@ -2228,6 +2230,8 @@ class TranslationSession:
         text: str,
         src_lang: str,
         tgt_lang: str,
+        *,
+        noisy_asr_repair: bool = False,
     ) -> tuple[str, str, list[str], float, str]:
         """Run MT via isolated LanguagePack MT rules (preserving legacy zh<->my test stubs)."""
         src_pack = self._get_pack_safe(src_lang)
@@ -2268,23 +2272,53 @@ class TranslationSession:
                 float(mt_res.latency_ms),
                 mt_res.src_my_merged,
             )
-        try:
-            mt_res = self._translator.translate(
-                text,
-                src_lang=src_lang,
-                tgt_lang=tgt_lang,
-                glossary=self.glossary,
-                beam_size=self.config.mt_beam_size,
-                mt_rules=active_mt_rules,
-            )
-        except TypeError:
-            mt_res = self._translator.translate(
-                text,
-                src_lang=src_lang,
-                tgt_lang=tgt_lang,
-                glossary=self.glossary,
-                beam_size=self.config.mt_beam_size,
-            )
+        if noisy_asr_repair:
+            try:
+                mt_res = self._translator.translate(
+                    text,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    glossary=self.glossary,
+                    beam_size=self.config.mt_beam_size,
+                    mt_rules=active_mt_rules,
+                    noisy_asr_repair=True,
+                )
+            except TypeError:
+                try:
+                    mt_res = self._translator.translate(
+                        text,
+                        src_lang=src_lang,
+                        tgt_lang=tgt_lang,
+                        glossary=self.glossary,
+                        beam_size=self.config.mt_beam_size,
+                        mt_rules=active_mt_rules,
+                    )
+                except TypeError:
+                    mt_res = self._translator.translate(
+                        text,
+                        src_lang=src_lang,
+                        tgt_lang=tgt_lang,
+                        glossary=self.glossary,
+                        beam_size=self.config.mt_beam_size,
+                    )
+        else:
+            try:
+                mt_res = self._translator.translate(
+                    text,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    glossary=self.glossary,
+                    beam_size=self.config.mt_beam_size,
+                    mt_rules=active_mt_rules,
+                )
+            except TypeError:
+                mt_res = self._translator.translate(
+                    text,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    glossary=self.glossary,
+                    beam_size=self.config.mt_beam_size,
+                )
         return (
             mt_res.tgt_text,
             getattr(mt_res, "en_pivot", ""),
@@ -2300,6 +2334,7 @@ class TranslationSession:
     ) -> tuple[str, str, str, float]:
         """Run primary & secondary Peer ASR in parallel; returns (primary_raw, primary_disp, secondary_disp, wall_ms)."""
         t0 = time.perf_counter()
+        self._last_peer_asr_degraded = False
         pack = self._get_pack_safe(src_lang)
         crisp_arg = pack.crisp_lang_arg if pack is not None else None
         primary_engine = self._myanmar_asr
@@ -2307,6 +2342,20 @@ class TranslationSession:
 
         if secondary_engine is None:
             raw_a, disp_a, asr_ms = self._run_asr(primary_engine, pcm_16k, src_lang)
+            return raw_a, disp_a, "", asr_ms
+
+        # v0.4.6: For languages opted into narrowband_skip_secondary_asr (e.g. 'my'), skip
+        # wideband-only secondary GPU ASR on 8 kHz narrowband telephone audio and flag degraded
+        # fallback so Hy-MT3 applies P2a noisy-ASR homophone repair on primary output (0 VRAM).
+        skip_narrowband = bool(getattr(pack, "narrowband_skip_secondary_asr", False)) if pack is not None else False
+        if skip_narrowband and is_narrowband_phone_audio(pcm_16k):
+            raw_a, disp_a, asr_ms = self._run_asr(primary_engine, pcm_16k, src_lang)
+            if disp_a:
+                self._last_peer_asr_degraded = True
+            self._emit_diagnostic(
+                "narrowband_skip",
+                f"Narrowband phone audio detected for '{src_lang}': skipped secondary ASR, enabling noisy-ASR repair.",
+            )
             return raw_a, disp_a, "", asr_ms
 
         ex = self._dual_asr_executor
@@ -2332,6 +2381,13 @@ class TranslationSession:
         finally:
             if local_ex:
                 ex.shutdown(wait=False)
+
+        if disp_a and not disp_b and bool(getattr(secondary_engine, "last_hallucination_filtered", False)):
+            self._last_peer_asr_degraded = True
+            self._emit_diagnostic(
+                "asr_hallucination_fallback",
+                f"Secondary ASR wrong-script hallucination filtered for '{src_lang}'; enabling noisy-ASR repair.",
+            )
 
         wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return raw_a, disp_a, disp_b, wall_ms
@@ -2599,6 +2655,7 @@ class TranslationSession:
             self._peer_pending_hops = 0
             self._peer_pending_lang = ""
             self._peer_pending_tgt_lang = ""
+            self._peer_pending_degraded = False
         if timer is not None:
             try:
                 timer.cancel()
@@ -2660,6 +2717,7 @@ class TranslationSession:
             pend_b = self._peer_pending_b
             src_lang = self._peer_pending_lang or self.remote_lang
             tgt_lang = self._peer_pending_tgt_lang or self.local_lang
+            pend_degraded = self._peer_pending_degraded
             if not pend_a and not pend_b:
                 return False
             timer = self._peer_pending_timer
@@ -2671,6 +2729,7 @@ class TranslationSession:
             self._peer_pending_hops = 0
             self._peer_pending_lang = ""
             self._peer_pending_tgt_lang = ""
+            self._peer_pending_degraded = False
         if timer is not None:
             try:
                 timer.cancel()
@@ -2697,6 +2756,7 @@ class TranslationSession:
             duration_ms=0.0,
             created_ts=time.perf_counter(),
             was_forced_or_carried=True,
+            degraded_fallback=pend_degraded,
         )
         return True
 
@@ -2970,6 +3030,7 @@ class TranslationSession:
         duration_ms: float,
         created_ts: float,
         was_forced_or_carried: bool = False,
+        degraded_fallback: bool = False,
     ) -> None:
         if not self._running or self._translator is None:
             return
@@ -3010,8 +3071,12 @@ class TranslationSession:
             src_final = getattr(dual_res, "src_text", clean_a) or clean_a
         else:
             effective_src = clean_a if clean_a else clean_b
+            use_repair = bool(degraded_fallback and clean_a and not clean_b)
             tgt_text, _en_pivot, glossary_hits, mt_ms, src_final = self._run_translate(
-                effective_src, src_lang, tgt_lang
+                effective_src,
+                src_lang,
+                tgt_lang,
+                noisy_asr_repair=use_repair,
             )
         if not any(ch.isalnum() for ch in tgt_text):
             return
@@ -3104,10 +3169,12 @@ class TranslationSession:
 
         if self._peer_asr_secondary is not None:
             raw_for_mt, disp_a, disp_b, asr_ms = self._run_dual_asr_peer(peer_pcm, src_lang)
+            cur_degraded = bool(self._last_peer_asr_degraded)
             src_display = disp_a or disp_b
         else:
             raw_for_mt, src_display, asr_ms = self._run_asr(self._myanmar_asr, peer_pcm, src_lang)
             disp_a, disp_b = src_display, ""
+            cur_degraded = False
 
         if not src_display:
             return
@@ -3149,16 +3216,19 @@ class TranslationSession:
                 prev_a = self._peer_pending_a
                 prev_b = self._peer_pending_b
                 prev_hops = self._peer_pending_hops
+                prev_degraded = self._peer_pending_degraded
             else:
                 prev_a = ""
                 prev_b = ""
                 prev_hops = 0
+                prev_degraded = False
             self._peer_pending_a = ""
             self._peer_pending_b = ""
             self._peer_pending_ts = 0.0
             self._peer_pending_hops = 0
             self._peer_pending_lang = ""
             self._peer_pending_tgt_lang = ""
+            self._peer_pending_degraded = False
         if old_timer is not None:
             try:
                 old_timer.cancel()
@@ -3180,6 +3250,7 @@ class TranslationSession:
 
         merged_a = _join_carried(prev_a, cur_a)
         merged_b = _join_carried(prev_b, cur_b) if (prev_b or cur_b) else ""
+        merged_degraded = bool((cur_degraded or prev_degraded) and not merged_b)
 
         # 3. Apply strictly per-language complete-vs-dangling clause boundary split
         if src_pack is not None and hasattr(src_pack, "split_dual_complete_and_dangling"):
@@ -3204,6 +3275,7 @@ class TranslationSession:
                         self._peer_pending_hops = next_hops
                         self._peer_pending_lang = src_lang
                         self._peer_pending_tgt_lang = tgt_lang
+                        self._peer_pending_degraded = merged_degraded
                         self._arm_peer_pending_timer_locked(gen, self._run_seq)
                     self._emit_diagnostic(
                         "clause_hold",
@@ -3223,6 +3295,7 @@ class TranslationSession:
                     self._peer_pending_hops = 1
                     self._peer_pending_lang = src_lang
                     self._peer_pending_tgt_lang = tgt_lang
+                    self._peer_pending_degraded = merged_degraded
                     self._arm_peer_pending_timer_locked(gen, self._run_seq)
                 self._emit_diagnostic(
                     "clause_split",
@@ -3243,6 +3316,7 @@ class TranslationSession:
             duration_ms=task.segment.duration_ms,
             created_ts=task.created_ts,
             was_forced_or_carried=bool(prev_a or prev_b or has_tail),
+            degraded_fallback=merged_degraded,
         )
 
     # ------------------------------------------------------------------

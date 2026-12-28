@@ -376,6 +376,7 @@ class LanguagePack:
     recipes: dict[UsageScenario, tuple[ScenarioTierRecipe, ...]]
     glossary_filename: str = ""
     default_glossary_entries: tuple[tuple[str, str, str, bool, str], ...] = ()
+    narrowband_skip_secondary_asr: bool = False
 
     def __post_init__(self) -> None:
         if not self.glossary_filename:

@@ -274,6 +274,7 @@ LANGUAGE_PACK = LanguagePack(
     crisp_lang_arg=_MY_CRISP_ARG,
     glossary_filename="my.json",
     default_glossary_entries=_MY_DEFAULT_GLOSSARY,
+    narrowband_skip_secondary_asr=True,
     recipes={
         UsageScenario.LISTEN_ONLY: (
             build_recipe(
