@@ -70,6 +70,14 @@ from .subtitle_overlay import SubtitleOverlay
 from .theme import get_app_icon, make_bilingual_font
 
 
+def _format_refined_meta_prefix(replaces_ids: tuple[str, ...], insert_after_id: str) -> str:
+    if len(replaces_ids) >= 2:
+        return f"✨ 智能精修（优化 {len(replaces_ids)} 句）"
+    if insert_after_id and not replaces_ids:
+        return "✨ 智能重分精修"
+    return "✨ 上下文智能精修"
+
+
 def _lang_short_zh(code: str) -> str:
     norm = (code or "").strip().lower()
     if norm == "zh":
@@ -2017,8 +2025,9 @@ class MainWindow(QMainWindow):
         meta_lbl = self._utterance_card_meta.get(ev.utterance_id)
         if meta_lbl is not None:
             if ev.is_refined:
-                merged_n = max(2, len(ev.replaces_ids))
-                parts = [f"✨ 上下文二次精修（合并 {merged_n} 句）"]
+                ev_replaces = tuple(str(x) for x in (getattr(ev, "replaces_ids", ()) or ()) if x)
+                ev_insert_after = str(getattr(ev, "insert_after_id", "") or "")
+                parts = [_format_refined_meta_prefix(ev_replaces, ev_insert_after)]
                 if ev.mt_ms > 0:
                     parts.append(f"精修耗时 {ev.mt_ms:.0f}ms")
                 if ev.glossary_hits:
@@ -2041,6 +2050,7 @@ class MainWindow(QMainWindow):
         is_caller = rec.direction == Direction.DIR_B_MY_TO_ZH
         is_refined = bool(getattr(rec, "is_refined", False))
         replaces_ids = tuple(str(x) for x in (getattr(rec, "replaces_ids", ()) or ()) if x)
+        insert_after_id = str(getattr(rec, "insert_after_id", "") or "")
 
         sb = self.feed_scroll.verticalScrollBar()
         was_at_bottom = True if sb is None else (sb.value() >= sb.maximum() - 24)
@@ -2064,6 +2074,13 @@ class MainWindow(QMainWindow):
                     self._feed_layout.removeWidget(old_w)
                     old_w.setParent(None)
                     old_w.deleteLater()
+        elif insert_after_id:
+            for idx_i in range(self._feed_layout.count()):
+                item = self._feed_layout.itemAt(idx_i)
+                w = item.widget() if item is not None else None
+                if w is not None and str(w.property("utterance_id") or "") == insert_after_id:
+                    insert_idx = idx_i + 1
+                    break
 
         card = QFrame(self._feed_inner)
         card.setObjectName("card_caller" if is_caller else "card_you")
@@ -2086,7 +2103,7 @@ class MainWindow(QMainWindow):
         if is_refined:
             lbl_refined = QLabel("✨ 已精修", card)
             lbl_refined.setObjectName("pill_refined")
-            lbl_refined.setToolTip("已结合上下文对该段连续长句完成二次精修合并")
+            lbl_refined.setToolTip("已结合上下文对该段连续长句完成智能精修与重分")
             lbl_refined.setStyleSheet(
                 "background: #312E81; border: 1px solid #818CF8; border-radius: 8px; "
                 "padding: 1px 7px; color: #E0E7FF; font-size: 10px; font-weight: 700;"
@@ -2128,7 +2145,7 @@ class MainWindow(QMainWindow):
             lay.addWidget(lbl_back)
 
         default_meta = (
-            f"✨ 上下文二次精修（合并 {max(2, len(replaces_ids))} 句）"
+            _format_refined_meta_prefix(replaces_ids, insert_after_id)
             if is_refined
             else (f"总耗时 {rec.e2e_ms:.0f}ms" if rec.e2e_ms > 0 else "")
         )
@@ -2147,7 +2164,7 @@ class MainWindow(QMainWindow):
         )
         self._feed_layout.insertWidget(final_idx, card)
         self._trim_feed_overflow()
-        if was_at_bottom or insert_idx is None:
+        if was_at_bottom:
             self._scroll_timer.start()
         elif sb is not None:
             QTimer.singleShot(0, lambda v=saved_scroll: sb.setValue(min(v, sb.maximum())))

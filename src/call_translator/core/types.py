@@ -178,6 +178,7 @@ class UtteranceEvent:
     tgt_lang: str = ""
     replaces_ids: tuple[str, ...] = ()
     is_refined: bool = False
+    insert_after_id: str = ""
 
 
 @dataclass(slots=True)
@@ -217,6 +218,7 @@ class SubtitleRecord:
     tgt_lang: str = ""
     replaces_ids: tuple[str, ...] = ()
     is_refined: bool = False
+    insert_after_id: str = ""
 
 
 @dataclass(slots=True)

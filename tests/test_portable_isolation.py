@@ -240,7 +240,7 @@ def test_compliance_includes_sherpa_onnx_and_detects_import(tmp_path: Path) -> N
 def test_types_multilang_and_version_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert call_translator.__version__ == "0.4.6"
+    assert call_translator.__version__ == "0.4.7"
 
     # Backward compatible Direction & GlossaryDirection + arbitrary language pairs
     assert Direction.DIR_A_ZH_TO_MY == "zh_to_my"
@@ -259,6 +259,16 @@ def test_types_multilang_and_version_resolution(
         tgt_lang="en",
     )
     assert utt.src_lang == "zh" and utt.tgt_lang == "en"
+    assert utt.insert_after_id == ""
+    utt_after = UtteranceEvent(
+        utterance_id="u2",
+        direction=Direction.DIR_B_MY_TO_ZH,
+        src_text="s2",
+        tgt_text="t2",
+        insert_after_id="u1",
+        is_refined=True,
+    )
+    assert utt_after.insert_after_id == "u1" and utt_after.is_refined is True
 
     pending = PendingConfirmation(
         utterance_id="p1",
@@ -283,6 +293,17 @@ def test_types_multilang_and_version_resolution(
         tgt_lang="zh",
     )
     assert sub.src_lang == "en" and sub.tgt_lang == "zh"
+    assert sub.insert_after_id == ""
+    sub_after = SubtitleRecord(
+        utterance_id="s2",
+        direction=Direction.DIR_B_MY_TO_ZH,
+        speaker="Caller",
+        source_text="World",
+        translated_text="世界",
+        insert_after_id="s1",
+        is_refined=True,
+    )
+    assert sub_after.insert_after_id == "s1" and sub_after.is_refined is True
 
     # version.json override check
     fake_app = tmp_path / "app_dir"

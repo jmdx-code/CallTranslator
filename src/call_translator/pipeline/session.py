@@ -29,6 +29,12 @@ from ..audio.devices import (
 )
 from ..audio.playback import PlaybackController
 from ..audio.vad import TwoStageSileroVAD, gentle_low_rms_gain, is_narrowband_phone_audio
+from .smart_segment import (
+    has_terminal_punctuation,
+    plan_smart_resplit,
+    split_overlong_pass1,
+    split_source_proportionally,
+)
 from ..core.compliance import configure_offline_env, install_f5_stubs
 from ..core.config import AppConfig, get_user_data_dir
 from ..core.model_paths import ALL_MODEL_SPECS, all_required_models_cached, resolve_model_status
@@ -122,6 +128,24 @@ class _RefineTurn:
     timestamp: float
     created_ts: float
     was_forced_or_carried: bool = False
+    degraded_fallback: bool = False
+    is_sliding_tail: bool = False
+    refine_hops: int = 0
+    locked_prev_context: str = ""
+
+
+def _build_subtitle_record(**kwargs: Any) -> SubtitleRecord:
+    """Construct SubtitleRecord passing `insert_after_id` when supported by core.types."""
+    if "insert_after_id" in kwargs and "insert_after_id" not in SubtitleRecord.__dataclass_fields__:
+        kwargs = {k: v for k, v in kwargs.items() if k != "insert_after_id"}
+    return SubtitleRecord(**kwargs)
+
+
+def _build_utterance_event(**kwargs: Any) -> UtteranceEvent:
+    """Construct UtteranceEvent passing `insert_after_id` when supported by core.types."""
+    if "insert_after_id" in kwargs and "insert_after_id" not in UtteranceEvent.__dataclass_fields__:
+        kwargs = {k: v for k, v in kwargs.items() if k != "insert_after_id"}
+    return UtteranceEvent(**kwargs)
 
 
 @dataclass(slots=True)
@@ -272,16 +296,17 @@ class TranslationSession:
         self._peer_pending_max_hops: int = 2
         self._peer_pending_max_chars: int = 240
 
-        # Direction B Idle-Queue-Only Pass-2 Context Refinement buffer (v0.4.5)
+        # Direction B Idle-Queue-Only Pass-2 Commit-and-Tail Refinement buffer (v0.4.7)
         self._refine_lock = threading.RLock()
         self._refine_group: list[_RefineTurn] = []
         self._refine_timer: threading.Timer | None = None
         self._refine_gen: int = 0
-        self._refine_pause_s: float = 0.70
-        self._refine_max_gap_s: float = 0.70
-        self._refine_max_turns: int = 3
-        self._refine_max_audio_s: float = 18.0
-        self._refine_max_chars: int = 450
+        self._refine_pause_s: float = 0.65
+        self._refine_max_gap_s: float = 0.45
+        self._refine_max_turns: int = 2
+        self._refine_max_audio_s: float = 11.0
+        self._refine_max_chars: int = 220
+        self._refine_max_hops: int = 2
 
         # Confirmation & subtitle session state (memory-only by default)
         self._pending: dict[str, PendingConfirmation] = {}
@@ -2040,7 +2065,16 @@ class TranslationSession:
                     kept.append(rec)
                 self._subtitles = kept
             else:
-                self._subtitles.append(rec)
+                insert_after_id = str(getattr(rec, "insert_after_id", "") or "")
+                inserted = False
+                if insert_after_id:
+                    for idx_i, existing in enumerate(self._subtitles):
+                        if existing.utterance_id == insert_after_id:
+                            self._subtitles.insert(idx_i + 1, rec)
+                            inserted = True
+                            break
+                if not inserted:
+                    self._subtitles.append(rec)
             should_log = self.config.record_subtitles
             log_path = self._subtitle_log_path
 
@@ -2822,11 +2856,21 @@ class TranslationSession:
         self._dispatch_refine_task(expected_gen, expected_run_seq)
 
     def _record_turn_for_refine(self, turn: _RefineTurn) -> None:
-        """Accumulate continuous same-language peer turns and arm idle-queue Pass-2 refinement."""
+        """Smart Merge Gate: accumulate eligible peer turns and arm idle-queue Pass-2 refinement."""
         if not self.config.effective_context_refine_enabled():
             return
         if self._translator is None or not hasattr(self._translator, "translate_context_refine"):
             return
+
+        turn_src_len = len(turn.text_a or turn.text_b)
+        turn_complete = has_terminal_punctuation(turn.pass1_text)
+        # Rule 1: NEVER merge an already-long complete turn
+        is_long_complete_turn = (
+            (turn.duration_ms >= 6500.0 or turn_src_len >= 95)
+            and turn_complete
+            and not turn.was_forced_or_carried
+            and not turn.is_sliding_tail
+        )
 
         trigger_gen: int | None = None
         trigger_seq: int = self._run_seq
@@ -2839,27 +2883,49 @@ class TranslationSession:
                 except Exception:
                     pass
 
+            if is_long_complete_turn:
+                self._refine_group.clear()
+                self._refine_gen += 1
+                return
+
             if self._refine_group:
                 prev = self._refine_group[-1]
                 same_pair = prev.src_lang == turn.src_lang and prev.tgt_lang == turn.tgt_lang
+                prev_complete = has_terminal_punctuation(prev.pass1_text)
                 est_gap_s = max(0.0, (turn.created_ts - prev.created_ts) - (turn.duration_ms / 1000.0))
-                continuous = same_pair and (
-                    est_gap_s < self._refine_max_gap_s
-                    or turn.was_forced_or_carried
-                    or prev.was_forced_or_carried
+                prev_short = (prev.duration_ms <= 3500.0) or (len(prev.pass1_text.strip()) <= 18)
+                turn_short = (turn.duration_ms <= 3500.0) or (len(turn.pass1_text.strip()) <= 18)
+                forced_pair = bool(turn.was_forced_or_carried or prev.was_forced_or_carried)
+
+                # Rule 2: NEVER merge two medium/long complete turns that weren't forced/carried
+                both_medium_long_complete = (
+                    prev_complete
+                    and turn_complete
+                    and not forced_pair
+                    and not prev.is_sliding_tail
+                    and not prev_short
+                    and not turn_short
                 )
+                # Rule 3: Merge ONLY on sliding tail (within hops), unfinished prev, forced/carried, or tight-gap short
+                if prev.is_sliding_tail and prev.refine_hops >= self._refine_max_hops:
+                    wants_merge = False
+                else:
+                    wants_merge = (
+                        prev.is_sliding_tail
+                        or (not prev_complete)
+                        or forced_pair
+                        or (est_gap_s <= self._refine_max_gap_s and (prev_short or turn_short))
+                    )
                 proj_audio_s = (
                     sum(t.duration_ms for t in self._refine_group) + turn.duration_ms
                 ) / 1000.0
-                proj_chars = sum(len(t.text_a or t.text_b) for t in self._refine_group) + len(
-                    turn.text_a or turn.text_b
-                )
+                proj_chars = sum(len(t.text_a or t.text_b) for t in self._refine_group) + turn_src_len
                 within_caps = (
                     len(self._refine_group) < self._refine_max_turns
                     and proj_audio_s <= self._refine_max_audio_s
                     and proj_chars <= self._refine_max_chars
                 )
-                if not (continuous and within_caps):
+                if not (same_pair and wants_merge and not both_medium_long_complete and within_caps):
                     self._refine_group.clear()
 
             self._refine_group.append(turn)
@@ -2875,7 +2941,7 @@ class TranslationSession:
             self._dispatch_refine_task(trigger_gen, trigger_seq)
 
     def _run_context_refine(self, *, expected_gen: int | None = None) -> bool:
-        """Execute Pass-2 context refinement when idle and atomically replace Pass-1 turns if accepted."""
+        """Execute Pass-2 Commit-and-Tail context refinement when idle and atomically update subtitles."""
         with self._refine_lock:
             if expected_gen is not None and expected_gen != self._refine_gen:
                 return False
@@ -2911,6 +2977,9 @@ class TranslationSession:
         group_a = [t.text_a for t in group]
         group_b = [t.text_b for t in group if t.text_b]
         pass1_outputs = [t.pass1_text for t in group]
+        any_degraded = any(t.degraded_fallback for t in group)
+        locked_ctx = group[0].locked_prev_context
+        next_hops = max(t.refine_hops for t in group) + 1
 
         try:
             res, accepted, reason = self._translator.translate_context_refine(
@@ -2921,16 +2990,29 @@ class TranslationSession:
                 tgt_lang=tgt_lang,
                 glossary=self.glossary,
                 mt_rules=mt_rules,
+                noisy_asr_repair=any_degraded,
+                locked_prev_context=locked_ctx,
             )
         except TypeError:
-            res, accepted, reason = self._translator.translate_context_refine(
-                group_a,
-                group_b,
-                pass1_outputs,
-                src_lang=src_lang,
-                tgt_lang=tgt_lang,
-                glossary=self.glossary,
-            )
+            try:
+                res, accepted, reason = self._translator.translate_context_refine(
+                    group_a,
+                    group_b,
+                    pass1_outputs,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    glossary=self.glossary,
+                    mt_rules=mt_rules,
+                )
+            except TypeError:
+                res, accepted, reason = self._translator.translate_context_refine(
+                    group_a,
+                    group_b,
+                    pass1_outputs,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    glossary=self.glossary,
+                )
         except Exception as exc:
             self._emit_diagnostic("context_refine_skip", f"Pass-2 context refine error ({exc}); kept Pass-1.")
             return False
@@ -2943,9 +3025,21 @@ class TranslationSession:
         if not refined_tgt or not any(ch.isalnum() for ch in refined_tgt):
             return False
 
-        joined_p1_tight = "".join(p.strip() for p in pass1_outputs)
-        joined_p1_spaced = " ".join(p.strip() for p in pass1_outputs)
-        if refined_tgt in (joined_p1_tight, joined_p1_spaced):
+        committed_parts, tail_part = plan_smart_resplit(refined_tgt)
+        emitted_texts = [*committed_parts, *([tail_part] if tail_part else [])]
+        if not emitted_texts:
+            return False
+
+        p1_stripped = [p.strip() for p in pass1_outputs]
+        joined_p1_tight = "".join(p1_stripped)
+        joined_p1_spaced = " ".join(p1_stripped)
+        if emitted_texts == p1_stripped:
+            return False
+        if (
+            len(emitted_texts) == 1
+            and refined_tgt in (joined_p1_tight, joined_p1_spaced)
+            and all(has_terminal_punctuation(p) for p in p1_stripped)
+        ):
             return False
 
         # Re-check session is still running in the same language after MT finished
@@ -2967,53 +3061,122 @@ class TranslationSession:
             return out
 
         old_ids = tuple(t.utterance_id for t in group if t.utterance_id)
-        new_id = self._next_utterance_id()
         merged_src = _join_src([t.src_display for t in group])
+        merged_a = _join_src(group_a)
+        merged_b = _join_src(group_b) if group_b else ""
+        total_dur_ms = sum(t.duration_ms for t in group)
         mt_ms = float(getattr(res, "latency_ms", 0.0))
         glossary_hits = list(getattr(res, "glossary_hits", []))
 
-        merged_rec = SubtitleRecord(
-            utterance_id=new_id,
-            direction=Direction.DIR_B_MY_TO_ZH,
-            speaker="Caller",
-            source_text=merged_src,
-            translated_text=refined_tgt,
-            timestamp=group[0].timestamp,
-            duration_ms=sum(t.duration_ms for t in group),
-            e2e_ms=mt_ms,
-            src_lang=src_lang,
-            tgt_lang=tgt_lang,
-            replaces_ids=old_ids,
-            is_refined=True,
-        )
-        self._record_subtitle(merged_rec)
+        src_parts = split_source_proportionally(merged_src, emitted_texts, src_lang)
+        a_parts = split_source_proportionally(merged_a, emitted_texts, src_lang)
+        b_parts = split_source_proportionally(merged_b, emitted_texts, src_lang) if merged_b else [""] * len(emitted_texts)
+        weights = [max(1, len(t)) for t in emitted_texts]
+        total_w = float(sum(weights))
+        dur_parts = [round(total_dur_ms * (w / total_w), 2) for w in weights]
 
-        cb_u = self.on_utterance
-        if cb_u is not None:
-            try:
-                cb_u(
-                    UtteranceEvent(
-                        utterance_id=new_id,
-                        direction=Direction.DIR_B_MY_TO_ZH,
-                        src_text=merged_src,
-                        tgt_text=refined_tgt,
-                        glossary_hits=glossary_hits,
-                        vad_ms=0.0,
-                        asr_ms=0.0,
-                        mt_ms=mt_ms,
-                        e2e_ms=mt_ms,
-                        status="refined",
-                        src_lang=src_lang,
-                        tgt_lang=tgt_lang,
-                        replaces_ids=old_ids,
-                        is_refined=True,
+        prev_card_id = ""
+        emitted_ids: list[str] = []
+        base_ts = group[0].timestamp
+        for idx, card_tgt in enumerate(emitted_texts):
+            card_id = self._next_utterance_id()
+            card_replaces = old_ids if idx == 0 else ()
+            card_insert_after = "" if idx == 0 else prev_card_id
+            card_src = src_parts[idx] if idx < len(src_parts) else merged_src
+            card_dur = dur_parts[idx]
+            card_rec = _build_subtitle_record(
+                utterance_id=card_id,
+                direction=Direction.DIR_B_MY_TO_ZH,
+                speaker="Caller",
+                source_text=card_src,
+                translated_text=card_tgt,
+                timestamp=base_ts + (idx * 0.001),
+                duration_ms=card_dur,
+                e2e_ms=mt_ms if idx == 0 else 0.0,
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+                replaces_ids=card_replaces,
+                is_refined=True,
+                insert_after_id=card_insert_after,
+            )
+            self._record_subtitle(card_rec)
+
+            cb_u = self.on_utterance
+            if cb_u is not None:
+                try:
+                    cb_u(
+                        _build_utterance_event(
+                            utterance_id=card_id,
+                            direction=Direction.DIR_B_MY_TO_ZH,
+                            src_text=card_src,
+                            tgt_text=card_tgt,
+                            glossary_hits=list(glossary_hits) if idx == 0 else [],
+                            vad_ms=0.0,
+                            asr_ms=0.0,
+                            mt_ms=mt_ms if idx == 0 else 0.0,
+                            e2e_ms=mt_ms if idx == 0 else 0.0,
+                            status="refined",
+                            src_lang=src_lang,
+                            tgt_lang=tgt_lang,
+                            replaces_ids=card_replaces,
+                            is_refined=True,
+                            insert_after_id=card_insert_after,
+                        )
                     )
-                )
-            except Exception:
-                pass
+                except Exception:
+                    pass
+            prev_card_id = card_id
+            emitted_ids.append(card_id)
+
+        # Commit-and-Tail: all committed_parts are permanently locked; ONLY tail_part slides forward (within hops)
+        if tail_part and next_hops <= self._refine_max_hops:
+            tail_locked_ctx = committed_parts[-1] if committed_parts else locked_ctx
+            tail_turn = _RefineTurn(
+                utterance_id=emitted_ids[-1],
+                text_a=a_parts[-1] if a_parts else merged_a,
+                text_b=b_parts[-1] if b_parts else "",
+                pass1_text=tail_part,
+                src_display=src_parts[-1] if src_parts else merged_src,
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+                duration_ms=dur_parts[-1],
+                timestamp=group[-1].timestamp,
+                created_ts=group[-1].created_ts,
+                was_forced_or_carried=False,
+                degraded_fallback=any_degraded,
+                is_sliding_tail=True,
+                refine_hops=next_hops,
+                locked_prev_context=tail_locked_ctx,
+            )
+            retrigger_gen: int | None = None
+            retrigger_seq = self._run_seq
+            with self._refine_lock:
+                if not self._refine_group:
+                    self._refine_group.append(tail_turn)
+                    self._refine_gen += 1
+                elif (
+                    len(self._refine_group) < self._refine_max_turns
+                    and self._refine_group[0].src_lang == src_lang
+                    and self._refine_group[0].tgt_lang == tgt_lang
+                ):
+                    proj_audio_s = (tail_turn.duration_ms + sum(t.duration_ms for t in self._refine_group)) / 1000.0
+                    proj_chars = len(tail_turn.text_a or tail_turn.text_b) + sum(
+                        len(t.text_a or t.text_b) for t in self._refine_group
+                    )
+                    if proj_audio_s <= self._refine_max_audio_s and proj_chars <= self._refine_max_chars:
+                        self._refine_group.insert(0, tail_turn)
+                        self._refine_gen += 1
+                        if len(self._refine_group) >= self._refine_max_turns:
+                            retrigger_gen = self._refine_gen
+                        else:
+                            self._arm_refine_timer_locked(self._refine_gen, retrigger_seq)
+            if retrigger_gen is not None:
+                self._dispatch_refine_task(retrigger_gen, retrigger_seq)
+
         self._emit_diagnostic(
             "context_refine",
-            f"Pass-2 context refined {len(old_ids)} turns -> {new_id} ({mt_ms:.0f}ms).",
+            f"Pass-2 commit-and-tail refined {len(old_ids)} turns -> {len(emitted_ids)} card(s) "
+            f"(committed={len(committed_parts)}, tail={bool(tail_part)}, hops={next_hops}, {mt_ms:.0f}ms).",
         )
         return True
 
@@ -3083,57 +3246,155 @@ class TranslationSession:
         e2e_ms = round((time.perf_counter() - created_ts) * 1000.0, 2)
         self._dir_b_e2e_ms = e2e_ms
 
-        rec = SubtitleRecord(
-            utterance_id=utterance_id,
-            direction=Direction.DIR_B_MY_TO_ZH,
-            speaker="Caller",
-            source_text=src_final or src_display,
-            translated_text=tgt_text,
-            timestamp=time.time(),
-            duration_ms=duration_ms,
-            e2e_ms=e2e_ms,
-            src_lang=src_lang,
-            tgt_lang=tgt_lang,
-        )
-        self._record_subtitle(rec)
+        full_src = src_final or src_display
+        if len(tgt_text) > 48:
+            p1_committed, p1_tail = split_overlong_pass1(tgt_text)
+            p1_parts = [*p1_committed, *([p1_tail] if p1_tail else [])]
+        else:
+            p1_committed, p1_tail = [tgt_text], ""
+            p1_parts = [tgt_text]
+        if not p1_parts:
+            p1_parts = [tgt_text]
+            p1_tail = ""
 
-        cb_u = self.on_utterance
-        if cb_u is not None:
-            try:
-                cb_u(
-                    UtteranceEvent(
-                        utterance_id=utterance_id,
-                        direction=Direction.DIR_B_MY_TO_ZH,
-                        src_text=src_final or src_display,
-                        tgt_text=tgt_text,
-                        glossary_hits=list(glossary_hits),
-                        vad_ms=vad_ms,
-                        asr_ms=asr_ms,
-                        mt_ms=mt_ms,
-                        e2e_ms=e2e_ms,
-                        status="completed",
-                        src_lang=src_lang,
-                        tgt_lang=tgt_lang,
-                    )
-                )
-            except Exception:
-                pass
-
-        self._record_turn_for_refine(
-            _RefineTurn(
+        now_ts = time.time()
+        if len(p1_parts) == 1:
+            rec = _build_subtitle_record(
                 utterance_id=utterance_id,
-                text_a=clean_a,
-                text_b=clean_b,
-                pass1_text=tgt_text,
-                src_display=src_final or src_display,
+                direction=Direction.DIR_B_MY_TO_ZH,
+                speaker="Caller",
+                source_text=full_src,
+                translated_text=tgt_text,
+                timestamp=now_ts,
+                duration_ms=duration_ms,
+                e2e_ms=e2e_ms,
                 src_lang=src_lang,
                 tgt_lang=tgt_lang,
-                duration_ms=duration_ms,
-                timestamp=rec.timestamp,
-                created_ts=created_ts,
-                was_forced_or_carried=was_forced_or_carried,
             )
-        )
+            self._record_subtitle(rec)
+
+            cb_u = self.on_utterance
+            if cb_u is not None:
+                try:
+                    cb_u(
+                        _build_utterance_event(
+                            utterance_id=utterance_id,
+                            direction=Direction.DIR_B_MY_TO_ZH,
+                            src_text=full_src,
+                            tgt_text=tgt_text,
+                            glossary_hits=list(glossary_hits),
+                            vad_ms=vad_ms,
+                            asr_ms=asr_ms,
+                            mt_ms=mt_ms,
+                            e2e_ms=e2e_ms,
+                            status="completed",
+                            src_lang=src_lang,
+                            tgt_lang=tgt_lang,
+                        )
+                    )
+                except Exception:
+                    pass
+
+            self._record_turn_for_refine(
+                _RefineTurn(
+                    utterance_id=utterance_id,
+                    text_a=clean_a,
+                    text_b=clean_b,
+                    pass1_text=tgt_text,
+                    src_display=full_src,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    duration_ms=duration_ms,
+                    timestamp=rec.timestamp,
+                    created_ts=created_ts,
+                    was_forced_or_carried=was_forced_or_carried,
+                    degraded_fallback=degraded_fallback,
+                )
+            )
+            return
+
+        # Overlong Pass-1 auto-resplit (>48 chars, >=2 sentences or sentence+tail): 0ms clean card split
+        src_parts = split_source_proportionally(full_src, p1_parts, src_lang)
+        a_parts = split_source_proportionally(clean_a, p1_parts, src_lang) if clean_a else [""] * len(p1_parts)
+        b_parts = split_source_proportionally(clean_b, p1_parts, src_lang) if clean_b else [""] * len(p1_parts)
+        weights = [max(1, len(p)) for p in p1_parts]
+        total_w = float(sum(weights))
+        dur_parts = [round(duration_ms * (w / total_w), 2) for w in weights]
+
+        prev_id = ""
+        emitted_ids: list[str] = []
+        for idx, part_tgt in enumerate(p1_parts):
+            part_id = utterance_id if idx == 0 else self._next_utterance_id()
+            part_insert_after = "" if idx == 0 else prev_id
+            part_src = src_parts[idx] if idx < len(src_parts) else full_src
+            part_dur = dur_parts[idx]
+            rec = _build_subtitle_record(
+                utterance_id=part_id,
+                direction=Direction.DIR_B_MY_TO_ZH,
+                speaker="Caller",
+                source_text=part_src,
+                translated_text=part_tgt,
+                timestamp=now_ts + (idx * 0.001),
+                duration_ms=part_dur,
+                e2e_ms=e2e_ms if idx == 0 else 0.0,
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+                insert_after_id=part_insert_after,
+            )
+            self._record_subtitle(rec)
+
+            cb_u = self.on_utterance
+            if cb_u is not None:
+                try:
+                    cb_u(
+                        _build_utterance_event(
+                            utterance_id=part_id,
+                            direction=Direction.DIR_B_MY_TO_ZH,
+                            src_text=part_src,
+                            tgt_text=part_tgt,
+                            glossary_hits=list(glossary_hits) if idx == 0 else [],
+                            vad_ms=vad_ms if idx == 0 else 0.0,
+                            asr_ms=asr_ms if idx == 0 else 0.0,
+                            mt_ms=mt_ms if idx == 0 else 0.0,
+                            e2e_ms=e2e_ms if idx == 0 else 0.0,
+                            status="completed",
+                            src_lang=src_lang,
+                            tgt_lang=tgt_lang,
+                            insert_after_id=part_insert_after,
+                        )
+                    )
+                except Exception:
+                    pass
+            prev_id = part_id
+            emitted_ids.append(part_id)
+
+        # Lock all preceding split cards; ONLY register the final card for Pass-2 if unfinished or short
+        final_tgt = p1_parts[-1]
+        final_is_eligible = bool(p1_tail) or (not has_terminal_punctuation(final_tgt)) or (len(final_tgt) <= 18)
+        if final_is_eligible:
+            self._record_turn_for_refine(
+                _RefineTurn(
+                    utterance_id=emitted_ids[-1],
+                    text_a=a_parts[-1],
+                    text_b=b_parts[-1],
+                    pass1_text=final_tgt,
+                    src_display=src_parts[-1],
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    duration_ms=dur_parts[-1],
+                    timestamp=now_ts + ((len(p1_parts) - 1) * 0.001),
+                    created_ts=created_ts,
+                    was_forced_or_carried=was_forced_or_carried,
+                    degraded_fallback=degraded_fallback,
+                    is_sliding_tail=bool(p1_tail),
+                    locked_prev_context=p1_parts[-2],
+                )
+            )
+        else:
+            # All split cards are complete & committed -> clear any stale pending refine group
+            with self._refine_lock:
+                self._refine_group.clear()
+                self._refine_gen += 1
 
     def _dir_b_worker(self) -> None:
         while self._running:

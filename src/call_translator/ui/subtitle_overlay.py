@@ -222,6 +222,7 @@ class SubtitleOverlay(QWidget):
         self._hover_override_active = False
         self._drag_pos: QPoint | None = None
         self._rows: list[_FlatSubtitleRow] = []
+        self._auto_scroll_bottom: bool = True
 
         self._hover_unlock_timer = QTimer(self)
         self._hover_unlock_timer.setInterval(90)
@@ -443,7 +444,9 @@ class SubtitleOverlay(QWidget):
         self._stream_layout.addStretch(1)
         self._scroll.setWidget(self._stream_canvas)
         self._scroll.verticalScrollBar().rangeChanged.connect(
-            lambda _lo, hi: self._scroll.verticalScrollBar().setValue(hi)
+            lambda _lo, hi: (
+                self._scroll.verticalScrollBar().setValue(hi) if self._auto_scroll_bottom else None
+            )
         )
         root.addWidget(self._scroll, 1)
 
@@ -783,7 +786,13 @@ class SubtitleOverlay(QWidget):
         if self._idle_holder.isVisible():
             self._idle_holder.setVisible(False)
 
+        sb = self._scroll.verticalScrollBar()
+        was_at_bottom = True if sb is None else (sb.value() >= sb.maximum() - 24)
+        saved_scroll = 0 if sb is None else sb.value()
+        self._auto_scroll_bottom = was_at_bottom
+
         replaces_ids = tuple(str(x) for x in (getattr(rec, "replaces_ids", ()) or ()) if x)
+        insert_after_id = str(getattr(rec, "insert_after_id", "") or "")
         replace_set = set(replaces_ids)
         insert_row_idx: int | None = None
         insert_layout_idx: int | None = None
@@ -802,6 +811,14 @@ class SubtitleOverlay(QWidget):
                     self._stream_layout.removeWidget(old_row)
                     old_row.setParent(None)
                     old_row.deleteLater()
+        elif insert_after_id:
+            for i, existing_row in enumerate(self._rows):
+                if existing_row.utterance_id == insert_after_id:
+                    insert_row_idx = i + 1
+                    anchor_layout_idx = self._stream_layout.indexOf(existing_row)
+                    if anchor_layout_idx >= 0:
+                        insert_layout_idx = anchor_layout_idx + 1
+                    break
 
         row = _FlatSubtitleRow(
             rec,
@@ -845,7 +862,10 @@ class SubtitleOverlay(QWidget):
             oldest.setParent(None)
             oldest.deleteLater()
 
-        QTimer.singleShot(15, self._scroll_to_bottom)
+        if was_at_bottom:
+            QTimer.singleShot(15, self._scroll_to_bottom)
+        elif sb is not None:
+            QTimer.singleShot(0, lambda v=saved_scroll: sb.setValue(min(v, sb.maximum())))
 
     def clear_subtitles(self) -> None:
         for row in self._rows:

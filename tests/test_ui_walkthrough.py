@@ -1625,3 +1625,201 @@ def test_user_friendly_error_messages_and_auto_download_dialog_ui(qt_app: QAppli
         assert dlg.cancel_event.is_set() is True
     finally:
         dlg.close()
+
+
+def test_v047_resplit_insert_after_ordering_badges_and_scroll_anchor(
+    qt_app: QApplication, tmp_path: Path
+) -> None:
+    """v0.4.7: [u_1, u_2] replaced by [new_1, new_2] while u_3 exists preserves exact [new_1, new_2, u_3] order & scroll anchor."""
+    from types import SimpleNamespace
+    from call_translator.core.types import Direction, SubtitleRecord, UsageScenario, UtteranceEvent
+
+    def _make_rec(
+        uid: str,
+        src: str,
+        tgt: str,
+        *,
+        replaces_ids: tuple[str, ...] = (),
+        insert_after_id: str = "",
+        is_refined: bool = False,
+    ):
+        try:
+            return SubtitleRecord(
+                utterance_id=uid,
+                direction=Direction.DIR_B_MY_TO_ZH,
+                speaker="Caller",
+                source_text=src,
+                translated_text=tgt,
+                timestamp=time.time(),
+                duration_ms=1200.0,
+                e2e_ms=180.0,
+                src_lang="my",
+                tgt_lang="zh",
+                replaces_ids=replaces_ids,
+                insert_after_id=insert_after_id,
+                is_refined=is_refined,
+            )
+        except TypeError:
+            return SimpleNamespace(
+                utterance_id=uid,
+                direction=Direction.DIR_B_MY_TO_ZH,
+                speaker="Caller",
+                source_text=src,
+                translated_text=tgt,
+                back_translation="",
+                timestamp=time.time(),
+                duration_ms=1200.0,
+                e2e_ms=180.0,
+                src_lang="my",
+                tgt_lang="zh",
+                replaces_ids=replaces_ids,
+                insert_after_id=insert_after_id,
+                is_refined=is_refined,
+            )
+
+    def _make_ev(
+        uid: str,
+        src: str,
+        tgt: str,
+        *,
+        replaces_ids: tuple[str, ...] = (),
+        insert_after_id: str = "",
+        is_refined: bool = False,
+        mt_ms: float = 320.0,
+    ):
+        try:
+            return UtteranceEvent(
+                utterance_id=uid,
+                direction=Direction.DIR_B_MY_TO_ZH,
+                src_text=src,
+                tgt_text=tgt,
+                mt_ms=mt_ms,
+                e2e_ms=mt_ms,
+                status="refined" if is_refined else "completed",
+                src_lang="my",
+                tgt_lang="zh",
+                replaces_ids=replaces_ids,
+                insert_after_id=insert_after_id,
+                is_refined=is_refined,
+            )
+        except TypeError:
+            return SimpleNamespace(
+                utterance_id=uid,
+                direction=Direction.DIR_B_MY_TO_ZH,
+                src_text=src,
+                tgt_text=tgt,
+                glossary_hits=[],
+                vad_ms=0.0,
+                asr_ms=0.0,
+                mt_ms=mt_ms,
+                tts_ms=0.0,
+                e2e_ms=mt_ms,
+                is_echo_dropped=False,
+                status="refined" if is_refined else "completed",
+                src_lang="my",
+                tgt_lang="zh",
+                replaces_ids=replaces_ids,
+                insert_after_id=insert_after_id,
+                is_refined=is_refined,
+            )
+
+    cfg = AppConfig(
+        local_lang="zh",
+        remote_lang="my",
+        usage_scenario=UsageScenario.LISTEN_ONLY,
+        quality_tier="auto",
+        glossary_path=str(tmp_path / "g_v047.json"),
+    )
+    session = TranslationSession(config=cfg, glossary=GlossaryStore())
+    win = MainWindow(session=session)
+    try:
+        win.resize(1240, 760)
+        win.show()
+        win._overlay.resize(720, 220)
+        win._overlay.show()
+        _pump_events(qt_app, 0.06)
+        if hasattr(win, "_idle_vram_timer"):
+            win._idle_vram_timer.stop()
+
+        # 1. Emit initial live turns u_1, u_2, and a newer u_3 ALREADY rendered below
+        for uid, txt in (("u_1", "第一句半截"), ("u_2", "接上第二句开头"), ("u_3", "第三句最新实时字幕")):
+            win._on_subtitle_received(_make_rec(uid, f"my:{uid}", txt))
+        _pump_events(qt_app, 0.04)
+
+        # 2. Replace [u_1, u_2] with 2 re-split refined cards [new_1, new_2] while u_3 stays below!
+        rec_new_1 = _make_rec(
+            "new_1",
+            "my:s1",
+            "第一句完整精修表达。",
+            replaces_ids=("u_1", "u_2"),
+            is_refined=True,
+        )
+        rec_new_2 = _make_rec(
+            "new_2",
+            "my:s2",
+            "第二句独立完整精修表达。",
+            insert_after_id="new_1",
+            is_refined=True,
+        )
+        win._on_subtitle_received(rec_new_1)
+        win._on_utterance_received(
+            _make_ev("new_1", "my:s1", "第一句完整精修表达。", replaces_ids=("u_1", "u_2"), is_refined=True)
+        )
+        win._on_subtitle_received(rec_new_2)
+        win._on_utterance_received(
+            _make_ev("new_2", "my:s2", "第二句独立完整精修表达。", insert_after_id="new_1", is_refined=True)
+        )
+        _pump_events(qt_app, 0.05)
+
+        # Verify exact visual card order in MainWindow._feed_layout == [new_1, new_2, u_3]
+        mw_ids = [
+            str(win._feed_layout.itemAt(i).widget().property("utterance_id"))
+            for i in range(win._feed_layout.count())
+            if win._feed_layout.itemAt(i).widget() is not None
+            and win._feed_layout.itemAt(i).widget().property("utterance_id")
+        ]
+        assert mw_ids == ["new_1", "new_2", "u_3"], f"Unexpected MainWindow order: {mw_ids}"
+
+        # Verify refined meta badges (no misleading '合并 2 句' on re-split cards)
+        meta_1 = win._utterance_card_meta["new_1"].text()
+        meta_2 = win._utterance_card_meta["new_2"].text()
+        assert "智能精修（优化 2 句）" in meta_1 and "合并 2 句" not in meta_1, meta_1
+        assert "智能重分精修" in meta_2 and "合并" not in meta_2, meta_2
+
+        # Verify exact visual row order in SubtitleOverlay._rows AND _stream_layout == [new_1, new_2, u_3]
+        ov_row_ids = [r.utterance_id for r in win._overlay._rows]
+        assert ov_row_ids == ["new_1", "new_2", "u_3"], f"Unexpected overlay row order: {ov_row_ids}"
+        ov_layout_ids = [
+            win._overlay._stream_layout.itemAt(i).widget().utterance_id
+            for i in range(win._overlay._stream_layout.count())
+            if hasattr(win._overlay._stream_layout.itemAt(i).widget(), "utterance_id")
+        ]
+        assert ov_layout_ids == ["new_1", "new_2", "u_3"], f"Unexpected overlay layout order: {ov_layout_ids}"
+
+        # 3. Scroll stability: add enough cards to make feed & overlay scrollable, scroll UP, then re-split below
+        for k in range(4, 22):
+            win._on_subtitle_received(_make_rec(f"u_{k}", f"my:u_{k} " * 4, f"第 {k} 句实时字幕内容用于测试滚动锚定。"))
+
+        sb_mw = win.feed_scroll.verticalScrollBar()
+        sb_ov = win._overlay._scroll.verticalScrollBar()
+        assert _wait_until(qt_app, lambda: sb_mw.maximum() > 60 and sb_ov.maximum() > 40, timeout_s=3.0), (
+            f"Scrollbars did not expand: mw={sb_mw.maximum()}, ov={sb_ov.maximum()}"
+        )
+        sb_mw.setValue(12)
+        sb_ov.setValue(10)
+        _pump_events(qt_app, 0.05)
+
+        win._on_subtitle_received(
+            _make_rec("new_tail_1", "my:t1", "精修前句。", replaces_ids=("u_15", "u_16"), is_refined=True)
+        )
+        win._on_subtitle_received(
+            _make_rec("new_tail_2", "my:t2", "精修后句。", insert_after_id="new_tail_1", is_refined=True)
+        )
+        _pump_events(qt_app, 0.12)
+
+        assert sb_mw.value() < sb_mw.maximum() - 30, f"MainWindow yanked scroll to bottom: {sb_mw.value()}/{sb_mw.maximum()}"
+        assert sb_ov.value() < sb_ov.maximum() - 20, f"Overlay yanked scroll to bottom: {sb_ov.value()}/{sb_ov.maximum()}"
+    finally:
+        win._overlay.close()
+        win.close()
+        _pump_events(qt_app, 0.05)

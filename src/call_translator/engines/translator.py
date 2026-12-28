@@ -1710,6 +1710,8 @@ class HyMT2Translator:
         *,
         mt_rules: Any | None = None,
         post_rule_fn: Callable[[str], str] | None = None,
+        noisy_asr_repair: bool = False,
+        locked_prev_context: str = "",
     ) -> tuple[TranslationResult | None, bool, str]:
         """Pass-2 opportunistic cross-turn context refinement with strict completeness guard.
 
@@ -1775,24 +1777,42 @@ class HyMT2Translator:
                             required_glossary_terms.append(entry.src_term)
 
         has_dual = bool(joined_a and joined_b and re.sub(r"\s+", "", joined_a) != re.sub(r"\s+", "", joined_b))
+        locked_ctx = (locked_prev_context or "").strip()
         if tgt == "zh":
+            locked_prefix_block = (
+                f"【已输出前文（仅供语义衔接参考，严禁重复翻译或输出）】\n{locked_ctx}\n\n"
+                if locked_ctx
+                else ""
+            )
             if has_dual:
                 task_lines = [
                     f"1、以上为同一位说话人连续说出的{n_turns}句{src_zh_name}口语的两份自动语音识别候选，可能存在同音错字、漏字或误听。",
                     "2、请结合前后句完整语境互相校对两份候选，统一称谓与术语并隐式纠正语音识别错误，避免对明显错词生硬直译。",
                     "3、请完整翻译全部内容，绝不可遗漏、省略或跳过任何一句或细节，译文须自然流畅、忠实原意。",
                 ]
-                src_block = f"【待翻译文本】\n识别A：{joined_a}\n识别B：{joined_b}"
+                src_block = f"{locked_prefix_block}【待翻译文本】\n识别A：{joined_a}\n识别B：{joined_b}"
                 tail_instr = "将【待翻译文本】合并翻译为简体中文，只需要输出最终翻译后的结果，不要输出识别A、识别B或任何额外解释。"
+            elif noisy_asr_repair:
+                single_src = joined_a or joined_b
+                task_lines = [
+                    f"1、以上为同一位说话人连续说出的{n_turns}句{src_zh_name}口语自动语音识别文本，可能存在同音错字、漏字或误听。",
+                    "2、请结合前后句完整语境隐式纠正语音识别错误，避免对明显错词生硬直译或音译成不存在的人名地名，并统一称谓与术语。",
+                    "3、请完整翻译全部内容，绝不可遗漏、省略或跳过任何一句或细节，译文须自然流畅、忠实原意，不要无故反转肯定/否定语义。",
+                ]
+                src_block = f"{locked_prefix_block}【待翻译文本】\n{single_src}"
+                tail_instr = "将【待翻译文本】翻译为简体中文，只需要输出最终翻译后的结果，不要额外解释。"
             else:
                 single_src = joined_a or joined_b
                 task_lines = [
                     f"1、以上为同一位说话人连续说出的{n_turns}句{src_zh_name}口语语音识别文本。",
                     "2、请结合前后句完整语境统一指代与术语，完整翻译全部内容，绝不可遗漏、省略或跳过任何一句或细节。",
                 ]
-                src_block = f"【待翻译文本】\n{single_src}"
+                src_block = f"{locked_prefix_block}【待翻译文本】\n{single_src}"
                 tail_instr = "将【待翻译文本】翻译为简体中文，只需要输出最终翻译后的结果，不要额外解释。"
             next_idx = len(task_lines) + 1
+            if locked_ctx:
+                task_lines.append(f"{next_idx}、绝对不要重复输出【已输出前文】中的任何内容，只翻译【待翻译文本】。")
+                next_idx += 1
             if user_hint:
                 task_lines.append(f"{next_idx}、{user_hint}")
                 next_idx += 1
@@ -1803,23 +1823,42 @@ class HyMT2Translator:
             task_lines.append(f"{next_idx}、{tail_instr}")
             prompt = f"{src_block}\n\n【翻译任务】\n" + "\n".join(task_lines)
         else:
+            locked_prefix_block = (
+                f"[Previously Locked Output (reference context ONLY — DO NOT repeat or re-translate)]\n{locked_ctx}\n\n"
+                if locked_ctx
+                else ""
+            )
             if has_dual:
                 task_lines = [
                     f"1. The above are two ASR transcripts of {n_turns} consecutive spoken {src_en_name} sentences from the same speaker, which may contain homophone errors or omissions.",
                     "2. Cross-check both transcripts using full surrounding context, unify names/terminology, and implicitly repair ASR errors without literal mistranslation.",
                     f"3. Translate ALL clauses completely into natural {tgt_en_name} without summarizing, omitting, or skipping any sentence or detail.",
                 ]
-                src_block = f"[Source Text]\nTranscript A: {joined_a}\nTranscript B: {joined_b}"
+                src_block = f"{locked_prefix_block}[Source Text]\nTranscript A: {joined_a}\nTranscript B: {joined_b}"
                 tail_instr = f"Merge and translate the [Source Text] into {tgt_en_name}. Output ONLY the final translation without Transcript A/B labels or extra explanation."
+            elif noisy_asr_repair:
+                single_src = joined_a or joined_b
+                task_lines = [
+                    f"1. The above are ASR transcripts of {n_turns} consecutive spoken {src_en_name} sentences from the same speaker, which may contain homophone errors, omissions, or misheard words.",
+                    "2. Use full cross-sentence context to implicitly repair ASR errors without translating corrupted words literally or fabricating nonexistent proper names, and unify terminology.",
+                    f"3. Translate ALL clauses completely into natural {tgt_en_name} without omitting details or flipping negation.",
+                ]
+                src_block = f"{locked_prefix_block}[Source Text]\n{single_src}"
+                tail_instr = f"Translate the [Source Text] into {tgt_en_name}. Output ONLY the final translation without extra explanation."
             else:
                 single_src = joined_a or joined_b
                 task_lines = [
                     f"1. The above are {n_turns} consecutive spoken {src_en_name} sentences from the same speaker.",
                     f"2. Use full cross-sentence context to unify references and terminology, and translate ALL clauses completely into natural {tgt_en_name} without omitting any sentence or detail.",
                 ]
-                src_block = f"[Source Text]\n{single_src}"
+                src_block = f"{locked_prefix_block}[Source Text]\n{single_src}"
                 tail_instr = f"Translate the [Source Text] into {tgt_en_name}. Output ONLY the final translation without extra explanation."
             next_idx = len(task_lines) + 1
+            if locked_ctx:
+                task_lines.append(
+                    f"{next_idx}. NEVER repeat anything from [Previously Locked Output]; translate ONLY [Source Text]."
+                )
+                next_idx += 1
             if user_hint:
                 task_lines.append(f"{next_idx}. {user_hint}")
                 next_idx += 1
@@ -1855,6 +1894,11 @@ class HyMT2Translator:
         final_text = _sanitize_anchors(out_text)
         if post_rule_fn is not None:
             final_text = post_rule_fn(final_text)
+
+        if locked_ctx:
+            from ..pipeline.smart_segment import strip_locked_prefix_duplication
+
+            final_text, _ = strip_locked_prefix_duplication(final_text, locked_ctx)
 
         accepted, reason = check_refinement_completeness(
             pass1_outputs,
