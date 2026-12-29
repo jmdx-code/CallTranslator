@@ -19,25 +19,32 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve release version
         id: meta
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $ver = "${{ inputs.version }}".Trim().TrimStart("v", "V")
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $ver = ($env:INPUT_VERSION + "").Trim().TrimStart("v", "V")
           } else {
-            $ver = "${{ github.ref_name }}".Trim().TrimStart("v", "V")
+            $ver = ($env:REF_NAME + "").Trim().TrimStart("v", "V")
           }
           if (-not $ver) { throw "Could not resolve version" }
+          if ($ver -notmatch '^\d+\.\d+\.\d+(?:[+-][0-9A-Za-z._+-]+)?$') {
+            throw "Invalid semantic version: $ver"
+          }
           $tag = "v$ver"
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Building CallTranslator release: $tag ($ver)"
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
           cache: "pip"
@@ -52,39 +59,36 @@ jobs:
           pip install --force-reinstall --no-deps onnxruntime-directml
           python -c "import importlib.util, onnxruntime as ort; assert importlib.util.find_spec('torch') is None; provs = ort.get_available_providers(); print('ORT providers:', provs); assert 'DmlExecutionProvider' in provs"
 
-      - name: Download official llama.cpp Windows x64 Vulkan runtime
+      - name: Download pinned official llama.cpp Windows x64 Vulkan runtime (SHA-256 verified)
         id: llama
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LLAMA_PINNED_TAG: "b13751"
+          LLAMA_ASSET_NAME: "llama-b13751-bin-win-vulkan-x64.zip"
+          LLAMA_DOWNLOAD_URL: "https://github.com/ggml-org/llama.cpp/releases/download/b13751/llama-b13751-bin-win-vulkan-x64.zip"
+          LLAMA_EXPECTED_SHA256: "f34d777f0580c6553a7d36689059e48eca683378660fa3c3f533f607824ce004"
         run: |
           $headers = @{
             "Authorization" = "Bearer $env:GH_TOKEN"
-            "Accept" = "application/vnd.github+json"
             "User-Agent" = "CallTranslator-Release-CI"
           }
-          $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15" -Headers $headers
-          $asset = $null
-          $relTag = ""
-          foreach ($r in $rels) {
-            $hit = $r.assets | Where-Object { $_.name -like "*win-vulkan-x64*.zip" } | Select-Object -First 1
-            if ($hit) {
-              $asset = $hit
-              $relTag = $r.tag_name
-              break
-            }
-          }
-          if (-not $asset) {
-            throw "Could not find Windows x64 Vulkan release asset in ggml-org/llama.cpp"
-          }
-          Write-Host "Downloading llama.cpp $relTag ($($asset.name))..."
-          $zipPath = Join-Path $env:RUNNER_TEMP $asset.name
+          $relTag = $env:LLAMA_PINNED_TAG
+          $assetName = $env:LLAMA_ASSET_NAME
+          Write-Host "Downloading pinned llama.cpp $relTag ($assetName)..."
+          $zipPath = Join-Path $env:RUNNER_TEMP $assetName
           $extractDir = Join-Path $env:RUNNER_TEMP "llama_vulkan"
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -Headers $headers
+          Invoke-WebRequest -Uri $env:LLAMA_DOWNLOAD_URL -OutFile $zipPath -Headers $headers
+          $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $env:LLAMA_EXPECTED_SHA256.ToLowerInvariant()) {
+            Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+            throw "SHA-256 mismatch for $assetName! Expected $($env:LLAMA_EXPECTED_SHA256), got $actualHash"
+          }
+          Write-Host "Verified SHA-256 for $assetName -> $actualHash"
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
           $serverExe = Get-ChildItem -Path $extractDir -Filter "llama-server.exe" -Recurse | Select-Object -First 1
           if (-not $serverExe) {
-            throw "llama-server.exe not found after extracting $($asset.name)"
+            throw "llama-server.exe not found after extracting $assetName"
           }
           $llamaDir = $serverExe.DirectoryName
           "dir=$llamaDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -93,23 +97,32 @@ jobs:
 
       - name: Build Zero-PyTorch Light Shell portable release
         shell: pwsh
+        env:
+          META_VERSION: ${{ steps.meta.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+          LLAMA_DIR: ${{ steps.llama.outputs.dir }}
         run: |
           powershell -ExecutionPolicy Bypass -File packaging\build_dist.ps1 `
-            -Version "${{ steps.meta.outputs.version }}" `
-            -UpdateRepo "${{ github.repository }}" `
-            -LlamaDir "${{ steps.llama.outputs.dir }}" `
+            -Version $env:META_VERSION `
+            -UpdateRepo $env:GH_REPO `
+            -LlamaDir $env:LLAMA_DIR `
             -Clean
 
       - name: Verify frozen executable startup & generate SHA256SUMS
         shell: pwsh
+        env:
+          META_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
+          $ver = $env:META_VERSION
+          $rootExe = (Resolve-Path "dist\release\CallTranslator\CallTranslator.exe").Path
           $exe = (Resolve-Path "dist\release\CallTranslator\app\CallTranslator.exe").Path
+          if (-not (Test-Path $rootExe)) { throw "Built root launcher missing: $rootExe" }
           if (-not (Test-Path $exe)) { throw "Built executable missing: $exe" }
+          Write-Host "Root launcher size: $((Get-Item $rootExe).Length) bytes"
           foreach ($flag in @("--verify-startup", "--check")) {
-            $p = Start-Process -FilePath $exe -ArgumentList $flag -WorkingDirectory (Split-Path -Parent $exe) -Wait -PassThru -NoNewWindow
-            if ($p.ExitCode -ne 0) { throw "$flag failed with exit code $($p.ExitCode)" }
-            Write-Host "Verified $flag -> ExitCode=$($p.ExitCode)"
+            $p = Start-Process -FilePath $rootExe -ArgumentList $flag -WorkingDirectory (Split-Path -Parent $rootExe) -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -ne 0) { throw "Root CallTranslator.exe $flag failed with exit code $($p.ExitCode)" }
+            Write-Host "Verified root CallTranslator.exe $flag -> ExitCode=$($p.ExitCode)"
           }
 
           $relDir = "dist\release"
@@ -133,9 +146,13 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          META_VERSION: ${{ steps.meta.outputs.version }}
+          META_TAG: ${{ steps.meta.outputs.tag }}
+          LLAMA_TAG: ${{ steps.llama.outputs.tag }}
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = $env:META_VERSION
+          $tag = $env:META_TAG
           $relDir = "dist\release"
           $portableZip = Join-Path $relDir "CallTranslator-v$ver-portable-nomodel.zip"
           $appZip = Join-Path $relDir "app-v$ver.zip"
@@ -143,35 +160,35 @@ jobs:
           $sums = Join-Path $relDir "SHA256SUMS.txt"
           $portableMB = [math]::Round((Get-Item $portableZip).Length / 1MB, 1)
 
-          $llamaTag = "${{ steps.llama.outputs.tag }}"
+          $llamaTag = $env:LLAMA_TAG
           $notesLines = @(
-            "## 通话翻译（CallTranslator）$tag — 滑动定稿 · 短残句智能合并 · 超长/切歪句智能重分",
+            "## 通话翻译（CallTranslator）$tag — 原生根目录 EXE 启动器 · 供应链与进程安全全面加固",
             "",
-            "### 本版亮点（v0.4.7）",
-            '- **滑动定稿（Commit-and-Tail）与防重复前缀**：二次精修完成后，所有完整句立即永久锁定上屏，仅将句尾未说完的半截从句作为单条滑动尾（最多顺延 2 跳）自然衔接下一句；只读前文上下文配合自动去重（`strip_locked_prefix_duplication`）彻底杜绝重复译文。',
-            '- **短残句智能合并（克制不贪多）**：仅在存在滑动尾、上句缺终止标点、强制切分/悬空顺延或极短连续片段时触发最多 2 段精修合并；已完整长句直接锁屏，告别大段吞并。',
-            '- **切歪/超长句智能重分（`insert_after_id` 保序插入）**：Pass 1 超长独白（`> 48` 字）与 Pass 2 精修长结果均按真实句末标点自动拆分为清爽均衡卡片，按原位精准保序插入主窗口、悬浮字幕窗与导出记录（哪怕下方已出现新实时字幕也不乱序）。',
-            "- **窄带精修保真**：窄带电话降级单路时将 ``noisy_asr_repair=True`` 贯通至 Pass 2 精修，确保二次精修绝不回退 ``v0.4.6`` 的窄带口语同音修复；0 额外显存、0 新增模型、零 PyTorch、零国产云端/依赖、严禁 ``fireredpunc``（ONNX Runtime DirectML + llama.cpp Vulkan ``$llamaTag``，便携壳约 **$portableMB MB**）。",
+            "### 本版亮点（v0.4.8）",
+            '- **原生根目录 `CallTranslator.exe` 图标启动器（零黑框）**：取代原有的 `.bat` 批处理入口，直接双击便携包根目录 **`CallTranslator.exe`** 即可无黑框秒开，内置应用图标，并完整保留热更新原子切换、`--verify-startup` 启动自检、失败自动回滚与严格便携隔离。',
+            '- **SEC-04 外部可执行程序版本固定与 SHA-256 强制校验**：`crispasr_runtime` 固定至 `CrispStrobe/CrispASR v0.8.61` 并流式校验官方 SHA-256（篡改/损坏即拒絶解压并清理）；CI 构建固定 `ggml-org/llama.cpp b13751` 并校验官方 SHA-256。',
+            '- **SEC-14 本地推理进程隔离鉴权**：`llama-server.exe` 每次启动生成 256-bit 随机令牌，仅通过子进程环境变量 `LLAMA_API_KEY` 传入（不暴露在命令行参数中），阻断同机未授权进程探测调用（无密钥返回 `HTTP 401`）。',
+            "- **SEC-09 / SEC-10 供应链加固与透明披露**：CI 工作流 Actions 全部固定 40 位 Commit SHA 并启用 Dependabot 周更；升级 ``transformers>=5.12.0`` 与 ``soundfile>=0.13.1`` 依赖下限；随包附带 ``THIRD_PARTY_LICENSES.md`` 完整第三方开源协议清单（ONNX Runtime DirectML + llama.cpp Vulkan ``$llamaTag``，便携壳约 **$portableMB MB**）。",
             "",
             "### 下载说明",
-            "1. **首次使用**：下载下方的 **``CallTranslator-v$ver-portable-nomodel.zip``**，解压后双击 ``Launch_CallTranslator.bat`` 即可。",
+            "1. **首次使用**：下载下方的 **``CallTranslator-v$ver-portable-nomodel.zip``**，解压后直接双击根目录 **`CallTranslator.exe`** 即可。",
             "2. **已有旧版用户**：直接打开旧版软件，点击右上角 **「🔄 检查更新」** 即可自动完成热更新（校验 SHA-256，保留全部 ``data/`` 配置与 ``models/`` 模型）。",
             "3. **定制 ONNX 模型仓库**：[dagiaelgag/CallTranslator-Models](https://huggingface.co/dagiaelgag/CallTranslator-Models)"
           )
           $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.md"
           ($notesLines -join "`n") | Set-Content -Path $notesFile -Encoding utf8
 
-          gh release view $tag --repo "${{ github.repository }}" 2>$null | Out-Null
+          gh release view $tag --repo $env:GH_REPO 2>$null | Out-Null
           $exists = ($LASTEXITCODE -eq 0)
 
           if ($exists) {
-            gh release edit $tag --repo "${{ github.repository }}" --title "CallTranslator $tag" --notes-file $notesFile
+            gh release edit $tag --repo $env:GH_REPO --title "CallTranslator $tag" --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with exit code $LASTEXITCODE" }
-            gh release upload $tag $portableZip $appZip $manifest $sums --repo "${{ github.repository }}" --clobber
+            gh release upload $tag $portableZip $appZip $manifest $sums --repo $env:GH_REPO --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
           } else {
             gh release create $tag $portableZip $appZip $manifest $sums `
-              --repo "${{ github.repository }}" `
+              --repo $env:GH_REPO `
               --title "CallTranslator $tag" `
               --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }

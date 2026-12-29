@@ -197,10 +197,6 @@ def _detect_crisp_backend(model_path: Path, model_key: str = "") -> tuple[str, b
         return "omniasr", True
     return "omniasr-llm", False
 
-_DEV_FORENSICS_ROOT = Path(
-    r"C:\Users\jj\.gemini\antigravity\brain\3efdd658-6738-4ba8-bf6e-e137e5d98856\scratch\test3_forensics"
-)
-
 
 @dataclass(slots=True)
 class CrispASRResult:
@@ -260,9 +256,6 @@ def resolve_crispasr_exe(app_root: Path | None = None) -> Path | None:
     except Exception:
         pass
 
-    if not getattr(sys, "frozen", False) and not is_strict_portable_mode():
-        candidates.append(_DEV_FORENSICS_ROOT / "crispasr" / "crispasr-windows-x86_64-vulkan" / "crispasr.exe")
-
     for cand in candidates:
         if cand.is_file():
             return cand
@@ -308,13 +301,7 @@ def resolve_omniasr_model_path(
         models_root / "omniasr_gguf" / fname,
     ]
     if not getattr(sys, "frozen", False) and not is_strict_portable_mode():
-        candidates.extend(
-            [
-                root / "cache" / "v042_lab_models" / fname,
-                _DEV_FORENSICS_ROOT / "models" / "omniasr_llm_1b_gguf" / fname,
-                _DEV_FORENSICS_ROOT / "models" / "omniasr_llm_300m_v2_gguf" / fname,
-            ]
-        )
+        candidates.append(root / "cache" / "v042_lab_models" / fname)
     for cand in candidates:
         if cand.is_file():
             return cand

@@ -4,6 +4,7 @@ __pycache__/
 *$py.class
 *.egg-info/
 .venv/
+.venv_light/
 venv/
 .pytest_cache/
 .mypy_cache/
@@ -43,3 +44,10 @@ desktop.ini
 .vscode/
 .idea/
 *.log
+
+# Local environment secrets & private keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key

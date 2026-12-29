@@ -532,15 +532,16 @@ def test_dialogs_setup_diagnostics_and_glossary_walkthrough(
         assert "Voicemod" in wizard.lbl_cable_status.text() or "虚拟声卡" in wizard.lbl_cable_status.text()
         from call_translator.languages.planner import plan_scenario
 
+        from call_translator.core.model_paths import resolve_model_status
+
         expected_keys = plan_scenario("my", "bidirectional").required_model_keys
         assert wizard.tbl_models.rowCount() == len(expected_keys)
-        has_local_models = (get_app_root() / "bench" / "models").is_dir()
-        if has_local_models:
-            assert f"{len(expected_keys)}/{len(expected_keys)} 已就绪" in wizard.lbl_model_summary.text()
+        ready_count = sum(1 for k in expected_keys if resolve_model_status(k).is_ready)
+        assert f"{ready_count}/{len(expected_keys)} 已就绪" in wizard.lbl_model_summary.text()
         assert "模型管理中心" in wizard.btn_open_model_manager.text()
         wizard.chk_headphones.setChecked(True)
         wizard.chk_call_app_configured.setChecked(True)
-        if has_local_models and inv.outputs:
+        if ready_count == len(expected_keys) and inv.outputs:
             assert "准备就绪" in wizard.lbl_overall_ready.text()
     finally:
         wizard.close()

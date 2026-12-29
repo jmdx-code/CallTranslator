@@ -58,12 +58,12 @@
 ## 快速开始（解压即用）
 
 ### 1. 直接从 GitHub Releases 下载轻外壳绿色便携包（约 165 MB）
-- 前往 👉 **[GitHub Releases 最新版本页面](https://github.com/jmdx-code/CallTranslator/releases/latest)**，下载 **`CallTranslator-v0.4.7-portable-nomodel.zip`**。
+- 前往 👉 **[GitHub Releases 最新版本页面](https://github.com/jmdx-code/CallTranslator/releases/latest)**，下载 **`CallTranslator-v0.4.8-portable-nomodel.zip`**。
 - 后续版本更新可直接在软件内点击右上角 **「🔄 检查更新」** 自动完成热更新。
 
 ### 2. 解压并按需下载你需要的语言模型
 1. 将压缩包解压到任意英文或中文路径（如 `D:\Tools\CallTranslator\`）。
-2. 双击运行根目录的 **`Launch_CallTranslator.bat`**（或 `app\CallTranslator.exe`）。
+2. 双击运行根目录的 **`CallTranslator.exe`**（零黑框图标启动器，自动管理热更新与便携隔离）。
 3. 在主界面选好 **「我方语言 ↔ 对方语言」**，点击右上角 **「📦 模型中心」**：
    - 软件会自动列出**当前语言对所需的最小模型集合**（绝不多下载无用模型）；
    - 点击 **「一键下载缺失模型」**，或提前下好后点 **「本地离线导入」** 即可就绪。

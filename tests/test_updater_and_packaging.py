@@ -487,8 +487,16 @@ def test_build_release_modelless_assembly_and_delta_manifest(tmp_path: Path) -> 
     )
     portable_dir = assembled["portable_dir"]
     assert (portable_dir / "app" / "assets" / "silero_vad.onnx").read_bytes() == b"ONNX_SILERO_STUB"
-    assert (portable_dir / "Launch_CallTranslator.bat").is_file()
+    if sys.platform == "win32":
+        root_exe = portable_dir / "CallTranslator.exe"
+        assert root_exe.is_file()
+        assert root_exe.read_bytes()[:2] == b"MZ"
+        assert root_exe.stat().st_size > 4096
+        assert not (portable_dir / "Launch_CallTranslator.bat").exists()
+    else:
+        assert (portable_dir / "Launch_CallTranslator.bat").is_file()
     assert (portable_dir / "README_DIST.md").is_file()
+    assert (portable_dir / "THIRD_PARTY_LICENSES.md").is_file()
     assert (portable_dir / "data").is_dir() and list((portable_dir / "data").iterdir()) == []
     assert (portable_dir / "models").is_dir() and list((portable_dir / "models").iterdir()) == []
     assert (portable_dir / "cache" / "update").is_dir()
@@ -653,5 +661,80 @@ def test_launch_bat_negative_exit_code_triggers_rollback(tmp_path: Path) -> None
     assert "LAUNCHED_RESTORED" in proc.stdout
     assert (app_dir / "ver.txt").read_text(encoding="utf-8") == "v0.2.0-good"
     assert (portable_root / "app_failed_v0.3.0" / "ver.txt").read_text(encoding="utf-8") == "v0.3.0-crash"
+    state = load_pending_update_state(portable_root=portable_root)
+    assert state is not None and state.status == "rolled_back"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows native CallTranslator.exe launcher test")
+def test_root_exe_launcher_forwards_env_args_and_auto_rollbacks(tmp_path: Path) -> None:
+    """Compile real root CallTranslator.exe and verify strict portable env, Chinese path, and rollback."""
+    csc = build_release.find_windows_csc_exe()
+    assert csc is not None, "Windows csc.exe should be available"
+
+    portable_root = tmp_path / "便携 测试 Root"
+    app_dir = portable_root / "app"
+    app_bak = portable_root / "app_bak"
+    (portable_root / "data").mkdir(parents=True)
+    (portable_root / "cache" / "update").mkdir(parents=True)
+    app_dir.mkdir(parents=True)
+    app_bak.mkdir(parents=True)
+
+    root_exe = build_release.build_root_launcher_exe(
+        portable_root / "CallTranslator.exe",
+        repo_root=REPO_ROOT,
+        version="0.4.8",
+    )
+    assert root_exe is not None and root_exe.is_file()
+
+    # Compile a tiny dummy app\CallTranslator.exe (bad version fails --verify-startup with -1)
+    bad_cs = tmp_path / "bad_app.cs"
+    bad_cs.write_text(
+        'using System; class P { static int Main(string[] a) { return (a.Length > 0 && a[0] == "--verify-startup") ? -1 : 0; } }',
+        encoding="utf-8",
+    )
+    good_cs = tmp_path / "good_app.cs"
+    good_cs.write_text(
+        'using System; using System.IO; class P { static int Main(string[] a) { '
+        'string root = Environment.GetEnvironmentVariable("CALL_TRANSLATOR_PORTABLE_ROOT") ?? ""; '
+        'string strict = Environment.GetEnvironmentVariable("CALL_TRANSLATOR_STRICT_PORTABLE") ?? ""; '
+        'File.WriteAllText(Path.Combine(root, "data", "probe.txt"), root + "|" + strict + "|" + string.Join(",", a)); '
+        'return 0; } }',
+        encoding="utf-8",
+    )
+    for src_cs, dst_exe in ((bad_cs, app_dir / "CallTranslator.exe"), (good_cs, app_bak / "CallTranslator.exe")):
+        rc = subprocess.run(
+            [str(csc), "/nologo", "/target:exe", f"/out:{dst_exe}", str(src_cs)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rc.returncode == 0, rc.stdout + rc.stderr
+
+    (app_dir / "ver.txt").write_text("v0.4.8-bad", encoding="utf-8")
+    (app_bak / "ver.txt").write_text("v0.4.7-good", encoding="utf-8")
+    save_pending_update_state(
+        PendingUpdateState(
+            status="swapped",
+            previous_version="0.4.7",
+            target_version="0.4.8",
+            attempts=0,
+            max_attempts=1,
+        ),
+        portable_root=portable_root,
+    )
+    write_apply_update_script(portable_root=portable_root)
+
+    proc = subprocess.run(
+        [str(root_exe), "--probe", "hello world"],
+        cwd=str(portable_root),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert (app_dir / "ver.txt").read_text(encoding="utf-8") == "v0.4.7-good"
+    assert (portable_root / "app_failed_v0.4.8" / "ver.txt").read_text(encoding="utf-8") == "v0.4.8-bad"
+    probe = (portable_root / "data" / "probe.txt").read_text(encoding="utf-8")
+    assert probe == f"{portable_root}|1|--probe,hello world"
     state = load_pending_update_state(portable_root=portable_root)
     assert state is not None and state.status == "rolled_back"

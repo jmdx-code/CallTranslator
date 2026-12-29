@@ -139,10 +139,6 @@ _HY_MT2_MODEL_FILENAMES: dict[str, str] = {
     "hy_mt2_1_8b_gguf": "Hy-MT2-1.8B-Q4_K_M.gguf",
 }
 
-_DEV_HYMT7B_PATH = Path(
-    r"C:\Users\jj\.gemini\antigravity\brain\3efdd658-6738-4ba8-bf6e-e137e5d98856\scratch\test3_forensics\models\hymt2_7b\Hy-MT2-7B-UD-IQ3_XXS.gguf"
-)
-
 
 def _resolve_hy_mt2_lang_names(lang_code: str, mt_rules: Any = None) -> tuple[str, str]:
     """Resolve (Chinese name, English name) for Hy-MT2 prompts from mt_rules, table, or LanguagePack."""
@@ -230,8 +226,6 @@ def _resolve_hymt2_gguf_path(
                     dev_candidates.append(get_models_dir() / "hy_mt3_7b" / expected_fname)
                 elif key == "hy_mt3_1_8b_gguf":
                     dev_candidates.append(get_models_dir() / "hy_mt3_1_8b" / expected_fname)
-                elif key == "hy_mt2_7b_iq3_gguf":
-                    dev_candidates.append(_DEV_HYMT7B_PATH)
                 for cand in dev_candidates:
                     if cand.is_file():
                         return cand.parent, cand

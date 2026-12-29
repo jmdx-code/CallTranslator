@@ -63,6 +63,75 @@ def find_silero_vad_onnx(repo_root: Path | None = None) -> Path | None:
     return None
 
 
+def find_windows_csc_exe() -> Path | None:
+    """Locate built-in Windows .NET Framework csc.exe compiler (zero external SDK required)."""
+    if sys.platform != "win32":
+        return None
+    windir = Path(os.environ.get("WINDIR") or r"C:\Windows")
+    for arch in ("Framework64", "Framework"):
+        cand = windir / "Microsoft.NET" / arch / "v4.0.30319" / "csc.exe"
+        if cand.is_file():
+            return cand
+    found = shutil.which("csc")
+    return Path(found) if found else None
+
+
+def build_root_launcher_exe(
+    out_exe: Path,
+    *,
+    repo_root: Path,
+    version: str,
+) -> Path | None:
+    """Compile packaging/launcher.cs into a lightweight ~15 KB zero-console GUI CallTranslator.exe."""
+    launcher_cs = repo_root / "packaging" / "launcher.cs"
+    if not launcher_cs.is_file():
+        return None
+    csc = find_windows_csc_exe()
+    if csc is None:
+        return None
+
+    clean_ver = str(version).strip().lstrip("vV")
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", clean_ver)
+    asm_ver = f"{m.group(1)}.{m.group(2)}.{m.group(3)}.0" if m else "0.4.8.0"
+
+    src_text = launcher_cs.read_text(encoding="utf-8")
+    src_text = re.sub(
+        r'AssemblyVersion\("[^"]+"\)',
+        f'AssemblyVersion("{asm_ver}")',
+        src_text,
+    )
+    src_text = re.sub(
+        r'AssemblyFileVersion\("[^"]+"\)',
+        f'AssemblyFileVersion("{asm_ver}")',
+        src_text,
+    )
+
+    out_exe = Path(out_exe).resolve()
+    out_exe.parent.mkdir(parents=True, exist_ok=True)
+    icon_path = repo_root / "assets" / "icon.ico"
+
+    with tempfile.TemporaryDirectory(prefix="ct_launcher_") as tmp_dir:
+        tmp_cs = Path(tmp_dir) / "launcher.cs"
+        tmp_cs.write_text(src_text, encoding="utf-8")
+        cmd = [
+            str(csc),
+            "/nologo",
+            "/target:winexe",
+            "/optimize+",
+            "/platform:anycpu",
+            "/reference:System.Windows.Forms.dll",
+            f"/out:{out_exe}",
+        ]
+        if icon_path.is_file():
+            cmd.append(f"/win32icon:{icon_path}")
+        cmd.append(str(tmp_cs))
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0 or not out_exe.is_file():
+            detail = (res.stdout or "") + "\n" + (res.stderr or "")
+            raise RuntimeError(f"Failed to compile root CallTranslator.exe launcher (rc={res.returncode}): {detail.strip()}")
+    return out_exe
+
+
 def _copy_tree_clean(src: Path, dst: Path) -> None:
     if dst.exists():
         shutil.rmtree(dst)
@@ -144,12 +213,23 @@ def assemble_portable_release(
     (portable_dir / "models").mkdir(parents=True, exist_ok=True)
     (portable_dir / "cache" / "update").mkdir(parents=True, exist_ok=True)
 
-    # Copy top-level launcher, docs, and screenshots
+    # Build native zero-console root CallTranslator.exe launcher (with icon) & copy docs/screenshots
     repo = Path(repo_root).resolve() if repo_root is not None else _repo_root_from_script()
+    built_launcher = build_root_launcher_exe(
+        portable_dir / "CallTranslator.exe",
+        repo_root=repo,
+        version=clean_ver,
+    )
+    if built_launcher is None:
+        # Non-Windows fallback (e.g. Linux test runner): fall back to batch launcher
+        bat_cand = repo / "packaging" / "Launch_CallTranslator.bat"
+        if bat_cand.is_file():
+            shutil.copy2(bat_cand, portable_dir / "Launch_CallTranslator.bat")
+
     for src_rel, dst_name in (
-        ("packaging/Launch_CallTranslator.bat", "Launch_CallTranslator.bat"),
         ("packaging/README_DIST.md", "README_DIST.md"),
         ("NOTICE.md", "NOTICE.md"),
+        ("THIRD_PARTY_LICENSES.md", "THIRD_PARTY_LICENSES.md"),
         ("docs/新手入门图文教程.md", "新手入门图文教程.md"),
     ):
         cand = repo / src_rel

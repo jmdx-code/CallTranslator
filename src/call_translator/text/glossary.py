@@ -46,12 +46,18 @@ _ALPHABETIC_WORD_RE = re.compile(r"^[A-Za-z0-9_\u00C0-\u024F\u1E00-\u1EFF\u0400-
 _WORD_CHAR_CLASS = r"A-Za-z0-9_\u00C0-\u024F\u1E00-\u1EFF\u0400-\u04FF"
 
 
+def _sanitize_lang_slug(lang_code: str, default: str = "my") -> str:
+    """Restrict language code used in glossary filenames to safe slug characters (prevent traversal)."""
+    cleaned = re.sub(r"[^a-z0-9_-]", "", (lang_code or "").strip().lower())
+    return cleaned or default
+
+
 def get_glossary_path_for_lang(
     lang_code: str,
     data_dir: Path | None = None,
 ) -> Path:
     """Return strictly per-language isolated glossary JSON path: ``<data_dir>/glossaries/<lang>.json``."""
-    code = (lang_code or "my").strip().lower() or "my"
+    code = _sanitize_lang_slug(lang_code, default="my")
     base_dir = Path(data_dir) if data_dir is not None else get_user_data_dir()
     return base_dir / "glossaries" / f"{code}.json"
 
@@ -62,8 +68,8 @@ def get_glossary_path_for_pair(
     data_dir: Path | None = None,
 ) -> Path:
     """Return pair-isolated glossary JSON path (`glossary.json` for zh<->my; sorted pair otherwise)."""
-    loc = (local_lang or "zh").strip().lower() or "zh"
-    rem = (remote_lang or "my").strip().lower() or "my"
+    loc = _sanitize_lang_slug(local_lang, default="zh")
+    rem = _sanitize_lang_slug(remote_lang, default="my")
     base_dir = Path(data_dir) if data_dir is not None else get_user_data_dir()
     if {loc, rem} == {"zh", "my"}:
         return base_dir / "glossary.json"
@@ -386,7 +392,7 @@ class GlossaryStore:
                 )
             else:
                 pat = re.compile(re.escape(src))
-            new_out, count = pat.subn(rule.tgt_term, out)
+            new_out, count = pat.subn(lambda _m, r=rule.tgt_term: r, out)
             if count > 0:
                 out = new_out
                 hits.append(f"{rule.src_term}->{rule.tgt_term}")
@@ -432,7 +438,7 @@ class GlossaryStore:
             # Pad replacement slightly when input is syllable-spaced so adjacent syllables stay separated
             is_spaced = " " in out
             repl = f" {rule.tgt_term} " if is_spaced else rule.tgt_term
-            new_out, count = pat.subn(repl, out)
+            new_out, count = pat.subn(lambda _m, r=repl: r, out)
             if count > 0:
                 out = re.sub(r"\s+", " ", new_out).strip() if is_spaced else new_out
                 hits.append(f"{rule.src_term}->{rule.tgt_term}")

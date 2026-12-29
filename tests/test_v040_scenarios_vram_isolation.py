@@ -404,7 +404,7 @@ def test_narrowband_skip_secondary_asr_strictly_isolated_to_my() -> None:
     import call_translator
     from call_translator.languages.registry import reload_language_packs
 
-    assert call_translator.__version__ == "0.4.7"
+    assert call_translator.__version__ == "0.4.8"
     packs = reload_language_packs()
     assert len(packs) == 28
     assert packs["my"].narrowband_skip_secondary_asr is True

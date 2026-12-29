@@ -60,7 +60,7 @@ if exist "%APPLY_PS1%" (
 
 if not exist "%PORTABLE_ROOT%\app_bak" goto :after_verify
 if not exist "%PENDING_JSON%" goto :after_verify
-powershell -NoProfile -Command "$ErrorActionPreference='SilentlyContinue'; $s = Get-Content -LiteralPath '%PENDING_JSON%' -Raw | ConvertFrom-Json; if ($s.status -eq 'swapped') { exit 10 } else { exit 0 }"
+powershell -NoProfile -Command "$ErrorActionPreference='SilentlyContinue'; $s = Get-Content -LiteralPath $env:PENDING_JSON -Raw | ConvertFrom-Json; if ($s.status -eq 'swapped') { exit 10 } else { exit 0 }"
 if %errorlevel% neq 10 goto :after_verify
 "%APP_EXE%" --verify-startup
 if %errorlevel% equ 0 goto :after_verify

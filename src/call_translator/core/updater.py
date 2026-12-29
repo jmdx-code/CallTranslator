@@ -26,7 +26,10 @@ _SEMVER_RE = re.compile(
     re.IGNORECASE,
 )
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _CHUNK_SIZE = 65536
+_MAX_MANIFEST_BYTES = 2 * 1024 * 1024  # 2 MiB
+_MAX_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB zip-bomb guard
 
 
 class UpdateVerificationError(RuntimeError):
@@ -175,6 +178,21 @@ def _is_loopback_url(url: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
+def _validate_update_url(url: str) -> str:
+    """Enforce HTTPS for remote update URLs (allow HTTP only on loopback for local tests)."""
+    cleaned = str(url or "").strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise UpdateVerificationError(f"非法的更新地址（缺少主机名）: {url!r}")
+    if scheme == "https":
+        return cleaned
+    if scheme == "http" and _is_loopback_url(cleaned):
+        return cleaned
+    raise UpdateVerificationError(f"不安全的更新地址协议（仅允许 HTTPS）: {url!r}")
+
+
 def _build_opener(url: str) -> urllib.request.OpenerDirector:
     # Strictly bypass any system/VPN HTTP proxy for local 127.0.0.1/localhost servers
     if _is_loopback_url(url):
@@ -186,8 +204,10 @@ def resolve_manifest_url(cfg: AppConfig) -> str:
     """Resolve remote manifest.json URL from AppConfig."""
     direct = str(getattr(cfg, "update_manifest_url", "") or "").strip()
     if direct:
-        return direct
+        return _validate_update_url(direct)
     repo = str(getattr(cfg, "update_repo", "") or "jmdx-code/CallTranslator").strip().strip("/")
+    if not _REPO_SLUG_RE.match(repo):
+        raise UpdateVerificationError(f"非法的更新仓库配置: {repo!r}")
     return f"https://github.com/{repo}/releases/latest/download/manifest.json"
 
 
@@ -241,22 +261,25 @@ def save_pending_update_state(
 
 
 def _fetch_json(url: str, timeout_s: float = 15.0) -> dict[str, Any]:
-    opener = _build_opener(url)
+    safe_url = _validate_update_url(url)
+    opener = _build_opener(safe_url)
     req = urllib.request.Request(
-        url,
+        safe_url,
         headers={
             "Accept": "application/json",
             "User-Agent": f"CallTranslator/{_get_current_version()}",
         },
     )
     with opener.open(req, timeout=timeout_s) as resp:
-        raw_bytes = resp.read()
+        raw_bytes = resp.read(_MAX_MANIFEST_BYTES + 1)
+    if len(raw_bytes) > _MAX_MANIFEST_BYTES:
+        raise UpdateVerificationError(f"更新清单体积超出安全上限 ({_MAX_MANIFEST_BYTES} bytes): {safe_url}")
     try:
         payload = json.loads(raw_bytes.decode("utf-8-sig"))
     except Exception as exc:
-        raise UpdateVerificationError(f"无法解析更新清单 JSON ({url}): {exc}") from exc
+        raise UpdateVerificationError(f"无法解析更新清单 JSON ({safe_url}): {exc}") from exc
     if not isinstance(payload, dict):
-        raise UpdateVerificationError(f"更新清单 JSON 根节点必须是对象: {url}")
+        raise UpdateVerificationError(f"更新清单 JSON 根节点必须是对象: {safe_url}")
     return payload
 
 
@@ -351,6 +374,7 @@ def download_update_package(
     """Download update zip to <cache_dir>/update/<asset_name>.part with HTTP Range resume."""
     if not manifest.download_url:
         raise UpdateVerificationError("更新清单缺少 download_url")
+    safe_download_url = _validate_update_url(manifest.download_url)
 
     asset_name = _sanitize_asset_name(manifest.asset_name)
     base_cache = Path(cache_dir).expanduser().resolve() if cache_dir is not None else get_cache_dir().resolve()
@@ -371,13 +395,13 @@ def download_update_package(
             progress_cb(existing_size, manifest.size)
         return final_path
 
-    opener = _build_opener(manifest.download_url)
+    opener = _build_opener(safe_download_url)
 
     def _open_stream(offset: int):
         headers = {"User-Agent": f"CallTranslator/{_get_current_version()}"}
         if offset > 0:
             headers["Range"] = f"bytes={offset}-"
-        req = urllib.request.Request(manifest.download_url, headers=headers)
+        req = urllib.request.Request(safe_download_url, headers=headers)
         return opener.open(req, timeout=timeout_s)
 
     try:
@@ -560,7 +584,9 @@ if (-not $Rollback -and $null -ne $state) {
 if ($Rollback) {
     if (Test-Path -LiteralPath $AppBak) {
         if (Test-Path -LiteralPath $AppDir) {
-            $targetVer = if ($null -ne $state -and $state.target_version) { $state.target_version } else { "unknown" }
+            $rawVer = if ($null -ne $state -and $state.target_version) { [string]$state.target_version } else { "unknown" }
+            $targetVer = ($rawVer.Trim().TrimStart("v", "V") -replace '[^0-9A-Za-z._-]', '_').Trim('._-')
+            if ([string]::IsNullOrWhiteSpace($targetVer)) { $targetVer = "unknown" }
             $failedDir = Join-Path $PortableRoot ("app_failed_v" + $targetVer)
             if (Test-Path -LiteralPath $failedDir) {
                 $failedDir = Join-Path $PortableRoot ("app_failed_v" + $targetVer + "_" + (Get-Date -Format "yyyyMMddHHmmss"))
@@ -598,9 +624,12 @@ if ($Rollback) {
 }
 
 if ($Relaunch) {
-    $exePath = Join-Path $AppDir "CallTranslator.exe"
-    if (Test-Path -LiteralPath $exePath) {
-        Start-Process -FilePath $exePath -WorkingDirectory $AppDir
+    $rootExe = Join-Path $PortableRoot "CallTranslator.exe"
+    $appExe = Join-Path $AppDir "CallTranslator.exe"
+    if (Test-Path -LiteralPath $rootExe) {
+        Start-Process -FilePath $rootExe -WorkingDirectory $PortableRoot
+    } elseif (Test-Path -LiteralPath $appExe) {
+        Start-Process -FilePath $appExe -WorkingDirectory $AppDir
     }
 }
 """
@@ -645,11 +674,15 @@ def stage_update(
             infos = zf.infolist()
             # Pass 1: validate EVERY archive entry before extracting any byte
             validated: list[tuple[zipfile.ZipInfo, Path | None]] = []
+            total_uncompressed = 0
             for info in infos:
                 # Reject symlinks stored inside zip archives
                 mode_type = (info.external_attr >> 16) & 0o170000
                 if mode_type == 0o120000:
                     raise UpdateVerificationError(f"禁止更新包包含符号链接: {info.filename!r}")
+                total_uncompressed += max(0, int(info.file_size))
+                if total_uncompressed > _MAX_EXTRACT_BYTES:
+                    raise UpdateVerificationError("更新包解压体积超出安全上限，已拒绝解压")
                 norm = info.filename.replace("\\", "/").strip("/")
                 if not norm:
                     validated.append((info, None))

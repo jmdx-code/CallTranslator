@@ -2660,7 +2660,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "更新已准备就绪",
-                f"{msg}\n\n提示：请通过便携包根目录的 Launch_CallTranslator.bat 重启以自动完成切换。",
+                f"{msg}\n\n提示：请通过便携包根目录的 CallTranslator.exe 重启以自动完成切换。",
             )
 
     # ------------------------------------------------------------------

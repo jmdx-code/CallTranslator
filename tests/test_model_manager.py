@@ -587,6 +587,15 @@ def test_direct_archive_streaming_progress_cancel_and_part_cleanup(
     assert not (get_models_dir() / "crispasr_runtime" / "crispasr.exe").exists()
 
     # 2. Clean streaming completion -> emits live speed_bps + ETA + extracts crispasr.exe
+    import dataclasses
+    import hashlib
+    from call_translator.core import model_paths as _mp
+
+    patched_crisp = dataclasses.replace(
+        ALL_MODEL_SPECS["crispasr_runtime"],
+        expected_sha256=hashlib.sha256(zip_bytes).hexdigest(),
+    )
+    monkeypatch.setitem(_mp._SPEC_LOOKUP, "crispasr_runtime", patched_crisp)
     events: list[DownloadProgress] = []
     monkeypatch.setattr(
         urllib.request,

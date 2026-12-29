@@ -5,6 +5,8 @@ from __future__ import annotations
 import atexit
 import ctypes
 import json
+import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -247,6 +249,9 @@ class ManagedLlamaServer:
 
         self.port = _pick_free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
+        # Per-process random auth token passed ONLY via environment variable LLAMA_API_KEY
+        # (never on argv so other local processes cannot read it from Win32_Process.CommandLine).
+        self._api_key = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
         self._closed = False
         self._proc: subprocess.Popen[bytes] | None = None
@@ -342,6 +347,11 @@ class ManagedLlamaServer:
             except Exception:
                 pass
 
+    def _build_child_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["LLAMA_API_KEY"] = self._api_key
+        return env
+
     def _spawn(self, cmd: list[str]) -> subprocess.Popen[bytes]:
         creationflags = 0
         if sys.platform == "win32":
@@ -350,6 +360,7 @@ class ManagedLlamaServer:
         proc = subprocess.Popen(
             cmd,
             cwd=str(self.server_exe.parent),
+            env=self._build_child_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -431,7 +442,11 @@ class ManagedLlamaServer:
                     + (f": {tail}" if tail else "")
                 )
             try:
-                with self._opener.open(url, timeout=2.0) as resp:
+                health_req = urllib.request.Request(
+                    url,
+                    headers={"Authorization": f"Bearer {self._api_key}"},
+                )
+                with self._opener.open(health_req, timeout=2.0) as resp:
                     if resp.status == 200:
                         return
             except Exception:
@@ -478,7 +493,10 @@ class ManagedLlamaServer:
             req = urllib.request.Request(
                 f"{self.base_url}/v1/chat/completions",
                 data=payload,
-                headers={"Content-Type": "application/json"},
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self._api_key}",
+                },
             )
             with self._opener.open(req, timeout=timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))

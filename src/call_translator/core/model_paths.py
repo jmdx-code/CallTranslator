@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import inspect
 import os
+import re
 import shutil
 import socket
 import sys
@@ -12,6 +14,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -58,6 +61,7 @@ class ModelSpec:
     hf_subpath: str = ""
     zh_name: str = ""
     direct_archive_url: str = ""
+    expected_sha256: str = ""
 
 
 MODEL_SPECS: tuple[ModelSpec, ...] = (
@@ -396,7 +400,8 @@ _EXTRA_SPEC_LIST: tuple[ModelSpec, ...] = (
         aliases=("crispasr", "crispasr_vulkan", "crispasr-windows-x86_64-vulkan"),
         size_hint_mb=40,
         zh_name="CrispASR Vulkan 推理引擎 (OmniASR 专用)",
-        direct_archive_url="https://github.com/CrispStrobe/CrispASR/releases/latest/download/crispasr-windows-x86_64-vulkan.zip",
+        direct_archive_url="https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-windows-x86_64-vulkan.zip",
+        expected_sha256="528de6bcf1c98691a7c6900ab2599c194725b62613b77429ea534b43b70a8071",
     ),
     ModelSpec(
         key="omniasr_ctc_1b_v2_gguf",
@@ -791,12 +796,6 @@ def _candidate_local_dirs(app_root: Path | None, spec: ModelSpec) -> list[tuple[
                 if lab_models_dir.is_dir():
                     out.append(("dev_local", lab_models_dir))
                     dev_roots.append(lab_models_dir)
-            forensics_root = Path(
-                r"C:\Users\jj\.gemini\antigravity\brain\3efdd658-6738-4ba8-bf6e-e137e5d98856\scratch\test3_forensics"
-            )
-            if forensics_root.is_dir():
-                dev_roots.append(forensics_root / "models")
-                dev_roots.append(forensics_root / "crispasr")
             for dr in dev_roots:
                 if not dr.is_dir():
                     continue
@@ -1220,6 +1219,64 @@ def get_required_models_for_scenario(
     return plan.required_model_keys
 
 
+_MAX_ARCHIVE_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB zip-bomb guard
+
+
+def _validate_download_url(url: str) -> str:
+    """Allow only HTTPS URLs (or HTTP on loopback for local tests) for archive downloads."""
+    cleaned = str(url or "").strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError(f"非法的下载地址（缺少主机名）: {url!r}")
+    if scheme == "https":
+        return cleaned
+    if scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        return cleaned
+    raise ValueError(f"不安全的下载地址协议（仅允许 HTTPS）: {url!r}")
+
+
+def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
+    """Two-pass safe zip extraction rejecting zip-slip, symlinks, and zip bombs."""
+    dest_resolved = dest_dir.resolve()
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        validated: list[tuple[zipfile.ZipInfo, Path | None]] = []
+        total_uncompressed = 0
+        for info in zf.infolist():
+            mode_type = (info.external_attr >> 16) & 0o170000
+            if mode_type == 0o120000:
+                raise ValueError(f"拒绝解压包含符号链接的压缩包条目: {info.filename!r}")
+            total_uncompressed += max(0, int(info.file_size))
+            if total_uncompressed > _MAX_ARCHIVE_EXTRACT_BYTES:
+                raise ValueError("压缩包解压总体积超出安全上限，已拒绝解压")
+            norm = str(info.filename or "").replace("\\", "/").strip()
+            if not norm or norm.strip("/") == "":
+                validated.append((info, None))
+                continue
+            if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+                raise ValueError(f"拒绝绝对路径压缩包条目: {info.filename!r}")
+            parts = [p for p in norm.split("/") if p not in ("", ".")]
+            if not parts or any(p == ".." for p in parts):
+                raise ValueError(f"拒绝路径穿越压缩包条目: {info.filename!r}")
+            target = (dest_resolved.joinpath(*parts)).resolve()
+            try:
+                target.relative_to(dest_resolved)
+            except ValueError as exc:
+                raise ValueError(f"拒绝逃逸目标目录的压缩包条目: {info.filename!r}") from exc
+            validated.append((info, target))
+
+        for info, target in validated:
+            if target is None:
+                continue
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=65536)
+
+
 def download_model(
     key: str,
     hf_model_repo: str | None = None,
@@ -1281,6 +1338,7 @@ def download_model(
         _dispatch_download_progress(progress_cb, prog, prefer_structured=_prefer_structured)
 
     if spec.direct_archive_url:
+        safe_archive_url = _validate_download_url(spec.direct_archive_url)
         cache_root = (Path(app_root) / "cache") if app_root is not None else get_cache_dir()
         dl_dir = cache_root / "downloads"
         dl_dir.mkdir(parents=True, exist_ok=True)
@@ -1299,7 +1357,7 @@ def download_model(
                 percent=0.0,
             )
             req = urllib.request.Request(
-                spec.direct_archive_url,
+                safe_archive_url,
                 headers={"User-Agent": "CallTranslator/0.4"},
             )
             downloaded = 0
@@ -1315,6 +1373,7 @@ def download_model(
                                 total_bytes = parsed_len
                         except ValueError:
                             pass
+                    hasher = hashlib.sha256()
                     with tmp_zip.open("wb") as fh:
                         while True:
                             _check_cancelled(cancel_event)
@@ -1322,6 +1381,7 @@ def download_model(
                             if not chunk:
                                 break
                             fh.write(chunk)
+                            hasher.update(chunk)
                             downloaded += len(chunk)
                             now = time.monotonic()
                             speed_bps, eta_s, pct = meter.update(downloaded, total_bytes, now=now)
@@ -1339,6 +1399,16 @@ def download_model(
                 _check_cancelled(cancel_event)
                 if not tmp_zip.is_file() or tmp_zip.stat().st_size <= 0:
                     raise ValueError(f"下载的压缩包为空 (0 字节): {spec.direct_archive_url}")
+                expected_hash = str(spec.expected_sha256 or "").strip().lower()
+                if expected_hash:
+                    actual_hash = hasher.hexdigest().lower()
+                    if actual_hash != expected_hash:
+                        tmp_zip.unlink(missing_ok=True)
+                        archive_path.unlink(missing_ok=True)
+                        raise ValueError(
+                            f"压缩包 SHA-256 校验失败，已拒绝解压 ({spec.key}): "
+                            f"期望 {expected_hash}，实际 {actual_hash}"
+                        )
                 os.replace(tmp_zip, archive_path)
                 break
             except Exception as exc:
@@ -1373,8 +1443,7 @@ def download_model(
         tmp_extract_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=str(tmp_extract_root)) as ext_dir_str:
             ext_dir = Path(ext_dir_str)
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                zf.extractall(ext_dir)
+            _safe_extract_zip(archive_path, ext_dir)
             _check_cancelled(cancel_event)
             file_map: dict[str, Path] = {}
             missing: list[str] = []
