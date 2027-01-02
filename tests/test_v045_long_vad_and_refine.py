@@ -60,7 +60,7 @@ def _wait_until(app: QApplication, pred, timeout_s: float = 3.0) -> bool:
 
 def test_all_28_packs_relaxed_vad_profiles_320ms_preroll_and_ctx_2048() -> None:
     packs = list_language_packs()
-    assert len(packs) == 28
+    assert len(packs) == 63
     for p in packs:
         vp = p.vad_profile
         assert 8.5 <= vp.soft_max_s <= 9.5, f"{p.code}: unexpected soft_max_s={vp.soft_max_s}"

@@ -292,6 +292,12 @@ _QWEN3_LANG_HINT_NAMES: dict[str, str] = {
     "ms": "Malay",
     "tl": "Filipino",
     "fil": "Filipino",
+    "sv": "Swedish",
+    "da": "Danish",
+    "fi": "Finnish",
+    "el": "Greek",
+    "hu": "Hungarian",
+    "ro": "Romanian",
 }
 
 

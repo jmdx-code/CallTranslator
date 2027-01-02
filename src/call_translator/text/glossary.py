@@ -42,8 +42,16 @@ DEFAULT_GLOSSARY_ENTRIES: tuple[GlossaryEntry, ...] = (
 )
 
 _RESIDUAL_ANCHOR_RE = re.compile(r"\s*XTERM\d*X?\s*", re.IGNORECASE)
-_ALPHABETIC_WORD_RE = re.compile(r"^[A-Za-z0-9_\u00C0-\u024F\u1E00-\u1EFF\u0400-\u04FF\s\-\.\+/]+$")
-_WORD_CHAR_CLASS = r"A-Za-z0-9_\u00C0-\u024F\u1E00-\u1EFF\u0400-\u04FF"
+_WORD_CHAR_CLASS = (
+    r"A-Za-z0-9_"
+    r"\u00C0-\u024F\u1E00-\u1EFF"
+    r"\u0370-\u03FF\u1F00-\u1FFF"
+    r"\u0400-\u04FF"
+    r"\u0530-\u058F"
+    r"\u0900-\u0D7F"
+    r"\u10A0-\u10FF\u1C90-\u1CBF\u2D00-\u2D2F"
+)
+_ALPHABETIC_WORD_RE = re.compile(rf"^[{_WORD_CHAR_CLASS}\s\-\.\+/]+$")
 
 
 def _sanitize_lang_slug(lang_code: str, default: str = "my") -> str:

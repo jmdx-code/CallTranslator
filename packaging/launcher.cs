@@ -9,8 +9,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("CallTranslator")]
 [assembly: AssemblyDescription("CallTranslator Portable Launcher")]
 [assembly: AssemblyProduct("CallTranslator")]
-[assembly: AssemblyVersion("0.4.8.0")]
-[assembly: AssemblyFileVersion("0.4.8.0")]
+[assembly: AssemblyVersion("0.4.9.0")]
+[assembly: AssemblyFileVersion("0.4.9.0")]
 
 namespace CallTranslatorLauncher
 {

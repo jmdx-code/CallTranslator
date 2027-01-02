@@ -164,13 +164,56 @@ OMNIASR_FLORES_LANG_IDS: dict[str, str] = {
     "sw": "lang_1381",       # swh_latn = 1382
     "swh_latn": "lang_1381",
     "mr": "lang_872",        # mar_deva = 873
+    "mar_deva": "lang_872",
     "te": "lang_1418",       # tel_telu = 1419
+    "tel_telu": "lang_1418",
     "gu": "lang_510",        # guj_gujr = 511
+    "guj_gujr": "lang_510",
     "kn": "lang_645",        # kan_knda = 646
+    "kan_knda": "lang_645",
     "kk": "lang_651",        # kaz_cyrl = 652
+    "kaz_cyrl": "lang_651",
     "mn": "lang_689",        # khk_cyrl = 690
+    "khk_cyrl": "lang_689",
     "ml": "lang_869",        # mal_mlym = 870
+    "mal_mlym": "lang_869",
     "pa": "lang_1145",       # pan_guru = 1146
+    "pan_guru": "lang_1145",
+    # Phase-3 low-cost 35-language expansion (verified against languages.json)
+    "af": "lang_29",         # afr_latn = 30
+    "afr_latn": "lang_29",
+    "is": "lang_608",        # isl_latn = 609
+    "isl_latn": "lang_608",
+    "eu": "lang_425",        # eus_latn = 426
+    "eus_latn": "lang_425",
+    "cy": "lang_351",        # cym_latn = 352
+    "cym_latn": "lang_351",
+    "lb": "lang_850",        # ltz_latn = 851
+    "ltz_latn": "lang_850",
+    "sl": "lang_1339",       # slv_latn = 1340
+    "slv_latn": "lang_1339",
+    "sq": "lang_51",         # als_latn = 52
+    "als_latn": "lang_51",
+    "lt": "lang_823",        # lit_latn = 824
+    "lit_latn": "lang_823",
+    "lv": "lang_799",        # lav_latn = 800
+    "lav_latn": "lang_799",
+    "et": "lang_408",        # ekk_latn = 409
+    "ekk_latn": "lang_408",
+    "ka": "lang_649",        # kat_geor = 650
+    "kat_geor": "lang_649",
+    "hy": "lang_574",        # hye_armn = 575
+    "hye_armn": "lang_574",
+    "ku": "lang_718",        # kmr_latn = 719
+    "kmr_latn": "lang_718",
+    "tt": "lang_1397",       # tat_cyrl = 1398
+    "tat_cyrl": "lang_1397",
+    "si": "lang_1327",       # sin_sinh = 1328
+    "sin_sinh": "lang_1327",
+    "as": "lang_81",         # asm_beng = 82
+    "asm_beng": "lang_81",
+    "or": "lang_1136",       # ory_orya = 1137
+    "ory_orya": "lang_1136",
 }
 
 _LANG_IDX_RE = re.compile(r"^lang_\d+$")
@@ -425,8 +468,10 @@ _EXPECTED_SCRIPT_RE: dict[str, re.Pattern[str]] = {
     "ru": re.compile(r"[\u0400-\u04FF]"),
     "uk": re.compile(r"[\u0400-\u04FF]"),
     "bg": re.compile(r"[\u0400-\u04FF]"),
-    "sr": re.compile(r"[\u0400-\u04FF]"),
+    # Serbian is officially digraphic (Cyrillic + Latin); OmniASR-CTC emits both scripts
+    "sr": re.compile(r"[\u0400-\u04FFA-Za-z\u00C0-\u024F]"),
     "kk": re.compile(r"[\u0400-\u04FF]"),
+    "tt": re.compile(r"[\u0400-\u04FF]"),
     "mn": re.compile(r"[\u0400-\u04FF]"),
     "ar": re.compile(r"[\u0600-\u06FF]"),
     "fa": re.compile(r"[\u0600-\u06FF]"),
@@ -435,25 +480,31 @@ _EXPECTED_SCRIPT_RE: dict[str, re.Pattern[str]] = {
     "mr": re.compile(r"[\u0900-\u097F]"),
     "ne": re.compile(r"[\u0900-\u097F]"),
     "bn": re.compile(r"[\u0980-\u09FF]"),
+    "as": re.compile(r"[\u0980-\u09FF]"),
+    "or": re.compile(r"[\u0B00-\u0B7F]"),
     "ta": re.compile(r"[\u0B80-\u0BFF]"),
     "te": re.compile(r"[\u0C00-\u0C7F]"),
-    "gu": re.compile(r"[\u0A80-\u0AFF]"),
+    "gu": re.compile(r"[\u0A80-\u0AFF\u0900-\u097F]"),
     "kn": re.compile(r"[\u0C80-\u0CFF]"),
     "ml": re.compile(r"[\u0D00-\u0D7F]"),
+    "si": re.compile(r"[\u0D80-\u0DFF]"),
     "pa": re.compile(r"[\u0A00-\u0A7F]"),
-    "el": re.compile(r"[\u0370-\u03FF]"),
+    "el": re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]"),
     "he": re.compile(r"[\u0590-\u05FF]"),
+    "hy": re.compile(r"[\u0530-\u058F]"),
+    "ka": re.compile(r"[\u10A0-\u10FF\u1C90-\u1CBF\u2D00-\u2D2F]"),
 }
 _LATIN_SCRIPT_LANGS: frozenset[str] = frozenset(
     {
         "en", "vi", "id", "fr", "de", "es", "pt", "it", "nl", "pl", "cs", "tr",
         "ms", "tl", "fil", "ro", "hu", "sv", "fi", "da", "nb", "no", "sk", "hr", "ca", "sw",
+        "af", "is", "eu", "cy", "lb", "sl", "sq", "lt", "lv", "et", "ku",
     }
 )
 _LATIN_LETTER_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]")
 _NON_LATIN_LETTER_RE = re.compile(
-    r"[\u0370-\u03FF\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF\u0900-\u0D7F"
-    r"\u0E00-\u0EFF\u1000-\u109F\u1100-\u11FF\u1780-\u17FF\u3040-\u318F\u4E00-\u9FFF\uAC00-\uD7AF]"
+    r"[\u0370-\u03FF\u1F00-\u1FFF\u0400-\u04FF\u0530-\u05FF\u0600-\u06FF\u0900-\u0DFF"
+    r"\u0E00-\u0EFF\u1000-\u10FF\u1C90-\u1CBF\u2D00-\u2D2F\u1100-\u11FF\u1780-\u17FF\u3040-\u318F\u4E00-\u9FFF\uAC00-\uD7AF]"
 )
 
 
@@ -794,7 +845,6 @@ class CrispOmniASREngine:
     ) -> CrispASRResult:
         """Transcribe 16 kHz mono float32 audio via CrispASR OmniASR-LLM."""
         t0 = time.perf_counter()
-        self.last_hallucination_filtered = False
         lang_code = (language or self.default_lang).strip().lower()
         lang_arg = (
             resolve_crisp_lang_arg(crisp_lang_arg)
@@ -848,7 +898,8 @@ class CrispOmniASREngine:
         collapsed = _collapse_repetitions(raw_txt)
         filtered = _filter_wrong_script_hallucination(collapsed, lang_code) if collapsed else ""
         was_hallucination_filtered = bool(collapsed) and not bool(filtered)
-        self.last_hallucination_filtered = was_hallucination_filtered
+        with self._lock:
+            self.last_hallucination_filtered = was_hallucination_filtered
         if not filtered:
             cleaned = ""
         elif lang_code == "my":

@@ -20,7 +20,7 @@ def _resolve_version() -> str:
                     return ver
         except Exception:
             pass
-    return "0.4.8"
+    return "0.4.9"
 
 
 __version__ = _resolve_version()

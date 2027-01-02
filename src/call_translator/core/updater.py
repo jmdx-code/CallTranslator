@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -193,11 +194,28 @@ def _validate_update_url(url: str) -> str:
     raise UpdateVerificationError(f"不安全的更新地址协议（仅允许 HTTPS）: {url!r}")
 
 
+class _SafeUpdateRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every HTTP redirect target (block HTTPS->HTTP downgrade & non-HTTPS/SSRF redirects)."""
+
+    def __init__(self, initial_url: str) -> None:
+        super().__init__()
+        self._initial_scheme = (urllib.parse.urlparse(initial_url).scheme or "").lower()
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        target = urllib.parse.urljoin(req.full_url, str(newurl))
+        safe_target = _validate_update_url(target)
+        target_scheme = (urllib.parse.urlparse(safe_target).scheme or "").lower()
+        if self._initial_scheme == "https" and target_scheme != "https":
+            raise UpdateVerificationError(f"拒绝从 HTTPS 降级重定向到非 HTTPS 地址: {target!r}")
+        return super().redirect_request(req, fp, code, msg, headers, safe_target)
+
+
 def _build_opener(url: str) -> urllib.request.OpenerDirector:
+    redirect_handler = _SafeUpdateRedirectHandler(url)
     # Strictly bypass any system/VPN HTTP proxy for local 127.0.0.1/localhost servers
     if _is_loopback_url(url):
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    return urllib.request.build_opener()
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), redirect_handler)
+    return urllib.request.build_opener(redirect_handler)
 
 
 def resolve_manifest_url(cfg: AppConfig) -> str:
@@ -206,7 +224,10 @@ def resolve_manifest_url(cfg: AppConfig) -> str:
     if direct:
         return _validate_update_url(direct)
     repo = str(getattr(cfg, "update_repo", "") or "jmdx-code/CallTranslator").strip().strip("/")
-    if not _REPO_SLUG_RE.match(repo):
+    if not _REPO_SLUG_RE.match(repo) or ".." in repo:
+        raise UpdateVerificationError(f"非法的更新仓库配置: {repo!r}")
+    owner, name = repo.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
         raise UpdateVerificationError(f"非法的更新仓库配置: {repo!r}")
     return f"https://github.com/{repo}/releases/latest/download/manifest.json"
 
@@ -428,13 +449,20 @@ def download_update_package(
             downloaded = 0
             total_bytes = manifest.size or content_len
 
+        max_download_bytes = min(manifest.size, _MAX_EXTRACT_BYTES) if manifest.size > 0 else _MAX_EXTRACT_BYTES
         with part_path.open(mode) as fh:
             while True:
                 chunk = resp.read(_CHUNK_SIZE)
                 if not chunk:
                     break
-                fh.write(chunk)
                 downloaded += len(chunk)
+                if downloaded > max_download_bytes:
+                    fh.close()
+                    part_path.unlink(missing_ok=True)
+                    raise UpdateVerificationError(
+                        f"更新包下载体积超出安全上限 ({max_download_bytes} bytes)，已中止下载"
+                    )
+                fh.write(chunk)
                 if progress_cb is not None:
                     progress_cb(downloaded, total_bytes)
 
@@ -471,7 +499,7 @@ def verify_file_sha256(
             digest.update(chunk)
 
     actual_hex = digest.hexdigest().lower()
-    if actual_hex != norm_expected:
+    if not hmac.compare_digest(actual_hex, norm_expected):
         path.unlink(missing_ok=True)
         raise UpdateVerificationError("SHA-256 校验失败，已拒绝安装更新包")
     return actual_hex
@@ -690,7 +718,8 @@ def stage_update(
                 target = _resolve_safe_target(app_next, info.filename)
                 validated.append((info, target))
 
-            # Pass 2: extract cleanly into app_next/
+            # Pass 2: extract cleanly into app_next/ while enforcing actual decompressed byte limit
+            actual_extracted = 0
             for info, target in validated:
                 if target is None:
                     continue
@@ -699,7 +728,14 @@ def stage_update(
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src, target.open("wb") as dst:
-                    shutil.copyfileobj(src, dst, length=_CHUNK_SIZE)
+                    while True:
+                        chunk = src.read(_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        actual_extracted += len(chunk)
+                        if actual_extracted > _MAX_EXTRACT_BYTES:
+                            raise UpdateVerificationError("更新包实际解压体积超出安全上限，已拒绝解压")
+                        dst.write(chunk)
     except Exception:
         if app_next.exists():
             shutil.rmtree(app_next, ignore_errors=True)

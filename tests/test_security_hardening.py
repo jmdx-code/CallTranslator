@@ -120,8 +120,9 @@ def test_release_workflow_pins_llama_cpp_tag_and_sha256() -> None:
 
 def test_pyproject_transformers_and_soundfile_floors() -> None:
     text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert '"transformers>=5.12.0"' in text
+    assert '"transformers>=5.25.0"' in text
     assert '"transformers>=4.45"' not in text
+    assert '"torch>=2.6"' in text
     assert '"soundfile>=0.13.1"' in text
 
 
@@ -232,3 +233,52 @@ def test_managed_llama_server_uses_random_env_api_key_and_bearer_auth(
         assert srv2._api_key != key1
     finally:
         srv2.close()
+
+
+# ---------------------------------------------------------------------------
+# Audit hardening: redirect downgrade, zip-bomb actual byte cap, repo slug, Qt PlainText
+# ---------------------------------------------------------------------------
+
+
+def test_updater_and_downloader_reject_https_to_http_redirect() -> None:
+    import urllib.request
+
+    from call_translator.core import updater
+
+    upd_handler = updater._SafeUpdateRedirectHandler("https://example.com/manifest.json")
+    req = urllib.request.Request("https://example.com/manifest.json")
+    with pytest.raises(updater.UpdateVerificationError, match="HTTPS"):
+        upd_handler.redirect_request(req, None, 302, "Found", {}, "http://example.com/evil.zip")
+    with pytest.raises(updater.UpdateVerificationError, match="降级"):
+        upd_handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1:8080/ssrf")
+
+    dl_handler = mp._SafeDownloadRedirectHandler("https://github.com/org/repo/releases/download/v1/a.zip")
+    req2 = urllib.request.Request("https://github.com/org/repo/releases/download/v1/a.zip")
+    with pytest.raises(ValueError, match="HTTPS"):
+        dl_handler.redirect_request(req2, None, 302, "Found", {}, "http://evil.example/a.zip")
+    with pytest.raises(ValueError, match="降级"):
+        dl_handler.redirect_request(req2, None, 302, "Found", {}, "http://127.0.0.1:9999/a.zip")
+
+
+def test_safe_extract_zip_enforces_actual_decompressed_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    zpath = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("payload.bin", b"A" * 4096)
+
+    monkeypatch.setattr(mp, "_MAX_ARCHIVE_EXTRACT_BYTES", 1024)
+    with pytest.raises(ValueError, match="安全上限"):
+        mp._safe_extract_zip(zpath, tmp_path / "out")
+
+
+def test_hf_model_repo_slug_validation_blocks_traversal() -> None:
+    from call_translator.core.config import AppConfig
+
+    assert mp._validate_hf_repo_slug("dagiaelgag/CallTranslator-Models") == "dagiaelgag/CallTranslator-Models"
+    for bad in (r"..\..\evil", "owner/../evil", "only-one-part", "a/b/c", ""):
+        with pytest.raises(ValueError):
+            mp._validate_hf_repo_slug(bad)
+        cfg = AppConfig.from_dict({"hf_model_repo": bad})
+        assert cfg.hf_model_repo == "dagiaelgag/CallTranslator-Models"

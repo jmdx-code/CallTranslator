@@ -18,6 +18,7 @@ from ..core.vram import DEFAULT_VRAM_HEADROOM_MIB, compute_safe_vram_budget_mib,
 from .base import (
     LanguageAsrSpec,
     LanguageMtSpec,
+    LanguagePack,
     ScenarioExecutionPlan,
     ScenarioTierRecipe,
     TierEvaluation,
@@ -29,6 +30,7 @@ from .packs._common import (
     VRAM_HY_MT3_7B_IQ3_NGL99_MIB,
     collect_recipe_model_keys,
     estimate_recipe_vram_mib,
+    make_crisp_omniasr_spec,
 )
 
 _MT_7B_VRAM_BY_KEY: dict[str, tuple[int, int]] = {
@@ -81,6 +83,66 @@ def _recompute_recipe(
         summary_formula=summary_formula if summary_formula is not None else recipe.summary_formula,
         description_zh=description_zh if description_zh is not None else recipe.description_zh,
     )
+
+
+def _adapt_recipe_for_local_lang(
+    recipe: ScenarioTierRecipe,
+    loc_pack: LanguagePack | None,
+) -> ScenarioTierRecipe:
+    """Adapt ``recipe.user_asr``, VRAM budget, and required models when ``local_lang`` != ``zh``."""
+    if recipe.user_asr is None or loc_pack is None or loc_pack.code == "zh":
+        return recipe
+
+    loc_backend = (loc_pack.profile.asr_backend or "").strip().lower()
+    if loc_backend == "crisp_omniasr":
+        u_spec = make_crisp_omniasr_spec(loc_pack.crisp_lang_arg or loc_pack.code)
+        shares_peer_omni = any(
+            spec is not None
+            and spec.backend == "crisp_omniasr"
+            and spec.model_key == u_spec.model_key
+            for spec in (recipe.peer_asr_primary, recipe.peer_asr_secondary)
+        )
+        formula = recipe.summary_formula
+        if shares_peer_omni and "OmniASR" in formula:
+            if "Qwen3-ASR(CPU) + " in formula:
+                formula = formula.replace("Qwen3-ASR(CPU) + ", "")
+            elif " + Qwen3-ASR(CPU)" in formula:
+                formula = formula.replace(" + Qwen3-ASR(CPU)", "")
+            elif "Qwen3-ASR(CPU)" in formula:
+                formula = formula.replace("Qwen3-ASR(CPU)", "OmniASR-1B(复用)")
+            elif "Qwen3-ASR" in formula:
+                formula = formula.replace("Qwen3-ASR", "OmniASR-1B(复用)")
+        else:
+            tag = "OmniASR-1B(复用)" if shares_peer_omni else "OmniASR-1B"
+            if "Qwen3-ASR(CPU)" in formula:
+                formula = formula.replace("Qwen3-ASR(CPU)", tag)
+            elif "Qwen3-ASR" in formula:
+                formula = formula.replace("Qwen3-ASR", tag)
+        return _recompute_recipe(recipe, user_asr=u_spec, summary_formula=formula)
+
+    if loc_backend == "myanmar_conformer_ctc":
+        u_spec = LanguageAsrSpec(
+            backend="myanmar_asr_onnx",
+            model_key="myanmar_asr_onnx",
+            device="cpu",
+            vram_mib=0,
+        )
+        formula = recipe.summary_formula
+        if "Qwen3-ASR(CPU)" in formula:
+            formula = formula.replace("Qwen3-ASR(CPU)", "freococo(CPU)")
+        elif "Qwen3-ASR" in formula:
+            formula = formula.replace("Qwen3-ASR", "freococo(CPU)")
+        return _recompute_recipe(recipe, user_asr=u_spec, summary_formula=formula)
+
+    if loc_backend == "qwen3_asr" and recipe.user_asr.backend == "qwen3_asr":
+        loc_qwen_lang = loc_pack.profile.qwen3_asr_lang or loc_pack.profile.hy_mt2_name or loc_pack.code
+        if recipe.user_asr.qwen3_lang != loc_qwen_lang:
+            return _recompute_recipe(
+                recipe,
+                user_asr=replace(recipe.user_asr, qwen3_lang=loc_qwen_lang),
+            )
+
+    return recipe
 
 
 def _to_cpu_safe_lite(recipe: ScenarioTierRecipe) -> ScenarioTierRecipe:
@@ -266,7 +328,15 @@ def plan_scenario(
             f"LanguagePack '{pack.code}' defines no recipes for scenario '{eff_scenario.value}'"
         )
 
-    evaluations = tuple(_evaluate_recipe_for_budget(r, safe_budget_mib) for r in recipes)
+    loc_pack: LanguagePack | None = None
+    if loc != "zh":
+        try:
+            loc_pack = get_language_pack(loc)
+        except Exception:
+            loc_pack = None
+    adapted_recipes = tuple(_adapt_recipe_for_local_lang(r, loc_pack) for r in recipes)
+
+    evaluations = tuple(_evaluate_recipe_for_budget(r, safe_budget_mib) for r in adapted_recipes)
 
     # Highest allowed tier (strictly 2 tiers: ultra -> lite)
     highest_allowed = next((ev for ev in evaluations if ev.allowed), evaluations[-1])

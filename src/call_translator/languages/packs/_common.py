@@ -196,16 +196,17 @@ def estimate_recipe_vram_mib(
     mt: LanguageMtSpec,
     tts: LanguageTtsSpec | None,
 ) -> int:
-    """Compute deduplicated VRAM footprint (shared Qwen3-ASR counted only once)."""
+    """Compute deduplicated VRAM footprint (shared Qwen3-ASR / CrispOmniASR counted only once)."""
     total = 0
-    counted_qwen3 = False
+    counted_shared_gpu: set[tuple[str, str]] = set()
     for asr in (peer_asr_primary, peer_asr_secondary, user_asr):
         if asr is None:
             continue
-        if asr.backend == "qwen3_asr" and asr.device == "gpu":
-            if counted_qwen3:
+        if asr.backend in ("qwen3_asr", "crisp_omniasr") and asr.device == "gpu":
+            shared_key = (asr.backend, asr.model_key)
+            if shared_key in counted_shared_gpu:
                 continue
-            counted_qwen3 = True
+            counted_shared_gpu.add(shared_key)
         total += max(0, int(asr.vram_mib))
     total += max(0, int(mt.vram_mib))
     if tts is not None:

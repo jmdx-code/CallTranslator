@@ -511,7 +511,10 @@ class TranslationSession:
 
     def _unload_dir_a_only(self) -> None:
         """Unload Direction A models (local ASR if not shared + remote TTS) to reclaim VRAM."""
-        shared_asr = self._chinese_asr is not None and self._chinese_asr is self._myanmar_asr
+        shared_asr = self._chinese_asr is not None and (
+            self._chinese_asr is self._myanmar_asr
+            or self._chinese_asr is self._peer_asr_secondary
+        )
         if self._chinese_asr is not None:
             if not shared_asr:
                 try:
@@ -530,29 +533,39 @@ class TranslationSession:
 
     def _unload_dir_b_only(self) -> None:
         """Unload Direction B models (peer primary ASR if not shared + secondary Dual-ASR) to reclaim VRAM."""
-        shared_asr = self._myanmar_asr is not None and self._myanmar_asr is self._chinese_asr
+        shared_primary = self._myanmar_asr is not None and self._myanmar_asr is self._chinese_asr
         if self._myanmar_asr is not None:
-            if not shared_asr:
+            if not shared_primary:
                 try:
                     self._myanmar_asr.close()
                 except Exception:
                     pass
             self._myanmar_asr = None
+        shared_secondary = self._peer_asr_secondary is not None and (
+            self._peer_asr_secondary is self._chinese_asr
+            or self._peer_asr_secondary is self._myanmar_asr
+        )
         if self._peer_asr_secondary is not None:
-            try:
-                self._peer_asr_secondary.close()
-            except Exception:
-                pass
+            if not shared_secondary:
+                try:
+                    self._peer_asr_secondary.close()
+                except Exception:
+                    pass
             self._peer_asr_secondary = None
         gc.collect()
         clear_torch_cache_if_loaded()
 
     def _unload_secondary_peer_asr(self) -> None:
         if self._peer_asr_secondary is not None:
-            try:
-                self._peer_asr_secondary.close()
-            except Exception:
-                pass
+            shared_secondary = (
+                self._peer_asr_secondary is self._chinese_asr
+                or self._peer_asr_secondary is self._myanmar_asr
+            )
+            if not shared_secondary:
+                try:
+                    self._peer_asr_secondary.close()
+                except Exception:
+                    pass
             self._peer_asr_secondary = None
             gc.collect()
             clear_torch_cache_if_loaded()
@@ -626,7 +639,12 @@ class TranslationSession:
                 if not _myanmar_asr_ready():
                     _add_missing("myanmar_asr_onnx")
             elif p_backend == "crisp_omniasr" and p_spec is not None:
-                if not can_use_crisp_asr(model_key=p_spec.model_key):
+                shares_loaded_user_omni = (
+                    self._chinese_asr is not None
+                    and isinstance(self._chinese_asr, CrispOmniASREngine)
+                    and getattr(self._chinese_asr, "model_key", "") == p_spec.model_key
+                )
+                if not shares_loaded_user_omni and not can_use_crisp_asr(model_key=p_spec.model_key):
                     if not resolve_model_status("crispasr_runtime").is_ready:
                         _add_missing("crispasr_runtime")
                     if p_spec.model_key and not resolve_model_status(p_spec.model_key).is_ready:
@@ -645,6 +663,29 @@ class TranslationSession:
             if loc_prof.asr_backend == "myanmar_conformer_ctc":
                 if not _myanmar_asr_ready():
                     _add_missing("myanmar_asr_onnx")
+            elif loc_prof.asr_backend == "crisp_omniasr":
+                u_omni_key = (
+                    u_spec.model_key
+                    if (u_spec is not None and u_spec.backend == "crisp_omniasr" and u_spec.model_key)
+                    else "omniasr_ctc_1b_v2_gguf"
+                )
+                shares_loaded_peer_omni = (
+                    (
+                        self._myanmar_asr is not None
+                        and isinstance(self._myanmar_asr, CrispOmniASREngine)
+                        and getattr(self._myanmar_asr, "model_key", "") == u_omni_key
+                    )
+                    or (
+                        self._peer_asr_secondary is not None
+                        and isinstance(self._peer_asr_secondary, CrispOmniASREngine)
+                        and getattr(self._peer_asr_secondary, "model_key", "") == u_omni_key
+                    )
+                )
+                if not shares_loaded_peer_omni and not can_use_crisp_asr(model_key=u_omni_key):
+                    if not resolve_model_status("crispasr_runtime").is_ready:
+                        _add_missing("crispasr_runtime")
+                    if not resolve_model_status(u_omni_key).is_ready:
+                        _add_missing(u_omni_key)
             elif u_spec is not None and u_spec.model_key == "qwen3_asr_0_6b_gguf":
                 if not can_use_qwen3_asr() and not resolve_model_status("qwen3_asr_0_6b_gguf").is_ready:
                     _add_missing("qwen3_asr_0_6b_gguf")
@@ -720,6 +761,7 @@ class TranslationSession:
         rem_lang = self.remote_lang
         loc_prof = get_language_profile(loc_lang)
         rem_prof = get_language_profile(rem_lang)
+        loc_pack = self._get_pack_safe(loc_lang)
         rem_pack = self._get_pack_safe(rem_lang)
 
         force_cpu = target_tier == ModelTier.CPU_FALLBACK
@@ -837,6 +879,18 @@ class TranslationSession:
                         from ..engines.myanmar_asr import MyanmarASREngine
 
                         self._myanmar_asr = MyanmarASREngine(device=p_dev)
+                elif (
+                    p_backend == "crisp_omniasr"
+                    and p_spec is not None
+                    and self._chinese_asr is not None
+                    and isinstance(self._chinese_asr, CrispOmniASREngine)
+                    and getattr(self._chinese_asr, "model_key", "") == p_spec.model_key
+                ):
+                    self._emit_diagnostic(
+                        "models",
+                        f"Reusing existing CrispOmniASR ({p_spec.model_key}) instance for Peer ASR ({rem_lang}).",
+                    )
+                    self._myanmar_asr = self._chinese_asr
                 elif p_backend == "crisp_omniasr" and p_spec is not None and can_use_crisp_asr(model_key=p_spec.model_key):
                     self._myanmar_asr = CrispOmniASREngine(
                         model_key=p_spec.model_key,
@@ -862,29 +916,40 @@ class TranslationSession:
             if plan.load_peer_asr and plan.uses_dual_asr and self._peer_asr_secondary is None:
                 sec_spec = recipe.peer_asr_secondary
                 if sec_spec is not None and sec_spec.backend == "crisp_omniasr":
-                    sec_dev = "cpu" if (not has_gpu or sec_spec.device == "cpu") else "cuda"
-                    if can_use_crisp_asr(model_key=sec_spec.model_key):
-                        try:
-                            self._peer_asr_secondary = CrispOmniASREngine(
-                                model_key=sec_spec.model_key,
-                                device=sec_dev,
-                                default_lang=rem_lang,
-                                crisp_lang_arg=sec_spec.crisp_lang_arg,
-                            )
-                            self._emit_diagnostic(
-                                "models",
-                                f"Dual-ASR ready: secondary CrispOmniASR ({sec_spec.model_key}, {sec_spec.crisp_lang_arg})",
-                            )
-                        except Exception as sec_exc:
+                    if (
+                        self._chinese_asr is not None
+                        and isinstance(self._chinese_asr, CrispOmniASREngine)
+                        and getattr(self._chinese_asr, "model_key", "") == sec_spec.model_key
+                    ):
+                        self._peer_asr_secondary = self._chinese_asr
+                        self._emit_diagnostic(
+                            "models",
+                            f"Dual-ASR ready: reusing existing CrispOmniASR ({sec_spec.model_key}) across both directions.",
+                        )
+                    else:
+                        sec_dev = "cpu" if (not has_gpu or sec_spec.device == "cpu") else "cuda"
+                        if can_use_crisp_asr(model_key=sec_spec.model_key):
+                            try:
+                                self._peer_asr_secondary = CrispOmniASREngine(
+                                    model_key=sec_spec.model_key,
+                                    device=sec_dev,
+                                    default_lang=rem_lang,
+                                    crisp_lang_arg=sec_spec.crisp_lang_arg,
+                                )
+                                self._emit_diagnostic(
+                                    "models",
+                                    f"Dual-ASR ready: secondary CrispOmniASR ({sec_spec.model_key}, {sec_spec.crisp_lang_arg})",
+                                )
+                            except Exception as sec_exc:
+                                self._emit_diagnostic(
+                                    "warning",
+                                    f"Dual-ASR secondary CrispOmniASR unavailable ({sec_exc}); continuing with primary ASR.",
+                                )
+                        else:
                             self._emit_diagnostic(
                                 "warning",
-                                f"Dual-ASR secondary CrispOmniASR unavailable ({sec_exc}); continuing with primary ASR.",
+                                f"Dual-ASR secondary artifact ({sec_spec.model_key}) not downloaded yet; using primary ASR only.",
                             )
-                    else:
-                        self._emit_diagnostic(
-                            "warning",
-                            f"Dual-ASR secondary artifact ({sec_spec.model_key}) not downloaded yet; using primary ASR only.",
-                        )
 
             # 2. User ASR (Direction A: ONLY in bidirectional / speak_only; shares Qwen3 when both sides use it)
             if plan.load_user_asr and self._chinese_asr is None:
@@ -901,6 +966,69 @@ class TranslationSession:
                         from ..engines.myanmar_asr import MyanmarASREngine
 
                         self._chinese_asr = MyanmarASREngine(device=u_dev)
+                elif loc_prof.asr_backend == "crisp_omniasr":
+                    u_omni_key = (
+                        u_spec.model_key
+                        if (u_spec is not None and u_spec.backend == "crisp_omniasr" and u_spec.model_key)
+                        else "omniasr_ctc_1b_v2_gguf"
+                    )
+                    u_lang_arg = (
+                        (u_spec.crisp_lang_arg if (u_spec is not None and u_spec.backend == "crisp_omniasr") else None)
+                        or (loc_pack.crisp_lang_arg if loc_pack is not None else None)
+                    )
+                    if (
+                        plan.load_peer_asr
+                        and isinstance(self._myanmar_asr, CrispOmniASREngine)
+                        and getattr(self._myanmar_asr, "model_key", "") == u_omni_key
+                    ):
+                        self._emit_diagnostic(
+                            "models",
+                            f"Sharing single CrispOmniASR ({u_omni_key}) instance across both directions ({loc_lang} <-> {rem_lang}).",
+                        )
+                        self._chinese_asr = self._myanmar_asr
+                    elif (
+                        plan.load_peer_asr
+                        and isinstance(self._peer_asr_secondary, CrispOmniASREngine)
+                        and getattr(self._peer_asr_secondary, "model_key", "") == u_omni_key
+                    ):
+                        self._emit_diagnostic(
+                            "models",
+                            f"Sharing single CrispOmniASR ({u_omni_key}) secondary instance across both directions ({loc_lang} <-> {rem_lang}).",
+                        )
+                        self._chinese_asr = self._peer_asr_secondary
+                    elif can_use_crisp_asr(model_key=u_omni_key):
+                        u_crisp_dev = (
+                            u_dev
+                            if (u_spec is not None and u_spec.backend == "crisp_omniasr")
+                            else ("cuda" if (has_gpu and not force_cpu) else "cpu")
+                        )
+                        self._emit_diagnostic(
+                            "models",
+                            f"Using CrispOmniASR ({u_omni_key}, device={u_crisp_dev}) for User ASR ({loc_lang}).",
+                        )
+                        self._chinese_asr = CrispOmniASREngine(
+                            model_key=u_omni_key,
+                            device=u_crisp_dev,
+                            default_lang=loc_lang,
+                            crisp_lang_arg=u_lang_arg,
+                        )
+                    elif can_use_qwen3_asr():
+                        self._emit_diagnostic(
+                            "warning",
+                            f"CrispOmniASR not cached for User ASR ({loc_lang}); falling back to Qwen3-ASR.",
+                        )
+                        self._chinese_asr = Qwen3ASREngine(
+                            device=u_dev,
+                            initial_prompt=self.config.chinese_asr_initial_prompt,
+                            hotwords=self.config.chinese_asr_hotwords,
+                        )
+                    else:
+                        self._chinese_asr = ChineseASREngine(
+                            tier_or_model=whisper_key,
+                            device=u_dev,
+                            initial_prompt=self.config.chinese_asr_initial_prompt,
+                            hotwords=self.config.chinese_asr_hotwords,
+                        )
                 elif (
                     plan.load_peer_asr
                     and isinstance(self._myanmar_asr, Qwen3ASREngine)
@@ -2209,6 +2337,7 @@ class TranslationSession:
         *,
         hotwords: str = "",
         crisp_lang_arg: str | None = None,
+        hallucination_flag: list[bool] | None = None,
     ) -> tuple[str, str, float]:
         """Run ASR across ChineseASREngine, Qwen3ASREngine, MyanmarASREngine, CrispOmniASREngine, or stubs."""
         pack = self._get_pack_safe(lang_code)
@@ -2218,6 +2347,11 @@ class TranslationSession:
                 res = engine.transcribe(pcm_16k, language=lang_code, crisp_lang_arg=lang_arg)
             except TypeError:
                 res = engine.transcribe(pcm_16k)
+            if hallucination_flag is not None:
+                if hasattr(res, "hallucination_filtered"):
+                    hallucination_flag.append(bool(getattr(res, "hallucination_filtered", False)))
+                else:
+                    hallucination_flag.append(bool(getattr(engine, "last_hallucination_filtered", False)))
             raw_txt = (getattr(res, "merged_text", None) or getattr(res, "text", "") or "").strip()
             cleaned = pack.postprocess_asr(raw_txt) if (pack is not None and raw_txt) else raw_txt
             if pack is not None and cleaned:
@@ -2398,9 +2532,17 @@ class TranslationSession:
             ex = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="DualASR")
             local_ex = True
 
+        sec_halluc_flag: list[bool] = []
         try:
             fut_a = ex.submit(self._run_asr, primary_engine, pcm_16k, src_lang)
-            fut_b = ex.submit(self._run_asr, secondary_engine, pcm_16k, src_lang, crisp_lang_arg=crisp_arg)
+            fut_b = ex.submit(
+                self._run_asr,
+                secondary_engine,
+                pcm_16k,
+                src_lang,
+                crisp_lang_arg=crisp_arg,
+                hallucination_flag=sec_halluc_flag,
+            )
 
             raw_a, disp_a = "", ""
             disp_b = ""
@@ -2416,7 +2558,12 @@ class TranslationSession:
             if local_ex:
                 ex.shutdown(wait=False)
 
-        if disp_a and not disp_b and bool(getattr(secondary_engine, "last_hallucination_filtered", False)):
+        sec_filtered = (
+            bool(sec_halluc_flag[-1])
+            if sec_halluc_flag
+            else bool(getattr(secondary_engine, "last_hallucination_filtered", False))
+        )
+        if disp_a and not disp_b and sec_filtered:
             self._last_peer_asr_degraded = True
             self._emit_diagnostic(
                 "asr_hallucination_fallback",
@@ -2863,7 +3010,7 @@ class TranslationSession:
             return
 
         turn_src_len = len(turn.text_a or turn.text_b)
-        turn_complete = has_terminal_punctuation(turn.pass1_text)
+        turn_complete = has_terminal_punctuation(turn.pass1_text, lang=turn.tgt_lang)
         # Rule 1: NEVER merge an already-long complete turn
         is_long_complete_turn = (
             (turn.duration_ms >= 6500.0 or turn_src_len >= 95)
@@ -2891,7 +3038,7 @@ class TranslationSession:
             if self._refine_group:
                 prev = self._refine_group[-1]
                 same_pair = prev.src_lang == turn.src_lang and prev.tgt_lang == turn.tgt_lang
-                prev_complete = has_terminal_punctuation(prev.pass1_text)
+                prev_complete = has_terminal_punctuation(prev.pass1_text, lang=prev.tgt_lang)
                 est_gap_s = max(0.0, (turn.created_ts - prev.created_ts) - (turn.duration_ms / 1000.0))
                 prev_short = (prev.duration_ms <= 3500.0) or (len(prev.pass1_text.strip()) <= 18)
                 turn_short = (turn.duration_ms <= 3500.0) or (len(turn.pass1_text.strip()) <= 18)
@@ -3025,7 +3172,7 @@ class TranslationSession:
         if not refined_tgt or not any(ch.isalnum() for ch in refined_tgt):
             return False
 
-        committed_parts, tail_part = plan_smart_resplit(refined_tgt)
+        committed_parts, tail_part = plan_smart_resplit(refined_tgt, lang=tgt_lang)
         emitted_texts = [*committed_parts, *([tail_part] if tail_part else [])]
         if not emitted_texts:
             return False
@@ -3038,7 +3185,7 @@ class TranslationSession:
         if (
             len(emitted_texts) == 1
             and refined_tgt in (joined_p1_tight, joined_p1_spaced)
-            and all(has_terminal_punctuation(p) for p in p1_stripped)
+            and all(has_terminal_punctuation(p, lang=tgt_lang) for p in p1_stripped)
         ):
             return False
 
@@ -3248,7 +3395,7 @@ class TranslationSession:
 
         full_src = src_final or src_display
         if len(tgt_text) > 48:
-            p1_committed, p1_tail = split_overlong_pass1(tgt_text)
+            p1_committed, p1_tail = split_overlong_pass1(tgt_text, lang=tgt_lang)
             p1_parts = [*p1_committed, *([p1_tail] if p1_tail else [])]
         else:
             p1_committed, p1_tail = [tgt_text], ""
@@ -3370,7 +3517,7 @@ class TranslationSession:
 
         # Lock all preceding split cards; ONLY register the final card for Pass-2 if unfinished or short
         final_tgt = p1_parts[-1]
-        final_is_eligible = bool(p1_tail) or (not has_terminal_punctuation(final_tgt)) or (len(final_tgt) <= 18)
+        final_is_eligible = bool(p1_tail) or (not has_terminal_punctuation(final_tgt, lang=tgt_lang)) or (len(final_tgt) <= 18)
         if final_is_eligible:
             self._record_turn_for_refine(
                 _RefineTurn(

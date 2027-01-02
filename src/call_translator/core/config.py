@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -202,12 +203,23 @@ class AppConfig:
         cfg.tts_steps = max(4, min(64, int(cfg.tts_steps)))
         cfg.local_lang = str(cfg.local_lang or "zh").strip().lower() or "zh"
         cfg.remote_lang = str(cfg.remote_lang or "my").strip().lower() or "my"
-        cfg.update_repo = str(cfg.update_repo or "jmdx-code/CallTranslator").strip() or "jmdx-code/CallTranslator"
+        def _sanitize_repo_slug(raw_val: str, default: str) -> str:
+            slug = str(raw_val or default).strip()
+            if (
+                not slug
+                or "\\" in slug
+                or ".." in slug
+                or not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", slug)
+            ):
+                return default
+            owner, repo = slug.split("/", 1)
+            if owner in (".", "..") or repo in (".", ".."):
+                return default
+            return slug
+
+        cfg.update_repo = _sanitize_repo_slug(cfg.update_repo, "jmdx-code/CallTranslator")
         cfg.update_manifest_url = str(cfg.update_manifest_url or "").strip()
-        cfg.hf_model_repo = (
-            str(cfg.hf_model_repo or "dagiaelgag/CallTranslator-Models").strip()
-            or "dagiaelgag/CallTranslator-Models"
-        )
+        cfg.hf_model_repo = _sanitize_repo_slug(cfg.hf_model_repo, "dagiaelgag/CallTranslator-Models")
         cfg.auto_check_updates = bool(cfg.auto_check_updates)
         return cfg
 

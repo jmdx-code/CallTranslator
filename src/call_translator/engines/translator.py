@@ -70,15 +70,32 @@ _HY_MT2_LANG_NAMES: dict[str, tuple[str, str]] = {
     "sr": ("塞尔维亚语", "Serbian"),
     "ca": ("加泰罗尼亚语", "Catalan"),
     "ne": ("尼泊尔语", "Nepali"),
-    "sw": ("斯瓦希里语", "Swahili"),
+    "sw": ("斯瓦西里语", "Swahili"),
     "mr": ("马拉地语", "Marathi"),
     "te": ("泰卢固语", "Telugu"),
     "gu": ("古吉拉特语", "Gujarati"),
     "kn": ("卡纳达语", "Kannada"),
-    "kk": ("哈萨克语", "Kazakh"),
+    "kk": ("西里尔哈萨克语", "Cyrillic Kazakh"),
     "mn": ("蒙古语", "Mongolian"),
     "ml": ("马拉雅拉姆语", "Malayalam"),
     "pa": ("旁遮普语", "Punjabi"),
+    "af": ("南非荷兰语", "Afrikaans"),
+    "is": ("冰岛语", "Icelandic"),
+    "eu": ("巴斯克语", "Basque"),
+    "cy": ("威尔士语", "Welsh"),
+    "lb": ("卢森堡语", "Luxembourgish"),
+    "sl": ("斯洛文尼亚语", "Slovenian"),
+    "sq": ("阿尔巴尼亚语", "Albanian"),
+    "lt": ("立陶宛语", "Lithuanian"),
+    "lv": ("拉脱维亚语", "Latvian"),
+    "et": ("爱沙尼亚语", "Estonian"),
+    "ka": ("格鲁吉亚语", "Georgian"),
+    "hy": ("亚美尼亚语", "Armenian"),
+    "ku": ("库尔德语", "Kurmanji Kurdish"),
+    "tt": ("鞑靼语", "Tatar"),
+    "si": ("僧伽罗语", "Sinhala"),
+    "as": ("阿萨姆语", "Assamese"),
+    "or": ("奥里亚语", "Odia"),
 }
 
 _NLLB_LANG_CODES: dict[str, str] = {
@@ -130,6 +147,29 @@ _NLLB_LANG_CODES: dict[str, str] = {
     "ca": "cat_Latn",
     "ne": "npi_Deva",
     "sw": "swh_Latn",
+    "af": "afr_Latn",
+    "is": "isl_Latn",
+    "eu": "eus_Latn",
+    "cy": "cym_Latn",
+    "lb": "ltz_Latn",
+    "sl": "slv_Latn",
+    "sq": "als_Latn",
+    "lt": "lit_Latn",
+    "lv": "lvs_Latn",
+    "et": "est_Latn",
+    "kk": "kaz_Cyrl",
+    "ka": "kat_Geor",
+    "hy": "hye_Armn",
+    "ku": "kmr_Latn",
+    "tt": "tat_Cyrl",
+    "gu": "guj_Gujr",
+    "te": "tel_Telu",
+    "mr": "mar_Deva",
+    "kn": "kan_Knda",
+    "ml": "mal_Mlym",
+    "si": "sin_Sinh",
+    "as": "asm_Beng",
+    "or": "ory_Orya",
 }
 
 _HY_MT2_MODEL_FILENAMES: dict[str, str] = {
@@ -141,15 +181,21 @@ _HY_MT2_MODEL_FILENAMES: dict[str, str] = {
 
 
 def _resolve_hy_mt2_lang_names(lang_code: str, mt_rules: Any = None) -> tuple[str, str]:
-    """Resolve (Chinese name, English name) for Hy-MT2 prompts from mt_rules, table, or LanguagePack."""
+    """Resolve (Chinese name, English name) for Hy-MT3 prompts strictly for `lang_code` (never bleeding another language's rules)."""
     code = (lang_code or "").strip().lower()
-    if mt_rules is not None:
-        zh_n = getattr(mt_rules, "hy_mt2_lang_zh", None)
-        en_n = getattr(mt_rules, "hy_mt2_lang_name", None)
-        if zh_n and en_n:
-            return str(zh_n), str(en_n)
     if code in _HY_MT2_LANG_NAMES:
-        return _HY_MT2_LANG_NAMES[code]
+        tbl_zh, tbl_en = _HY_MT2_LANG_NAMES[code]
+        if mt_rules is not None:
+            zh_n = getattr(mt_rules, "hy_mt2_lang_zh", None)
+            en_n = getattr(mt_rules, "hy_mt2_lang_name", None)
+            # Only accept mt_rules override when it actually belongs to `code` (prevents src_pack rules overriding tgt_lang!)
+            if zh_n and en_n and (
+                str(en_n).strip().lower() == tbl_en.lower()
+                or str(zh_n).strip() == tbl_zh
+                or (code == "kk" and "kazakh" in str(en_n).lower())
+            ):
+                return str(zh_n), str(en_n)
+        return tbl_zh, tbl_en
     try:
         from ..languages.registry import get_language_profile
 
@@ -157,6 +203,11 @@ def _resolve_hy_mt2_lang_names(lang_code: str, mt_rules: Any = None) -> tuple[st
         return prof.name_zh, prof.hy_mt2_name
     except Exception:
         pass
+    if mt_rules is not None:
+        zh_n = getattr(mt_rules, "hy_mt2_lang_zh", None)
+        en_n = getattr(mt_rules, "hy_mt2_lang_name", None)
+        if zh_n and en_n:
+            return str(zh_n), str(en_n)
     raise ValueError(f"Unsupported Hy-MT2 language: {lang_code!r}")
 
 
@@ -897,7 +948,7 @@ def _is_context_overflow_error(exc: Exception) -> bool:
     )
 
 
-_MIDPOINT_PUNCT = frozenset("。！？!?.\n;；，,、၊။")
+_MIDPOINT_PUNCT = frozenset("。！？!?.\n;；，,、၊။\u0589\u0964\u0965\u037e")
 _UNSPACED_LANGS = frozenset({"my", "ja", "zh", "zh-cn", "zh-tw", "yue", "th", "km", "lo"})
 
 
@@ -1046,6 +1097,8 @@ class HyMT2Translator:
         high_bpe_targets = (
             "my", "th", "km", "lo",
             "hi", "bn", "ta", "te", "mr", "gu", "kn", "ml", "pa", "ne",
+            "as", "or", "si", "ka", "hy",
+            "el", "kk", "tt", "bg", "sr",
             "ur", "ar", "fa", "he",
         )
         if tgt in high_bpe_targets:
@@ -1098,11 +1151,42 @@ class HyMT2Translator:
     def _extract_prompt_hints(
         mt_rules: Any | None,
         mt_prompt_hint: str | None,
+        *,
+        src_lang: str = "",
+        tgt_lang: str = "",
+        tgt_mt_rules: Any | None = None,
     ) -> tuple[str | None, str | None]:
-        sys_hint = (getattr(mt_rules, "system_hint", None) or "").strip() or None if mt_rules is not None else None
+        src_clean = (src_lang or "").strip().lower()
+        tgt_clean = (tgt_lang or "").strip().lower()
+        is_non_zh_pair = bool(src_clean and tgt_clean and src_clean != "zh" and tgt_clean != "zh")
+        sys_hint = (
+            ((getattr(mt_rules, "system_hint", None) or "").strip() or None)
+            if (mt_rules is not None and not is_non_zh_pair)
+            else None
+        )
         user_hint = (mt_prompt_hint or "").strip()
-        if not user_hint and mt_rules is not None:
+        # Avoid injecting Chinese zh<->X pack user_prompt_hint into non-Chinese English prompts
+        if not user_hint and mt_rules is not None and not is_non_zh_pair:
             user_hint = (getattr(mt_rules, "user_prompt_hint", None) or "").strip()
+        if tgt_clean and tgt_clean != "zh":
+            # Pull target-script enforcement ONLY from target language's own pack/rules (never from src_pack!)
+            eff_tgt_rules = tgt_mt_rules
+            if eff_tgt_rules is None:
+                try:
+                    from ..languages.registry import get_language_pack
+
+                    eff_tgt_rules = get_language_pack(tgt_clean).mt_rules
+                except Exception:
+                    eff_tgt_rules = None
+            if eff_tgt_rules is not None:
+                if is_non_zh_pair:
+                    tgt_only = (getattr(eff_tgt_rules, "target_only_prompt_hint_en", None) or "").strip()
+                else:
+                    tgt_only = (getattr(eff_tgt_rules, "target_only_prompt_hint", None) or "").strip()
+            else:
+                tgt_only = ""
+            if tgt_only and tgt_only not in user_hint:
+                user_hint = f"{user_hint} {tgt_only}".strip() if user_hint else tgt_only
         return sys_hint, (user_hint or None)
 
     @staticmethod
@@ -1285,7 +1369,7 @@ class HyMT2Translator:
         if not clean:
             return TranslationResult(src_lang=src, tgt_lang=tgt, src_text="", tgt_text="", latency_ms=0.0)
 
-        sys_hint, user_hint = self._extract_prompt_hints(mt_rules, mt_prompt_hint)
+        sys_hint, user_hint = self._extract_prompt_hints(mt_rules, mt_prompt_hint, src_lang=src, tgt_lang=tgt)
 
         if src == "zh" and tgt == "my" and not sys_hint and not user_hint and _split_depth == 0:
             try:
@@ -1573,7 +1657,7 @@ class HyMT2Translator:
 
         src_zh_name, src_en_name = _resolve_hy_mt2_lang_names(src, mt_rules=mt_rules)
         tgt_zh_name, tgt_en_name = _resolve_hy_mt2_lang_names(tgt, mt_rules=None if tgt == "zh" else mt_rules)
-        sys_hint, user_hint = self._extract_prompt_hints(mt_rules, mt_prompt_hint)
+        sys_hint, user_hint = self._extract_prompt_hints(mt_rules, mt_prompt_hint, src_lang=src, tgt_lang=tgt)
 
         direction = make_glossary_direction(src, tgt)
         hits: list[str] = [*hits_a, *hits_b]
@@ -1742,7 +1826,7 @@ class HyMT2Translator:
         n_turns = max(len([x for x in (group_a or []) if (x or "").strip()]), len([x for x in (pass1_outputs or []) if (x or "").strip()]), 1)
         src_zh_name, src_en_name = _resolve_hy_mt2_lang_names(src, mt_rules=mt_rules)
         tgt_zh_name, tgt_en_name = _resolve_hy_mt2_lang_names(tgt, mt_rules=None if tgt == "zh" else mt_rules)
-        sys_hint, user_hint = self._extract_prompt_hints(mt_rules, None)
+        sys_hint, user_hint = self._extract_prompt_hints(mt_rules, None, src_lang=src, tgt_lang=tgt)
 
         direction = make_glossary_direction(src, tgt)
         combined_scan = f"{joined_a}\n{joined_b}"
@@ -1892,7 +1976,7 @@ class HyMT2Translator:
         if locked_ctx:
             from ..pipeline.smart_segment import strip_locked_prefix_duplication
 
-            final_text, _ = strip_locked_prefix_duplication(final_text, locked_ctx)
+            final_text, _ = strip_locked_prefix_duplication(final_text, locked_ctx, lang=tgt)
 
         accepted, reason = check_refinement_completeness(
             pass1_outputs,

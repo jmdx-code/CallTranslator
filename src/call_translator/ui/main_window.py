@@ -195,6 +195,7 @@ class _PendingConfirmCard(QFrame):
         lay.addLayout(hdr)
         if pending.glossary_hits:
             lbl_hits = QLabel(f"📌 命中术语：{'  |  '.join(pending.glossary_hits)}", self)
+            lbl_hits.setTextFormat(Qt.TextFormat.PlainText)
             lbl_hits.setWordWrap(True)
             lbl_hits.setFont(make_bilingual_font(9))
             lbl_hits.setStyleSheet("color: #93C5FD;")
@@ -212,6 +213,7 @@ class _PendingConfirmCard(QFrame):
         lay.addWidget(self.edit_zh)
 
         lbl_back = QLabel(f"回译核对（确认意思对不对）：{pending.back_translation or '—'}", self)
+        lbl_back.setTextFormat(Qt.TextFormat.PlainText)
         lbl_back.setWordWrap(True)
         lbl_back.setFont(make_bilingual_font(9))
         lbl_back.setStyleSheet("color: #FDE68A;")
@@ -2119,6 +2121,7 @@ class MainWindow(QMainWindow):
         lay.addLayout(top)
 
         lbl_src = QLabel(rec.source_text, card)
+        lbl_src.setTextFormat(Qt.TextFormat.PlainText)
         lbl_src.setWordWrap(True)
         lbl_src.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lbl_src.setFont(make_bilingual_font(11))
@@ -2126,6 +2129,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(lbl_src)
 
         lbl_tgt = QLabel(rec.translated_text, card)
+        lbl_tgt.setTextFormat(Qt.TextFormat.PlainText)
         lbl_tgt.setWordWrap(True)
         lbl_tgt.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lbl_tgt.setFont(make_bilingual_font(12, bold=True))
@@ -2135,6 +2139,7 @@ class MainWindow(QMainWindow):
         if not is_caller:
             back = rec.back_translation.strip() if rec.back_translation else "—"
             lbl_back = QLabel(f"回译核对：{back}", card)
+            lbl_back.setTextFormat(Qt.TextFormat.PlainText)
             lbl_back.setObjectName("pill_back_translation")
             lbl_back.setWordWrap(True)
             lbl_back.setFont(make_bilingual_font(10))
@@ -2150,6 +2155,7 @@ class MainWindow(QMainWindow):
             else (f"总耗时 {rec.e2e_ms:.0f}ms" if rec.e2e_ms > 0 else "")
         )
         lbl_meta = QLabel(default_meta, card)
+        lbl_meta.setTextFormat(Qt.TextFormat.PlainText)
         lbl_meta.setStyleSheet("color: #94A3B8; font-size: 10px;")
         lay.addWidget(lbl_meta)
         card.setProperty("utterance_id", rec.utterance_id)
@@ -2176,6 +2182,7 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(10, 5, 10, 5)
         ts = time.strftime("%H:%M:%S")
         lbl = QLabel(f"[{ts}] {text}", card)
+        lbl.setTextFormat(Qt.TextFormat.PlainText)
         lbl.setWordWrap(True)
         lbl.setStyleSheet("color: #94A3B8; font-size: 11px; font-style: italic;")
         lay.addWidget(lbl)

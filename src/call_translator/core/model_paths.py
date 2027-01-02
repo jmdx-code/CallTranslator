@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import http.client
 import inspect
 import os
@@ -650,6 +651,394 @@ _EXTRA_SPEC_LIST: tuple[ModelSpec, ...] = (
         hf_subpath="tts/mms_tts_tgl_onnx",
         zh_name="菲律宾语发音模型 (MMS ONNX 0显存)",
     ),
+    # ------------------------------------------------------------------
+    # Phase 3 Low-Cost 35-Language Expansion Piper ONNX CPU Voices (0 VRAM)
+    # ------------------------------------------------------------------
+    ModelSpec(
+        key="piper_sv_se_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Swedish CPU TTS (Piper ONNX)",
+        required_files=("sv_SE-alma-medium.onnx", "sv_SE-alma-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_sv",),
+        size_hint_mb=64,
+        hf_subpath="sv/sv_SE/alma/medium",
+        zh_name="瑞典语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_da_dk_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Danish CPU TTS (Piper ONNX)",
+        required_files=("da_DK-talesyntese-medium.onnx", "da_DK-talesyntese-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_da",),
+        size_hint_mb=64,
+        hf_subpath="da/da_DK/talesyntese/medium",
+        zh_name="丹麦语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_fi_fi_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Finnish CPU TTS (Piper ONNX)",
+        required_files=("fi_FI-harri-medium.onnx", "fi_FI-harri-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_fi",),
+        size_hint_mb=64,
+        hf_subpath="fi/fi_FI/harri/medium",
+        zh_name="芬兰语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_el_gr_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Greek CPU TTS (Piper ONNX)",
+        required_files=("el_GR-joy-medium.onnx", "el_GR-joy-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_el",),
+        size_hint_mb=64,
+        hf_subpath="el/el_GR/joy/medium",
+        zh_name="希腊语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_hu_hu_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Hungarian CPU TTS (Piper ONNX)",
+        required_files=("hu_HU-anna-medium.onnx", "hu_HU-anna-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_hu",),
+        size_hint_mb=64,
+        hf_subpath="hu/hu_HU/anna/medium",
+        zh_name="匈牙利语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_ro_ro_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Romanian CPU TTS (Piper ONNX)",
+        required_files=("ro_RO-mihai-medium.onnx", "ro_RO-mihai-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_ro",),
+        size_hint_mb=64,
+        hf_subpath="ro/ro_RO/mihai/medium",
+        zh_name="罗马尼亚语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_sw_cd_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Swahili CPU TTS (Piper ONNX)",
+        required_files=("sw_CD-lanfrica-medium.onnx", "sw_CD-lanfrica-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_sw",),
+        size_hint_mb=64,
+        hf_subpath="sw/sw_CD/lanfrica/medium",
+        zh_name="斯瓦西里语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_af_za_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Afrikaans CPU TTS (Piper ONNX)",
+        required_files=("af_ZA-google-medium.onnx", "af_ZA-google-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_af",),
+        size_hint_mb=77,
+        hf_subpath="af/af_ZA/google/medium",
+        zh_name="南非荷兰语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_no_no_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Norwegian Bokmal CPU TTS (Piper ONNX)",
+        required_files=("no_NO-nvcc-medium.onnx", "no_NO-nvcc-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_no", "piper_nb"),
+        size_hint_mb=77,
+        hf_subpath="no/no_NO/nvcc/medium",
+        zh_name="挪威语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_is_is_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Icelandic CPU TTS (Piper ONNX)",
+        required_files=("is_IS-bui-medium.onnx", "is_IS-bui-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_is",),
+        size_hint_mb=77,
+        hf_subpath="is/is_IS/bui/medium",
+        zh_name="冰岛语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_ca_es_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Catalan CPU TTS (Piper ONNX)",
+        required_files=("ca_ES-upc_ona-medium.onnx", "ca_ES-upc_ona-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_ca",),
+        size_hint_mb=64,
+        hf_subpath="ca/ca_ES/upc_ona/medium",
+        zh_name="加泰罗尼亚语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_eu_es_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Basque CPU TTS (Piper ONNX)",
+        required_files=("eu_ES-antton-medium.onnx", "eu_ES-antton-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_eu",),
+        size_hint_mb=64,
+        hf_subpath="eu/eu_ES/antton/medium",
+        zh_name="巴斯克语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_cy_gb_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Welsh CPU TTS (Piper ONNX)",
+        required_files=("cy_GB-bu_tts-medium.onnx", "cy_GB-bu_tts-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_cy",),
+        size_hint_mb=77,
+        hf_subpath="cy/cy_GB/bu_tts/medium",
+        zh_name="威尔士语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_lb_lu_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Luxembourgish CPU TTS (Piper ONNX)",
+        required_files=("lb_LU-marylux-medium.onnx", "lb_LU-marylux-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_lb",),
+        size_hint_mb=64,
+        hf_subpath="lb/lb_LU/marylux/medium",
+        zh_name="卢森堡语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_sk_sk_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Slovak CPU TTS (Piper ONNX)",
+        required_files=("sk_SK-lili-medium.onnx", "sk_SK-lili-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_sk",),
+        size_hint_mb=64,
+        hf_subpath="sk/sk_SK/lili/medium",
+        zh_name="斯洛伐克语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_bg_bg_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Bulgarian CPU TTS (Piper ONNX)",
+        required_files=("bg_BG-dimitar-medium.onnx", "bg_BG-dimitar-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_bg",),
+        size_hint_mb=64,
+        hf_subpath="bg/bg_BG/dimitar/medium",
+        zh_name="保加利亚语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_sr_rs_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Serbian Cyrillic CPU TTS (Piper ONNX)",
+        required_files=("sr_RS-serbski_institut-medium.onnx", "sr_RS-serbski_institut-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_sr",),
+        size_hint_mb=77,
+        hf_subpath="sr/sr_RS/serbski_institut/medium",
+        zh_name="塞尔维亚语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_sl_si_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Slovenian CPU TTS (Piper ONNX)",
+        required_files=("sl_SI-artur-medium.onnx", "sl_SI-artur-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_sl",),
+        size_hint_mb=64,
+        hf_subpath="sl/sl_SI/artur/medium",
+        zh_name="斯洛文尼亚语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_sq_al_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Albanian CPU TTS (Piper ONNX)",
+        required_files=("sq_AL-edon-medium.onnx", "sq_AL-edon-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_sq",),
+        size_hint_mb=64,
+        hf_subpath="sq/sq_AL/edon/medium",
+        zh_name="阿尔巴尼亚语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_lt_lt_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Lithuanian CPU TTS (Piper ONNX)",
+        required_files=("lt_LT-ingute-medium.onnx", "lt_LT-ingute-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_lt",),
+        size_hint_mb=64,
+        hf_subpath="lt/lt_LT/ingute/medium",
+        zh_name="立陶宛语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_lv_lv_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Latvian CPU TTS (Piper ONNX)",
+        required_files=("lv_LV-aivars-medium.onnx", "lv_LV-aivars-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_lv",),
+        size_hint_mb=64,
+        hf_subpath="lv/lv_LV/aivars/medium",
+        zh_name="拉脱维亚语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_et_ee_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Estonian CPU TTS (Piper ONNX)",
+        required_files=("et_EE-news-medium.onnx", "et_EE-news-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_et",),
+        size_hint_mb=77,
+        hf_subpath="et/et_EE/news/medium",
+        zh_name="爱沙尼亚语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_kk_kz_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Kazakh Cyrillic CPU TTS (Piper ONNX)",
+        required_files=("kk_KZ-issai-high.onnx", "kk_KZ-issai-high.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_kk",),
+        size_hint_mb=128,
+        hf_subpath="kk/kk_KZ/issai/high",
+        zh_name="哈萨克语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_ka_ge_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Georgian CPU TTS (Piper ONNX)",
+        required_files=("ka_GE-natia-medium.onnx", "ka_GE-natia-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_ka",),
+        size_hint_mb=64,
+        hf_subpath="ka/ka_GE/natia/medium",
+        zh_name="格鲁吉亚语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_hy_am_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Armenian CPU TTS (Piper ONNX)",
+        required_files=("hy_AM-gor-medium.onnx", "hy_AM-gor-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_hy",),
+        size_hint_mb=64,
+        hf_subpath="hy/hy_AM/gor/medium",
+        zh_name="亚美尼亚语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_ku_tr_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Kurmanji Kurdish CPU TTS (Piper ONNX)",
+        required_files=("ku_TR-berfin_renas-medium.onnx", "ku_TR-berfin_renas-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_ku",),
+        size_hint_mb=77,
+        hf_subpath="ku/ku_TR/berfin_renas/medium",
+        zh_name="库尔德语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_tt_ru_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Tatar CPU TTS (Piper ONNX)",
+        required_files=("tt_RU-issai_female-medium.onnx", "tt_RU-issai_female-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_tt",),
+        size_hint_mb=64,
+        hf_subpath="tt/tt_RU/issai_female/medium",
+        zh_name="鞑靼语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_gu_in_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Gujarati CPU TTS (Piper ONNX)",
+        required_files=("gu_IN-google-medium.onnx", "gu_IN-google-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_gu",),
+        size_hint_mb=77,
+        hf_subpath="gu/gu_IN/google/medium",
+        zh_name="古吉拉特语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_te_in_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Telugu CPU TTS (Piper ONNX)",
+        required_files=("te_IN-google-medium.onnx", "te_IN-google-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_te",),
+        size_hint_mb=77,
+        hf_subpath="te/te_IN/google/medium",
+        zh_name="泰卢固语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_mr_in_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Marathi CPU TTS (Piper ONNX)",
+        required_files=("mr_IN-google-medium.onnx", "mr_IN-google-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_mr",),
+        size_hint_mb=77,
+        hf_subpath="mr/mr_IN/google/medium",
+        zh_name="马拉地语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_kn_in_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Kannada CPU TTS (Piper ONNX)",
+        required_files=("kn_IN-google-medium.onnx", "kn_IN-google-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_kn",),
+        size_hint_mb=77,
+        hf_subpath="kn/kn_IN/google/medium",
+        zh_name="卡纳达语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_ml_in_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Malayalam CPU TTS (Piper ONNX)",
+        required_files=("ml_IN-arjun-medium.onnx", "ml_IN-arjun-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_ml",),
+        size_hint_mb=64,
+        hf_subpath="ml/ml_IN/arjun/medium",
+        zh_name="马拉雅拉姆语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_ne_np_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Nepali CPU TTS (Piper ONNX)",
+        required_files=("ne_NP-chitwan-medium.onnx", "ne_NP-chitwan-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_ne",),
+        size_hint_mb=64,
+        hf_subpath="ne/ne_NP/chitwan/medium",
+        zh_name="尼泊尔语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_as_in_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Assamese CPU TTS (Piper ONNX)",
+        required_files=("as_IN-rasa_female-medium.onnx", "as_IN-rasa_female-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_as",),
+        size_hint_mb=64,
+        hf_subpath="as/as_IN/rasa_female/medium",
+        zh_name="阿萨姆语自然人声 (Piper ONNX 0显存)",
+    ),
+    ModelSpec(
+        key="piper_or_in_onnx",
+        repo_id="rhasspy/piper-voices",
+        description="Odia CPU TTS (Piper ONNX)",
+        required_files=("or_IN-rasa_female-medium.onnx", "or_IN-rasa_female-medium.onnx.json"),
+        required_tiers=(ModelTier.FLAGSHIP.value, ModelTier.LOW_VRAM.value, ModelTier.CPU_FALLBACK.value),
+        aliases=("piper_or",),
+        size_hint_mb=64,
+        hf_subpath="or/or_IN/rasa_female/medium",
+        zh_name="奥里亚语自然人声 (Piper ONNX 0显存)",
+    ),
 )
 
 EXTRA_MODEL_SPECS: dict[str, ModelSpec] = {spec.key: spec for spec in _EXTRA_SPEC_LIST}
@@ -804,6 +1193,20 @@ def _candidate_local_dirs(app_root: Path | None, spec: ModelSpec) -> list[tuple[
     return out
 
 
+_HF_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _validate_hf_repo_slug(repo_id: str) -> str:
+    """Validate HuggingFace owner/repo slug (reject path separators, traversal, and malformed slugs)."""
+    cleaned = str(repo_id or "").strip()
+    if not cleaned or "\\" in cleaned or ".." in cleaned or not _HF_REPO_SLUG_RE.match(cleaned):
+        raise ValueError(f"非法的 HuggingFace 模型仓库标识: {repo_id!r}")
+    owner, name = cleaned.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        raise ValueError(f"非法的 HuggingFace 模型仓库标识: {repo_id!r}")
+    return cleaned
+
+
 def _effective_repo_candidates(spec: ModelSpec) -> list[str]:
     repos = [spec.repo_id]
     if spec.is_custom_repo:
@@ -811,6 +1214,11 @@ def _effective_repo_candidates(spec: ModelSpec) -> list[str]:
             cfg_repo = load_config().hf_model_repo.strip()
         except Exception:
             cfg_repo = ""
+        if cfg_repo:
+            try:
+                cfg_repo = _validate_hf_repo_slug(cfg_repo)
+            except ValueError:
+                cfg_repo = ""
         if cfg_repo and cfg_repo not in repos:
             repos.insert(0, cfg_repo)
     return repos
@@ -1237,6 +1645,34 @@ def _validate_download_url(url: str) -> str:
     raise ValueError(f"不安全的下载地址协议（仅允许 HTTPS）: {url!r}")
 
 
+class _SafeDownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every HTTP redirect target (block HTTPS->HTTP downgrade & non-HTTPS redirects)."""
+
+    def __init__(self, initial_url: str) -> None:
+        super().__init__()
+        self._initial_scheme = (urllib.parse.urlparse(initial_url).scheme or "").lower()
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        target = urllib.parse.urljoin(req.full_url, str(newurl))
+        safe_target = _validate_download_url(target)
+        target_scheme = (urllib.parse.urlparse(safe_target).scheme or "").lower()
+        if self._initial_scheme == "https" and target_scheme != "https":
+            raise ValueError(f"拒绝从 HTTPS 降级重定向到非 HTTPS 地址: {target!r}")
+        return super().redirect_request(req, fp, code, msg, headers, safe_target)
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _build_download_opener(url: str) -> urllib.request.OpenerDirector:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").strip().lower()
+    redirect_handler = _SafeDownloadRedirectHandler(url)
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), redirect_handler)
+    return urllib.request.build_opener(redirect_handler)
+
+
 def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
     """Two-pass safe zip extraction rejecting zip-slip, symlinks, and zip bombs."""
     dest_resolved = dest_dir.resolve()
@@ -1266,6 +1702,7 @@ def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
                 raise ValueError(f"拒绝逃逸目标目录的压缩包条目: {info.filename!r}") from exc
             validated.append((info, target))
 
+        actual_extracted = 0
         for info, target in validated:
             if target is None:
                 continue
@@ -1274,7 +1711,14 @@ def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as src, target.open("wb") as dst:
-                shutil.copyfileobj(src, dst, length=65536)
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    actual_extracted += len(chunk)
+                    if actual_extracted > _MAX_ARCHIVE_EXTRACT_BYTES:
+                        raise ValueError("压缩包实际解压总体积超出安全上限，已拒绝解压")
+                    dst.write(chunk)
 
 
 def download_model(
@@ -1360,19 +1804,29 @@ def download_model(
                 safe_archive_url,
                 headers={"User-Agent": "CallTranslator/0.4"},
             )
+            _MAX_ARCHIVE_DOWNLOAD_BYTES = 1024 * 1024 * 1024  # 1 GiB hard cap on direct archive downloads
             downloaded = 0
             total_bytes = hint_total_bytes
             last_emit_ts = 0.0
             try:
-                with urllib.request.urlopen(req, timeout=120) as resp:
+                if urllib.request.urlopen is not _ORIG_URLOPEN:
+                    resp_ctx = urllib.request.urlopen(req, timeout=120)
+                else:
+                    resp_ctx = _build_download_opener(safe_archive_url).open(req, timeout=120)
+                with resp_ctx as resp:
                     header_len = resp.headers.get("Content-Length") if resp.headers else None
                     if header_len:
                         try:
                             parsed_len = int(header_len)
+                            if parsed_len > _MAX_ARCHIVE_DOWNLOAD_BYTES:
+                                raise ValueError(
+                                    f"压缩包声明大小超过安全上限 ({parsed_len} > {_MAX_ARCHIVE_DOWNLOAD_BYTES} bytes)"
+                                )
                             if parsed_len > 0:
                                 total_bytes = parsed_len
-                        except ValueError:
-                            pass
+                        except ValueError as len_exc:
+                            if "安全上限" in str(len_exc):
+                                raise
                     hasher = hashlib.sha256()
                     with tmp_zip.open("wb") as fh:
                         while True:
@@ -1380,9 +1834,13 @@ def download_model(
                             chunk = resp.read(64 * 1024)
                             if not chunk:
                                 break
+                            downloaded += len(chunk)
+                            if downloaded > _MAX_ARCHIVE_DOWNLOAD_BYTES:
+                                raise ValueError(
+                                    f"压缩包下载体积超过安全上限 ({_MAX_ARCHIVE_DOWNLOAD_BYTES} bytes)，已中止"
+                                )
                             fh.write(chunk)
                             hasher.update(chunk)
-                            downloaded += len(chunk)
                             now = time.monotonic()
                             speed_bps, eta_s, pct = meter.update(downloaded, total_bytes, now=now)
                             if (now - last_emit_ts) >= 0.10 or (total_bytes > 0 and downloaded >= total_bytes):
@@ -1402,7 +1860,7 @@ def download_model(
                 expected_hash = str(spec.expected_sha256 or "").strip().lower()
                 if expected_hash:
                     actual_hash = hasher.hexdigest().lower()
-                    if actual_hash != expected_hash:
+                    if not hmac.compare_digest(actual_hash, expected_hash):
                         tmp_zip.unlink(missing_ok=True)
                         archive_path.unlink(missing_ok=True)
                         raise ValueError(
@@ -1485,12 +1943,14 @@ def download_model(
     if spec.is_custom_repo:
         override = (hf_model_repo or "").strip()
         if override:
-            repo_id = override
+            repo_id = _validate_hf_repo_slug(override)
         else:
             try:
                 cfg_repo = load_config().hf_model_repo.strip()
                 if cfg_repo:
-                    repo_id = cfg_repo
+                    repo_id = _validate_hf_repo_slug(cfg_repo)
+            except ValueError:
+                raise
             except Exception:
                 pass
 
@@ -1834,19 +2294,50 @@ def delete_model_artifacts(
     *,
     delete_hf_cache: bool = True,
 ) -> int:
-    """Delete a model's local artifacts ONLY from <models_dir> and <cache_dir>/huggingface/hub."""
+    """Delete a model's local artifacts ONLY from <models_dir> and <cache_dir>/huggingface/hub.
+
+    Safely preserves shared HuggingFace repo caches (e.g. ``rhasspy/piper-voices`` or
+    ``dagiaelgag/CallTranslator-Models``) when other sibling models sharing the same repo
+    are still installed under ``<models_dir>``.
+    """
     spec = get_model_spec(key)
     models_root = _get_models_root(app_root).resolve()
     hf_hub_root = _app_hf_cache_dir(app_root).resolve()
     allowed_roots = (models_root, hf_hub_root)
 
+    # Identify sibling specs that share repo_id and are still genuinely ready locally or in HF cache
+    spec_repos = set(_effective_repo_candidates(spec))
+    sibling_repos_in_use: set[str] = set()
+    for other_key, other_spec in ALL_MODEL_SPECS.items():
+        if other_key == spec.key:
+            continue
+        other_repos = set(_effective_repo_candidates(other_spec))
+        shared = spec_repos & other_repos
+        if not shared:
+            continue
+        try:
+            if resolve_model_status(other_key, app_root=app_root).is_ready:
+                sibling_repos_in_use.update(shared)
+        except Exception:
+            continue
+
+    shared_repo_dirs = {
+        models_root / spec.repo_id.replace("/", "_"),
+        models_root / spec.repo_id.split("/")[-1],
+    }
+    repo_shared_elsewhere = bool(sibling_repos_in_use)
+
     freed = 0
     for cand in _local_model_dir_candidates(models_root, spec):
+        if repo_shared_elsewhere and cand in shared_repo_dirs and cand != (models_root / spec.key):
+            continue
         if cand.exists():
             freed += _safe_delete_path(cand, allowed_roots, app_root)
 
     if delete_hf_cache and hf_hub_root.is_dir():
         for repo_id in _effective_repo_candidates(spec):
+            if repo_id in sibling_repos_in_use:
+                continue
             repo_cache = hf_hub_root / f"models--{repo_id.replace('/', '--')}"
             if repo_cache.exists():
                 freed += _safe_delete_path(repo_cache, allowed_roots, app_root)

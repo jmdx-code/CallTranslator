@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "call-translator"
-version = "0.4.8"
+version = "0.4.9"
 description = "Purely local, API-free, zero-PyTorch real-time multilingual voice call translator (personal free non-commercial use)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -39,13 +39,13 @@ packaging = [
     "pyinstaller>=6.10",
 ]
 legacy-export = [
-    "torch>=2.5",
-    "torchaudio>=2.5",
+    "torch>=2.6",
+    "torchaudio>=2.6",
     "scipy>=1.14",
     "silero-vad>=6.0",
     "faster-whisper>=1.1",
     "ctranslate2>=4.5",
-    "transformers>=5.12.0",
+    "transformers>=5.25.0",
     "sentencepiece>=0.2",
     "safetensors>=0.4",
     "vocos>=0.1.0",

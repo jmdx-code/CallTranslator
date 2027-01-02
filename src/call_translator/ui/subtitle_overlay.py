@@ -110,12 +110,14 @@ class _FlatSubtitleRow(QWidget):
 
         src_color = "#7DD3FC" if is_caller else "#6EE7B7"
         self.lbl_src = QLabel(self._formatted_source_text(), self)
+        self.lbl_src.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_src.setWordWrap(True)
         self.lbl_src.setStyleSheet(f"color: {src_color}; background: transparent; border: none;")
         self.lbl_src.setVisible(show_source)
         lay.addWidget(self.lbl_src)
 
         self.lbl_tgt = QLabel(rec.translated_text or "—", self)
+        self.lbl_tgt.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_tgt.setWordWrap(True)
         self.lbl_tgt.setStyleSheet(
             f"color: {'#FFFFFF' if is_caller else '#ECFDF5'}; background: transparent; border: none;"
@@ -126,6 +128,7 @@ class _FlatSubtitleRow(QWidget):
         if not is_caller:
             back_txt = rec.back_translation.strip() if rec.back_translation else "—"
             self.lbl_back = QLabel(f"回译核对：{back_txt}", self)
+            self.lbl_back.setTextFormat(Qt.TextFormat.PlainText)
             self.lbl_back.setWordWrap(True)
             self.lbl_back.setStyleSheet("color: #FDE68A; background: transparent; border: none;")
             lay.addWidget(self.lbl_back)

@@ -92,7 +92,7 @@ def build_root_launcher_exe(
 
     clean_ver = str(version).strip().lstrip("vV")
     m = re.match(r"^(\d+)\.(\d+)\.(\d+)", clean_ver)
-    asm_ver = f"{m.group(1)}.{m.group(2)}.{m.group(3)}.0" if m else "0.4.8.0"
+    asm_ver = f"{m.group(1)}.{m.group(2)}.{m.group(3)}.0" if m else "0.4.9.0"
 
     src_text = launcher_cs.read_text(encoding="utf-8")
     src_text = re.sub(

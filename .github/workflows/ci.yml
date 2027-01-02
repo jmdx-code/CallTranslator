@@ -58,4 +58,5 @@ jobs:
             tests/test_v046_narrowband_phone_asr.py `
             tests/test_v047_smart_merge_resplit.py `
             tests/test_security_hardening.py `
+            tests/test_v049_35_languages_expansion.py `
             -v

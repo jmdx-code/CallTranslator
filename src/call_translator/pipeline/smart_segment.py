@@ -10,27 +10,32 @@ import difflib
 import re
 import unicodedata
 
-# Sentence-ending punctuation characters (CJK, Latin, Myanmar) — ellipsis (… / ...) is NON-terminal!
-_TERMINAL_PUNCT = frozenset("。？！.?!။")
+# Sentence-ending punctuation characters (CJK, Latin, Myanmar, Armenian, Indic danda, Greek)
+# Note: ellipsis (… / ...) is NON-terminal; ASCII ';' is only terminal when lang=='el'.
+_TERMINAL_PUNCT = frozenset("。？！.?!။\u0589\u0964\u0965\u037e")
 # Closing quotes / brackets that legally trail terminal punctuation
-_CLOSING_WRAP = frozenset("”」』’\"）)】》〉]")
-# Opening -> closing quote/bracket pairs for quote-aware splitting
-_OPEN_TO_CLOSE: dict[str, str] = {
-    "“": "”",
-    "「": "」",
-    "『": "』",
-    "‘": "’",
-    "（": "）",
-    "(": ")",
-    "【": "】",
-    "《": "》",
-    "[": "]",
+_CLOSING_WRAP = frozenset("”」』’\"）)】》〉]»«“")
+# Opening -> allowed closing quote/bracket characters for quote-aware splitting
+# Note: „ closes with “ (German) OR ” (HU/RO/PL/CS/SK/SL/HR); »...« handles SV/DA/DE reverse guillemets.
+_OPEN_TO_CLOSE_SET: dict[str, frozenset[str]] = {
+    "“": frozenset("”"),
+    "„": frozenset("“”"),
+    "«": frozenset("»"),
+    "»": frozenset("«"),
+    "「": frozenset("」"),
+    "『": frozenset("』"),
+    "‘": frozenset("’"),
+    "（": frozenset("）"),
+    "(": frozenset(")"),
+    "【": frozenset("】"),
+    "《": frozenset("》"),
+    "[": frozenset("]"),
 }
-_CLOSE_CHARS = frozenset(_OPEN_TO_CLOSE.values())
+_CLOSE_CHARS = frozenset().union(*_OPEN_TO_CLOSE_SET.values())
 
 # Common Latin abbreviations that end with '.' without terminating a sentence
 _ABBREV_RE = re.compile(
-    r"(?:^|[\s(\[\"“])(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|Mt|vs|etc|e\.g|i\.e|No|Fig|Eq|Vol|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|U\.S|U\.K|a\.m|p\.m)\.$",
+    r"(?:^|[\s(\[\"“„«])(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|Mt|vs|etc|e\.g|i\.e|No|Fig|Eq|Vol|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|U\.S|U\.K|a\.m|p\.m)\.$",
     re.IGNORECASE,
 )
 
@@ -41,8 +46,8 @@ _UNSPACED_LANGS = frozenset({"my", "ja", "zh", "zh-cn", "zh-tw", "yue", "th", "k
 _SRC_SNAP_PUNCT = frozenset("။၊。！？.?!;；，,、 \t")
 
 # Punctuation/spaces to strip when normalizing for overlap checks
-_NORM_STRIP_RE = re.compile(r"[\s，,。\.！!？\?；;：:、…\"'“”‘’「」『』（）()【】《》\[\]—\-·]+")
-_LEADING_ORPHAN_PUNCT_RE = re.compile(r"^[\s，,。\.！!？\?；;：:、…—\-·]+")
+_NORM_STRIP_RE = re.compile(r"[\s，,。\.！!？\?；;：:、…\"'“”„«»‘’「」『』（）()【】《》\[\]—\-·\u0589\u0964\u0965\u037e]+")
+_LEADING_ORPHAN_PUNCT_RE = re.compile(r"^[\s，,。\.！!？\?；;：:、…—\-·\u0589\u0964\u0965\u037e]+")
 
 
 def _is_cjk_or_unspaced_text(text: str) -> bool:
@@ -65,7 +70,13 @@ def _join_pieces(left: str, right: str) -> str:
     return f"{l} {r}"
 
 
-def has_terminal_punctuation(text: str) -> bool:
+def _terminal_set_for_lang(lang: str = "") -> frozenset[str]:
+    if (lang or "").strip().lower() == "el":
+        return _TERMINAL_PUNCT | frozenset(";")
+    return _TERMINAL_PUNCT
+
+
+def has_terminal_punctuation(text: str, *, lang: str = "") -> bool:
     """Return True when `text` ends with terminal sentence punctuation (allowing trailing quotes/brackets)."""
     s = (text or "").strip()
     if not s:
@@ -76,7 +87,8 @@ def has_terminal_punctuation(text: str) -> bool:
     if i < 0:
         return False
     ch = s[i]
-    if ch not in _TERMINAL_PUNCT:
+    term_set = _terminal_set_for_lang(lang)
+    if ch not in term_set:
         return False
     if ch == ".":
         # Trailing ASCII ellipsis ('..' / '...') indicates an unfinished/trailing thought -> non-terminal
@@ -108,6 +120,7 @@ def split_into_sentences_and_tail(
     text: str,
     *,
     min_sentence_chars: int = 10,
+    lang: str = "",
 ) -> tuple[list[str], str]:
     """Split text into `(complete_sentences, trailing_unfinished_tail)` respecting quotes, decimals & abbrevs.
 
@@ -119,10 +132,11 @@ def split_into_sentences_and_tail(
     if not s:
         return [], ""
 
+    term_set = _terminal_set_for_lang(lang)
     raw_sentences: list[str] = []
     n = len(s)
     start = 0
-    stack: list[str] = []
+    stack: list[frozenset[str]] = []
     in_ascii_dquote = False
     i = 0
 
@@ -137,46 +151,58 @@ def split_into_sentences_and_tail(
                 and not stack
                 and not in_ascii_dquote
                 and i > start
-                and s[i - 1] in _TERMINAL_PUNCT
+                and s[i - 1] in term_set
                 and not (s[i - 1] == "." and i >= 2 and s[i - 2] == ".")
             ):
-                seg = s[start : i + 1].strip()
+                j = i + 1
+                while j < n and s[j] in term_set:
+                    if s[j] == "." and ((j + 1 < n and s[j + 1] == ".") or (j > 0 and s[j - 1] == ".")):
+                        break
+                    j += 1
+                seg = s[start:j].strip()
                 if seg:
                     raw_sentences.append(seg)
-                start = i + 1
+                start = j
                 while start < n and s[start].isspace():
                     start += 1
                 i = start
                 continue
             i += 1
             continue
-        if ch in _OPEN_TO_CLOSE:
-            stack.append(_OPEN_TO_CLOSE[ch])
-            i += 1
-            continue
-        if ch in _CLOSE_CHARS:
-            closed_outer = False
-            if stack and stack[-1] == ch:
-                stack.pop()
-                closed_outer = not stack and not in_ascii_dquote
+        # Check active closing quote BEFORE _OPEN_TO_CLOSE_SET so ambiguous/reverse quotes („...“, „...”, »...«) pop cleanly
+        if stack and ch in stack[-1]:
+            stack.pop()
+            closed_outer = not stack and not in_ascii_dquote
             if (
                 closed_outer
                 and i > start
-                and s[i - 1] in _TERMINAL_PUNCT
+                and s[i - 1] in term_set
                 and not (s[i - 1] == "." and i >= 2 and s[i - 2] == ".")
             ):
-                seg = s[start : i + 1].strip()
+                j = i + 1
+                while j < n and s[j] in term_set:
+                    if s[j] == "." and ((j + 1 < n and s[j + 1] == ".") or (j > 0 and s[j - 1] == ".")):
+                        break
+                    j += 1
+                seg = s[start:j].strip()
                 if seg:
                     raw_sentences.append(seg)
-                start = i + 1
+                start = j
                 while start < n and s[start].isspace():
                     start += 1
                 i = start
                 continue
             i += 1
             continue
+        if ch in _OPEN_TO_CLOSE_SET:
+            stack.append(_OPEN_TO_CLOSE_SET[ch])
+            i += 1
+            continue
+        if ch in _CLOSE_CHARS:
+            i += 1
+            continue
 
-        if ch in _TERMINAL_PUNCT and not stack and not in_ascii_dquote:
+        if ch in term_set and not stack and not in_ascii_dquote:
             if ch == ".":
                 # ASCII ellipsis ('..' / '...') is NON-terminal: skip the entire dot run
                 if (i + 1 < n and s[i + 1] == ".") or (i > 0 and s[i - 1] == "."):
@@ -188,13 +214,13 @@ def split_into_sentences_and_tail(
                     continue
             # Consume consecutive terminal punctuation (e.g. '?!', '？！')
             j = i + 1
-            while j < n and s[j] in _TERMINAL_PUNCT:
+            while j < n and s[j] in term_set:
                 j += 1
             # Consume immediate closing quotes/brackets attached to this sentence ending
             while j < n and s[j] in _CLOSING_WRAP:
                 if s[j] == '"' and in_ascii_dquote:
                     in_ascii_dquote = False
-                elif stack and stack[-1] == s[j]:
+                elif stack and s[j] in stack[-1]:
                     stack.pop()
                 j += 1
             seg = s[start:j].strip()
@@ -261,6 +287,7 @@ def plan_smart_resplit(
     *,
     single_card_max_chars: int = 38,
     min_sentence_chars: int = 10,
+    lang: str = "",
 ) -> tuple[list[str], str]:
     """Plan Commit-and-Tail card partitioning for a refined Pass-2 output.
 
@@ -278,7 +305,7 @@ def plan_smart_resplit(
     if not s:
         return [], ""
 
-    sentences, tail = split_into_sentences_and_tail(s, min_sentence_chars=min_sentence_chars)
+    sentences, tail = split_into_sentences_and_tail(s, min_sentence_chars=min_sentence_chars, lang=lang)
     if not sentences:
         return [], tail or s
 
@@ -301,6 +328,7 @@ def split_overlong_pass1(
     *,
     max_chars: int = 48,
     min_sentence_chars: int = 12,
+    lang: str = "",
 ) -> tuple[list[str], str]:
     """Auto-split an overlong Pass-1 translation (> `max_chars`) at clean sentence boundaries (0ms).
 
@@ -313,7 +341,7 @@ def split_overlong_pass1(
     if not s or len(s) <= max_chars:
         return ([s] if s else []), ""
 
-    sentences, tail = split_into_sentences_and_tail(s, min_sentence_chars=min_sentence_chars)
+    sentences, tail = split_into_sentences_and_tail(s, min_sentence_chars=min_sentence_chars, lang=lang)
     if not sentences:
         return [s], ""
 
@@ -439,6 +467,7 @@ def strip_locked_prefix_duplication(
     locked_prev_text: str,
     *,
     min_overlap_chars: int = 6,
+    lang: str = "",
 ) -> tuple[str, bool]:
     """Strip accidental prefix echo of `locked_prev_text` from the start of `refined_text`.
 
@@ -475,7 +504,7 @@ def strip_locked_prefix_duplication(
 
     # 3. High-similarity leading sentence/clause echo (>= 0.85 ratio vs locked_prev_text)
     if cut_norm_len == 0 and len(locked_norm) >= min_ov:
-        sents, _tail = split_into_sentences_and_tail(ref, min_sentence_chars=4)
+        sents, _tail = split_into_sentences_and_tail(ref, min_sentence_chars=4, lang=lang)
         if sents:
             first_sent = sents[0]
             first_norm, _ = _norm_with_map(first_sent)
@@ -493,8 +522,9 @@ def strip_locked_prefix_duplication(
         return "", True
 
     # Cut right after the last matched normalized character, then strip trailing closing punct & leading orphan punct
+    term_set = _terminal_set_for_lang(lang)
     raw_end = ref_map[cut_norm_len - 1] + 1
-    while raw_end < len(ref) and (ref[raw_end] in _TERMINAL_PUNCT or ref[raw_end] in _CLOSING_WRAP):
+    while raw_end < len(ref) and (ref[raw_end] in term_set or ref[raw_end] in _CLOSING_WRAP):
         raw_end += 1
     remainder = _LEADING_ORPHAN_PUNCT_RE.sub("", ref[raw_end:]).strip()
     return remainder, True

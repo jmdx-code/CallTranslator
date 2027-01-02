@@ -174,7 +174,7 @@ class F5MyanmarOnnxTtsEngine:
         self._vocos_padding = str(cfg.get("vocos_padding", "center"))
         self._sway_coef = float(cfg.get("sway_sampling_coef", -1.0))
         self.ref_text = str(cfg.get("ref_text", ""))
-        self.ref_mel = np.load(str(self.model_dir / "ref_mel.npy")).astype(np.float32)  # (1, ref_len, 100)
+        self.ref_mel = np.load(str(self.model_dir / "ref_mel.npy"), allow_pickle=False).astype(np.float32)  # (1, ref_len, 100)
         self.ref_len = int(self.ref_mel.shape[1])
         self.n_mels = int(self.ref_mel.shape[2])
         self.vocab_map = _load_vocab_map(self.model_dir / "vocab.txt")

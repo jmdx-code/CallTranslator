@@ -99,9 +99,9 @@ class MyanmarASROnnxEngine:
         self.cmvn_mean: np.ndarray | None = np.asarray(cmvn["mean"], dtype=np.float32)
         self.cmvn_std: np.ndarray | None = np.asarray(cmvn["std"], dtype=np.float32)
 
-        self._mel_fb: np.ndarray | None = np.asarray(np.load(mel_fb_path), dtype=np.float32)
+        self._mel_fb: np.ndarray | None = np.asarray(np.load(mel_fb_path, allow_pickle=False), dtype=np.float32)
         if hann_win_path.is_file():
-            self._hann_win: np.ndarray | None = np.asarray(np.load(hann_win_path), dtype=np.float32)
+            self._hann_win: np.ndarray | None = np.asarray(np.load(hann_win_path, allow_pickle=False), dtype=np.float32)
         else:
             n = np.arange(_N_FFT, dtype=np.float32)
             self._hann_win = (0.5 - 0.5 * np.cos(2.0 * np.pi * n / float(_N_FFT))).astype(np.float32)

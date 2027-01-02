@@ -64,6 +64,8 @@ class LanguageMtRules:
     nllb_code: str
     system_hint: str = ""
     user_prompt_hint: str = ""
+    target_only_prompt_hint: str = ""
+    target_only_prompt_hint_en: str = ""
     dual_asr_fusion_eligible: bool = False
     hallucination_patterns: tuple[str, ...] = ()
     filler_tokens: tuple[str, ...] = ()
